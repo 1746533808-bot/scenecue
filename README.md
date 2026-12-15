@@ -9,6 +9,7 @@
 - `JsonProjectStore`：JSON 计划快照、Take 元数据、跳过记录；临时文件 + rename 写入
 - `CoverageCalculator`：从计划 + Take + 跳过记录派生 `ShotProgress` / `CoverageReport`
 - `PhaseReducer`：`DirectorEngine` 纯状态机（正常路径、跳过、拒绝机位、主体移动、跟踪丢失、重新规划、录制失败、暂停/恢复）
+- `TemplateProjectPlanService`：G0/G1 模板计划（1 Scene、3 必需 + 1 可选 Shot）；LLM 版本后续替换
 - 单元测试：数据序列化、存储、覆盖计算、状态机
 
 ## 构建与测试
@@ -45,8 +46,8 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 
 ## 验证记录（2026-12-15）
 
-- `:app:testDebugUnitTest`：34 个单元测试全部通过（0 failures / 0 errors）
-  - Schema 序列化 5，CoverageCalculator 10，JsonProjectStore 5，PhaseReducer 14
+- `:app:testDebugUnitTest`：37 个单元测试全部通过（0 failures / 0 errors）
+  - Schema 序列化 5，CoverageCalculator 10，JsonProjectStore 5，PhaseReducer 14，ProjectPlanService 3
 - `:app:assembleDebug`：成功
 - APK：`app/build/outputs/apk/debug/app-debug.apk`（约 9 MB）
 - 真机验证：当前 `adb devices` 没有连接设备，尚未做安装/启动/真机验证
