@@ -93,10 +93,10 @@ object PhaseReducer {
                 liveRequestProviderId = null,
                 liveAnalysisProviderId = null,
                 liveResultContext = null,
-                directingMode = if (state.directorModeEnabled) {
-                    DirectingMode.DIRECTING
-                } else {
-                    DirectingMode.OBSERVING
+                directingMode = when {
+                    state.directingMode == DirectingMode.DIALOGUE -> DirectingMode.DIALOGUE
+                    state.directorModeEnabled -> DirectingMode.DIRECTING
+                    else -> DirectingMode.OBSERVING
                 },
                 lastError = null
             )
@@ -184,8 +184,9 @@ object PhaseReducer {
     }
 
     private fun onEnterDialogueMode(state: DirectorState): DirectorTransition {
-        if (state.phase !in livePhases) {
-            return reject(state, "Dialogue mode is only valid in live phases")
+        val allowed = state.phase == DirectorPhase.PLANNING || state.phase in livePhases
+        if (!allowed) {
+            return reject(state, "Dialogue mode is not valid in ${state.phase}")
         }
         return DirectorTransition(
             state = state.copy(directingMode = DirectingMode.DIALOGUE)
@@ -193,10 +194,14 @@ object PhaseReducer {
     }
 
     private fun onExitDialogueMode(state: DirectorState): DirectorTransition {
-        if (state.phase !in livePhases) return ignored(state)
         if (state.directingMode != DirectingMode.DIALOGUE) return noop(state)
+        val nextMode = if (state.phase in livePhases) {
+            modeFromUserPreference(state.directorModeEnabled)
+        } else {
+            DirectingMode.OBSERVING
+        }
         return DirectorTransition(
-            state = state.copy(directingMode = modeFromUserPreference(state.directorModeEnabled))
+            state = state.copy(directingMode = nextMode)
         )
     }
 

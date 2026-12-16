@@ -1,6 +1,7 @@
 package com.scenecue.ui.live
 
 import android.graphics.BitmapFactory
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -57,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scenecue.BuildConfig
+import com.scenecue.domain.dialogue.DialogueRole
 import com.scenecue.domain.engine.DirectingMode
 import com.scenecue.domain.engine.DirectorState
 import com.scenecue.domain.live.AnalysisStatus
@@ -68,6 +71,7 @@ import com.scenecue.domain.live.providerResultSourceLabel
 import com.scenecue.domain.model.DirectorPhase
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.yield
 
 @Composable
 fun LiveScreen(viewModel: LiveViewModel) {
@@ -92,6 +96,13 @@ fun LiveScreen(viewModel: LiveViewModel) {
         previewFrame != null &&
         analysisFrame != null &&
         analysisFrame.frameId == previewFrame.frameId
+
+    BackHandler(enabled = director.directingMode == DirectingMode.DIALOGUE) {
+        viewModel.endVoiceDialogue()
+    }
+    BackHandler(enabled = showDetails && director.directingMode != DirectingMode.DIALOGUE) {
+        showDetails = false
+    }
 
     Box(
         modifier = Modifier
@@ -159,32 +170,25 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 )
         )
 
-        if (uiState.project == null) {
-            SetupOverlay(
-                uiState = uiState,
-                onTaskChange = viewModel::onTaskTextChange,
-                onGenerate = viewModel::generatePlan,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 24.dp)
-            )
-        } else {
-            LiveHud(
-                uiState = uiState,
-                analysis = analysis,
-                canSwitchShot = canSwitchShot,
-                hudNotice = hudNotice,
-                onOpenDetails = { showDetails = true },
-                onOpenSettings = viewModel::openSettings,
-                onToggleDirectorMode = viewModel::setDirectorModeEnabled,
-                onBeginVoice = viewModel::beginVoiceDialogue,
-                onEndVoice = viewModel::endVoiceDialogue,
-                onShutter = { hudNotice = "拍摄功能将在 G1.4 接入（当前仅展示用户拍摄入口）" }
-            )
-        }
+        LiveHud(
+            uiState = uiState,
+            analysis = analysis,
+            canSwitchShot = canSwitchShot,
+            hudNotice = hudNotice,
+            onOpenDetails = { showDetails = true },
+            onOpenSettings = viewModel::openSettings,
+            onToggleDirectorMode = viewModel::setDirectorModeEnabled,
+            onOpenDialogue = viewModel::beginVoiceDialogue,
+            onShutter = {
+                hudNotice = if (uiState.project == null) {
+                    "请先与 AI 导演对话，确定拍摄目标"
+                } else {
+                    "拍摄功能将在 G1.4 接入（当前仅展示用户拍摄入口）"
+                }
+            }
+        )
 
-        if (showDetails) {
+        if (showDetails && uiState.project != null) {
             DetailsSheet(
                 uiState = uiState,
                 analysis = analysis,
@@ -196,6 +200,15 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 onToggleSimulation = {
                     if (uiState.liveRunning) viewModel.stopAnalysis() else viewModel.startAnalysis()
                 }
+            )
+        }
+
+        if (director.directingMode == DirectingMode.DIALOGUE) {
+            DialogueSheet(
+                uiState = uiState,
+                onInputChange = viewModel::onDialogueInputChange,
+                onSubmit = viewModel::submitDialogue,
+                onClose = viewModel::endVoiceDialogue
             )
         }
     }
@@ -219,8 +232,7 @@ private fun LiveHud(
     onOpenDetails: () -> Unit,
     onOpenSettings: () -> Unit,
     onToggleDirectorMode: (Boolean) -> Unit,
-    onBeginVoice: () -> Unit,
-    onEndVoice: () -> Unit,
+    onOpenDialogue: () -> Unit,
     onShutter: () -> Unit
 ) {
     val director = uiState.director
@@ -285,7 +297,9 @@ private fun LiveHud(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                OverlayTextButton(text = "计划/详情", onClick = onOpenDetails)
+                if (uiState.project != null) {
+                    OverlayTextButton(text = "计划/详情", onClick = onOpenDetails)
+                }
                 if (BuildConfig.DEBUG) {
                     OverlayTextButton(text = "设置", onClick = onOpenSettings)
                 }
@@ -300,10 +314,12 @@ private fun LiveHud(
             verticalAlignment = Alignment.CenterVertically
         ) {
             ModeChip(director.directingMode)
-            OverlayTextButton(
-                text = if (director.directorModeEnabled) "关闭导演模式" else "开启导演模式",
-                onClick = { onToggleDirectorMode(!director.directorModeEnabled) }
-            )
+            if (uiState.project != null) {
+                OverlayTextButton(
+                    text = if (director.directorModeEnabled) "关闭导演模式" else "开启导演模式",
+                    onClick = { onToggleDirectorMode(!director.directorModeEnabled) }
+                )
+            }
         }
 
         val statusText = when {
@@ -395,9 +411,8 @@ private fun LiveHud(
         ) {
             HoldToTalkButton(
                 active = director.directingMode == DirectingMode.DIALOGUE,
-                enabled = canSwitchShot,
-                onStart = onBeginVoice,
-                onEnd = onEndVoice,
+                enabled = director.phase == DirectorPhase.PLANNING || canSwitchShot,
+                onOpen = onOpenDialogue,
                 modifier = Modifier.weight(1f)
             )
             ShutterButton(onClick = onShutter)
@@ -430,6 +445,11 @@ private fun AdviceBubble(
         }
         DirectingMode.OBSERVING -> {
             when {
+                director.projectId == null -> {
+                    label = "准备"
+                    accent = Color(0xFF90CAF9)
+                    "按住说话或输入文字，告诉我你的拍摄目标；我会生成镜头计划并开始观察。"
+                }
                 director.liveStatus == LiveStatus.ERROR -> {
                     accent = Color(0xFFFF7043)
                     "分析错误：${director.liveErrorCode ?: "UNKNOWN"} · ${director.liveErrorMessage.orEmpty()}"
@@ -559,8 +579,7 @@ private fun OverlayTextButton(text: String, onClick: () -> Unit) {
 private fun HoldToTalkButton(
     active: Boolean,
     enabled: Boolean,
-    onStart: () -> Unit,
-    onEnd: () -> Unit,
+    onOpen: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val background = when {
@@ -573,24 +592,11 @@ private fun HoldToTalkButton(
             .height(54.dp)
             .clip(RoundedCornerShape(28.dp))
             .background(background)
-            .pointerInput(enabled) {
-                if (enabled) {
-                    detectTapGestures(
-                        onPress = {
-                            onStart()
-                            try {
-                                tryAwaitRelease()
-                            } finally {
-                                onEnd()
-                            }
-                        }
-                    )
-                }
-            },
+            .clickable(enabled = enabled, onClick = onOpen),
         contentAlignment = Alignment.Center
     ) {
         Text(
-            text = if (active) "正在聆听… 松开结束" else "按住说话 · 与 AI 导演沟通",
+            text = if (active) "对话进行中…" else "按住说话 · 与 AI 导演沟通",
             color = if (enabled) Color.White else Color.White.copy(alpha = 0.45f),
             style = MaterialTheme.typography.labelLarge,
             maxLines = 1,
@@ -636,57 +642,162 @@ private fun ShutterButton(onClick: () -> Unit) {
 }
 
 @Composable
-private fun SetupOverlay(
+private fun DialogueSheet(
     uiState: LiveUiState,
-    onTaskChange: (String) -> Unit,
-    onGenerate: () -> Unit,
-    modifier: Modifier = Modifier
+    onInputChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onClose: () -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = Color(0xE61B1B1F),
-        contentColor = Color.White,
-        modifier = modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Text(
-                text = "SceneCue",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.SemiBold
-            )
-            Text(
-                text = "说出你的拍摄目标（G1.3 接入语音；当前可先用文字输入）。默认观察模式，导演模式由你手动开启。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color.White.copy(alpha = 0.78f)
-            )
-            OutlinedTextField(
-                value = uiState.taskText,
-                onValueChange = onTaskChange,
-                label = { Text("拍摄目标 / 任务") },
-                minLines = 2,
-                modifier = Modifier.fillMaxWidth(),
-                colors = darkFieldColors()
-            )
-            Button(
-                onClick = onGenerate,
-                enabled = !uiState.generatingPlan
-            ) {
-                Text(if (uiState.generatingPlan) "正在生成…" else "生成计划并进入拍摄")
+    val scrollState = rememberScrollState()
+    LaunchedEffect(uiState.dialogueTurns.size, uiState.dialogueSending) {
+        yield()
+        scrollState.scrollTo(scrollState.maxValue)
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0x99000000))
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = {})
             }
-            Text(
-                text = "模板计划 · 1 Scene · 3 必需 + 1 可选 Shot（离线规则生成，非 LLM）",
-                style = MaterialTheme.typography.bodySmall,
-                color = Color.White.copy(alpha = 0.65f)
-            )
-            uiState.errorMessage?.let { error ->
+    ) {
+        Surface(
+            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+            color = Color(0xF21B1B1F),
+            contentColor = Color.White,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .fillMaxHeight(0.78f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .navigationBarsPadding()
+                    .imePadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = "与 AI 导演对话",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                        Text(
+                            text = if (uiState.dialogueProviderIsMock) {
+                                "离线模拟对话（非真实 API）"
+                            } else {
+                                "真实 API 对话 · ${uiState.settings.model}"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.65f)
+                        )
+                    }
+                    TextButton(onClick = onClose) {
+                        Text("结束对话", color = Color(0xFF90CAF9))
+                    }
+                }
                 Text(
-                    text = error,
+                    text = if (uiState.speechInputAvailable) {
+                        "按住说话，松开后发送语音指令。"
+                    } else {
+                        "本机暂无可用的语音识别服务，当前使用文字对话兜底；语音输入接口（SpeechInput）已预留。"
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFFF8A80)
+                    color = Color.White.copy(alpha = 0.68f),
+                    modifier = Modifier.padding(horizontal = 16.dp)
                 )
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(scrollState)
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (uiState.dialogueTurns.isEmpty()) {
+                        Text(
+                            text = "直接说出拍摄目标（如“拍一段 30 秒校园演出短片”），或者问：“现在画面怎么样？”“开启导演模式”“下一个镜头”。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.7f)
+                        )
+                    }
+                    uiState.dialogueTurns.forEach { turn ->
+                        val isUser = turn.role == DialogueRole.USER
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (isUser) Color(0xFF2F6FEB) else Color(0xFF2C2C33),
+                                contentColor = Color.White,
+                                modifier = Modifier.fillMaxWidth(0.86f)
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = if (isUser) "你" else "AI 导演",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White.copy(alpha = 0.65f)
+                                    )
+                                    Text(
+                                        text = turn.text,
+                                        style = MaterialTheme.typography.bodyMedium
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (uiState.dialogueSending) {
+                        Text(
+                            text = "AI 导演正在思考…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White.copy(alpha = 0.7f)
+                        )
+                    }
+                    uiState.dialogueError?.let { error ->
+                        Text(
+                            text = "错误：$error",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFF8A80)
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = uiState.dialogueInput,
+                        onValueChange = onInputChange,
+                        placeholder = {
+                            Text("输入想对导演说的话", color = Color.White.copy(alpha = 0.5f))
+                        },
+                        modifier = Modifier.weight(1f),
+                        maxLines = 3,
+                        colors = darkFieldColors()
+                    )
+                    Button(
+                        onClick = onSubmit,
+                        enabled = uiState.dialogueInput.isNotBlank() && !uiState.dialogueSending
+                    ) {
+                        Text("发送")
+                    }
+                }
             }
         }
     }

@@ -6,6 +6,12 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.scenecue.AppContainer
 import com.scenecue.data.live.LiveSettings
+import com.scenecue.domain.dialogue.DialogueIntent
+import com.scenecue.domain.dialogue.DialogueIntentRouter
+import com.scenecue.domain.dialogue.DialogueOutcome
+import com.scenecue.domain.dialogue.DialogueRequest
+import com.scenecue.domain.dialogue.DialogueRole
+import com.scenecue.domain.dialogue.DialogueTurn
 import com.scenecue.domain.engine.DirectorState
 import com.scenecue.domain.live.LiveAnalysisCoordinator
 import com.scenecue.domain.live.LiveFrame
@@ -47,7 +53,9 @@ class LiveViewModel(
         LiveUiState(
             settings = initialSettings,
             activeProviderIsMock = initialSettings.isMockEffective,
-            activeProviderLabel = providerLabel(initialSettings)
+            activeProviderLabel = providerLabel(initialSettings),
+            dialogueProviderIsMock = initialSettings.isMockEffective,
+            speechInputAvailable = container.speechInput.isAvailable
         )
     )
     val uiState: StateFlow<LiveUiState> = _ui.asStateFlow()
@@ -57,6 +65,7 @@ class LiveViewModel(
     private var frameJob: Job? = null
     private val frameCache = LinkedHashMap<Long, LiveFrame>()
     private val metricsExtractor = JpegFrameMetricsExtractor()
+    private val dialogueHistory = mutableListOf<DialogueTurn>()
 
     init {
         viewModelScope.launch {
@@ -82,6 +91,7 @@ class LiveViewModel(
         closeSession()
         frameCache.clear()
         metricsExtractor.reset()
+        dialogueHistory.clear()
         viewModelScope.launch {
             _ui.update {
                 it.copy(
@@ -89,6 +99,9 @@ class LiveViewModel(
                     liveRunning = false,
                     previewFrame = null,
                     localMetrics = null,
+                    dialogueTurns = emptyList(),
+                    dialogueInput = "",
+                    dialogueError = null,
                     errorMessage = null,
                     statusMessage = "正在生成模板计划…"
                 )
@@ -130,6 +143,14 @@ class LiveViewModel(
     }
 
     fun beginVoiceDialogue() {
+        val settings = settingsStore.load()
+        _ui.update {
+            it.copy(
+                dialogueError = null,
+                dialogueProviderIsMock = settings.isMockEffective,
+                speechInputAvailable = container.speechInput.isAvailable
+            )
+        }
         engine.enterDialogueMode()
     }
 
@@ -139,6 +160,146 @@ class LiveViewModel(
 
     fun setDirectorModeEnabled(enabled: Boolean) {
         engine.setDirectorModeEnabled(enabled)
+    }
+
+    fun onDialogueInputChange(text: String) {
+        _ui.update { it.copy(dialogueInput = text) }
+    }
+
+    fun submitDialogue() {
+        val text = _ui.value.dialogueInput.trim()
+        if (text.isEmpty() || _ui.value.dialogueSending) return
+        val historySnapshot = dialogueHistory.toList()
+        _ui.update { it.copy(dialogueInput = "", dialogueSending = true, dialogueError = null) }
+        appendDialogueTurn(DialogueRole.USER, text)
+        viewModelScope.launch {
+            try {
+                val result = processDialogue(text, historySnapshot)
+                appendDialogueTurn(DialogueRole.DIRECTOR, result.reply)
+                _ui.update { it.copy(dialogueSending = false, dialogueError = result.error) }
+                container.voiceOutput.speak(result.reply)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = "对话失败：${e.message ?: e::class.java.simpleName}"
+                appendDialogueTurn(DialogueRole.DIRECTOR, message)
+                _ui.update { it.copy(dialogueSending = false, dialogueError = message) }
+            }
+        }
+    }
+
+    private data class DialogueReply(val reply: String, val error: String? = null)
+
+    private suspend fun processDialogue(
+        text: String,
+        historySnapshot: List<DialogueTurn>
+    ): DialogueReply {
+        val current = _ui.value
+        val project = current.project ?: return createPlanFromDialogue(text)
+        val settings = settingsStore.load()
+        _ui.update { it.copy(dialogueProviderIsMock = settings.isMockEffective) }
+        return when (DialogueIntentRouter.route(text)) {
+            DialogueIntent.ENABLE_DIRECTOR_MODE -> {
+                engine.setDirectorModeEnabled(true)
+                DialogueReply("已开启导演模式。关闭对话后我会显示主动建议。")
+            }
+            DialogueIntent.DISABLE_DIRECTOR_MODE -> {
+                engine.setDirectorModeEnabled(false)
+                DialogueReply("已关闭导演模式，回到观察模式。")
+            }
+            DialogueIntent.NEXT_SHOT -> switchShotByDialogue(offset = 1)
+            DialogueIntent.PREVIOUS_SHOT -> switchShotByDialogue(offset = -1)
+            DialogueIntent.SHOT_DONE -> DialogueReply(
+                "拍摄保存与覆盖联动将在 G1.4 接入；当前还不能标记镜头完成。"
+            )
+            DialogueIntent.UNKNOWN -> {
+                val state = engine.state.value
+                val shotItem = _ui.value.currentShot
+                    ?: project.toShotItems().firstOrNull { it.shot.id == state.shotId }
+                val request = DialogueRequest(
+                    project = project,
+                    sceneTitle = shotItem?.sceneTitle,
+                    shot = shotItem?.shot,
+                    latestAnalysis = state.liveAnalysis,
+                    localMetricsSummary = _ui.value.localMetrics?.toSummary(),
+                    history = historySnapshot,
+                    userText = text
+                )
+                val provider = container.createDialogueProvider(settings)
+                when (val outcome = provider.reply(request)) {
+                    is DialogueOutcome.Success -> DialogueReply(outcome.reply)
+                    is DialogueOutcome.Failure -> DialogueReply(
+                        reply = "AI 导演暂时无法回答（${outcome.code}）：${outcome.message}",
+                        error = "${outcome.code}: ${outcome.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun createPlanFromDialogue(text: String): DialogueReply {
+        closeSession()
+        frameCache.clear()
+        metricsExtractor.reset()
+        val project = planService.createPlan(
+            CreativeIntent(text = text, targetDurationSec = 30)
+        )
+        withContext(Dispatchers.IO) { store.saveSnapshot(project) }
+        engine.bindPlan(project)
+        engine.startLive()
+        val items = project.toShotItems()
+        val settings = settingsStore.load()
+        _ui.update { current ->
+            current.copy(
+                generatingPlan = false,
+                project = project,
+                shots = items,
+                previewFrame = null,
+                analysisFrame = null,
+                localMetrics = null,
+                liveRunning = false,
+                taskText = text,
+                dialogueProviderIsMock = settings.isMockEffective,
+                statusMessage = "已生成模板计划（1 Scene · 3 必需 + 1 可选 Shot），并进入 2D Live 指导",
+                errorMessage = null
+            )
+        }
+        startAnalysis()
+        engine.enterDialogueMode()
+        val firstShot = items.firstOrNull()?.shot?.title ?: "第一个镜头"
+        return DialogueReply(
+            "好的，已根据你的目标生成拍摄计划（1 个场景，3 个必需镜头 + 1 个可选镜头），" +
+                "当前镜头是「$firstShot」。默认处于观察模式；需要我主动指导时可以说“开启导演模式”。"
+        )
+    }
+
+    private fun switchShotByDialogue(offset: Int): DialogueReply {
+        val items = _ui.value.shots
+        if (items.isEmpty()) return DialogueReply("当前没有可切换的镜头。")
+        if (items.size == 1) return DialogueReply("当前计划只有这一个镜头。")
+        val phase = engine.state.value.phase
+        if (phase != DirectorPhase.POSITIONING && phase != DirectorPhase.READY_TO_CAPTURE) {
+            return DialogueReply("当前阶段无法切换镜头。")
+        }
+        val currentId = engine.state.value.shotId ?: _ui.value.currentShot?.shot?.id
+        val currentIndex = items.indexOfFirst { it.shot.id == currentId }.takeIf { it >= 0 } ?: 0
+        val targetIndex = (currentIndex + offset + items.size) % items.size
+        val target = items[targetIndex]
+        switchShot(target.shot.id)
+        return if (engine.state.value.shotId == target.shot.id) {
+            DialogueReply("已切换到${if (offset > 0) "下一个" else "上一个"}镜头「${target.shot.title}」。")
+        } else {
+            DialogueReply("切换镜头失败：${engine.state.value.lastError ?: "未知原因"}")
+        }
+    }
+
+    private fun appendDialogueTurn(role: DialogueRole, text: String) {
+        val turn = DialogueTurn(role, text, System.currentTimeMillis())
+        dialogueHistory += turn
+        while (dialogueHistory.size > MAX_DIALOGUE_TURNS) {
+            dialogueHistory.removeAt(0)
+        }
+        _ui.update { it.copy(dialogueTurns = dialogueHistory.toList()) }
     }
 
     fun startAnalysis() {
@@ -278,6 +439,7 @@ class LiveViewModel(
             useMock = useMock
         )
         settingsStore.save(merged)
+        _ui.update { it.copy(dialogueProviderIsMock = merged.isMockEffective) }
         applySettingsToUi(merged)
     }
 
@@ -379,6 +541,7 @@ class LiveViewModel(
     override fun onCleared() {
         closeSession()
         engine.stopLive()
+        container.voiceOutput.stop()
         super.onCleared()
     }
 
@@ -402,5 +565,6 @@ class LiveViewModel(
         const val DEMO_ASSET_PATH = "live_demo/demo_stage.mp4"
         const val FRAME_INTERVAL_MS = 1_000L
         private const val FRAME_CACHE_LIMIT = 30
+        private const val MAX_DIALOGUE_TURNS = 60
     }
 }

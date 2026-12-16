@@ -17,6 +17,7 @@
 | 真机实测（抽帧/UI/切镜头/断网/返回） | 已完成（PLV110 / Android 16） | 无线调试真机实测记录见第 4 节 |
 | G1.1 相机主界面 + 三态模式 | 已完成（真机） | 应用直接进入相机为主的 Live 工作台；`DirectingMode` 区分观察中/对话中/导演模式；按住说话与拍摄为明确占位；计划/详情收进底部抽屉；记录见第 5 节 |
 | G1.2 多模态 API + 场景理解 | 已完成（真机） | 本地快速感知（亮度/对比度/清晰度/帧间变化/稳定性）进入 HUD 与 Provider 上下文；观察模式展示场景观察摘要；真机 UI 验证真实 `deepseek-flash` 场景理解；记录见第 6 节 |
+| G1.3 对话内核 + TTS（无 ASR 依赖方案） | 已完成（真机文字兜底 + TTS） | 对话上下文、意图路由、Mock/真实对话 Provider、对话气泡、系统 TTS 播报；本机无系统 ASR，使用文字对话兜底并预留 `SpeechInput`；记录见第 7 节 |
 
 ## 2. 真实 API 冒烟记录
 
@@ -42,10 +43,10 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 
 ## 3. 单测与构建
 
-- 常规全量测试：`84 tests, 0 failed, 1 skipped`
-  - 83 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
+- 常规全量测试：`93 tests, 0 failed, 1 skipped`
+  - 92 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
   - 额外在 `SCENECUE_RUN_REAL_API_SMOKE=1` 下单独执行 `RealApiSmokeTest`：通过（`1 test completed, 0 failed`）
-  - 分布：G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）；G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）；G1.2 6 个（LocalFrameAnalyzer 6）；可选真实 API 冒烟 1 个
+  - 分布：G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）；G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）；G1.2 6 个（LocalFrameAnalyzer 6）；G1.3 9 个（DialogueIntentRouter 3 / MockDialogueProvider 3 / OpenAiCompatibleDialogueProvider 3）；可选真实 API 冒烟 1 个
 - 构建：`:app:testDebugUnitTest :app:assembleDebug` 成功；Debug APK：`app/build/outputs/apk/debug/app-debug.apk`
 - 路径说明：项目位于中文路径 `硅\SceneCue`，使用 `scripts/run-gradle.bat`（`subst` 临时 ASCII 盘符）执行 Gradle；直接在该路径跑单测仍会触发 Gradle/Windows argfile 编码问题。
 
@@ -126,3 +127,40 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 - 当前本地感知帧率与视频模拟一致为 1 fps；接入 CameraX 后会提升为相机预览/分析帧率（G1.4）。
 - deepseek-flash 为推理模型，真机单次分析约数秒到十秒级，UI 会保持“观察/分析中”诚实状态；后续 G1.3 对话模型与视觉模型分离选型时再评估延迟。
 - 真实 API 请求仍需在 debug 构建设置中手动填入测试 Key；正式阶段改为商家 API/后端。
+## 7. G1.3 对话内核 + TTS 记录（2026-12-16）
+
+### 设备能力与方案选择
+
+- PLV110 上没有可用的系统语音识别服务（RecognitionService / RECOGNIZE_SPEECH 均为空），所以按用户选择采用“无 ASR 依赖方案”：先落地对话内核、意图路由、TTS 与文字对话兜底，SpeechInput 接口预留，后续可接云端或离线 ASR。
+- 设备有系统 TTS 服务（com.oplus.ttsaccessibilityengine）；已在 AndroidManifest.xml 增加 ndroid.intent.action.TTS_SERVICE queries（Android 11+ 包可见性），真机日志确认 TTS ready 与播放请求成功。
+
+### 实现摘要
+
+- domain/dialogue：DialogueTurn / DialogueRequest / DialogueOutcome / DialogueProvider；DialogueIntentRouter 本地确定性解析“开启/关闭导演模式、下一个/上一个镜头、拍好了”等指令，不依赖远程模型。
+- data/dialogue：
+  - MockDialogueProvider：离线、上下文相关的确定性回复（提及当前镜头、最新画面摘要/建议、调整请求等）；
+  - OpenAiCompatibleDialogueProvider：OpenAI 兼容 chat/completions 文本对话，携带当前项目/场景/镜头约束、最新分析、本地指标和最近 10 条历史；错误映射与视觉 Provider 一致；
+  - 对话来源在面板中明确标注“离线模拟对话（非真实 API）”或“真实 API 对话 · 模型名”。
+- domain/voice + platform/voice：VoiceOutput / SpeechInput 接口；UnavailableSpeechInput 预留；AndroidTtsVoiceOutput 中文优先 TTS（失败回退默认语言），播报回复并以 QUEUE_FLUSH 打断上一条。
+- UI/流程：
+  - 打开应用默认相机观察界面（不再显示居中任务卡），无项目时按住/点击说话按钮进入 DIALOGUE 并打开对话面板；
+  - 对话面板：来源标注、说明（本机无 ASR → 文字兜底 / SpeechInput 已预留）、历史对话气泡、输入框、发送、结束对话；发送中显示“AI 导演正在思考…”；
+  - 无项目时发送文字目标 → 生成模板计划、保存快照、进入 POSITIONING、自动开始视频模拟、保持对话模式并回复确认（TTS 播报）；结束对话回到观察模式；
+  - 已有项目时：本地指令直接改状态（导演模式开关、切镜头、拍好了 提示 G1.4 接入）；其他问题交给对话 Provider（携带当前上下文与历史），回复 TTS 播报；对话历史上限 60 轮；
+  - DirectingMode.DIALOGUE 现在允许在 PLANNING 进入，对话期间切镜头保持对话模式；BackHandler 支持返回关闭对话/抽屉。
+
+### 真机验证（PLV110 / Android 16 / 无线 ADB）
+
+1. 安装新 APK 启动：直接进入相机观察界面（无居中任务卡、无项目时隐藏导演模式开关），底部“按住说话 · 与 AI 导演沟通”可用；点击后进入“对话中”并打开“与 AI 导演对话”面板，明确显示“离线模拟对话（非真实 API）”和“本机暂无可用的语音识别服务，当前使用文字对话兜底；SpeechInput 已预留”。
+2. 在对话输入框输入拍摄目标 shoot a 30s campus stage short film 并发送：
+   - 自动生成模板计划（1 Scene、3 必需 + 1 可选 Shot），进入 POSITIONING 并开始视频模拟；
+   - 对话气泡显示用户目标与 AI 回复“好的，已根据你的目标生成拍摄计划…当前镜头是「舞台全景」。默认处于观察模式…”，面板保持对话中；
+   - logcat：SceneCueTts: TTS ready langResult=1，speak len=83 result=0（系统 TTS 接受播报）。
+3. 点击“结束对话”：面板关闭，主界面回到“观察中”，视频模拟持续运行并显示 本地感知、场景观察；无 FATAL/AndroidRuntime 崩溃。
+4. 单元测试覆盖意图路由、Mock 对话上下文回复、OpenAI 兼容对话请求构造/上下文与历史注入/401/429/空响应/缺 Key。
+
+### 尚未接入（按计划）
+
+- 真实 ASR：SpeechInput 尚未接平台实现（本机无系统识别服务）；后续需选择云端 ASR（/audio/transcriptions 类接口，需 ASR baseUrl/model/key）或离线 ASR 模型。
+- 对话内核的真实 API 真机端到端（Mock 对话已真机验证；真实对话 Provider 已由 MockWebServer 单测覆盖，待与 ASR/Key 一起在真机验证）。
+- Take/Coverage 联动与真实拍摄（G1.4）。

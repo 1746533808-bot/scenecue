@@ -356,13 +356,32 @@ class LiveDirectorTest {
         assertFalse(stopped.directorModeEnabled)
         assertEquals(DirectingMode.OBSERVING, stopped.directingMode)
 
-        val planning = PhaseReducer.reduce(
+        val planningDialogue = PhaseReducer.reduce(
             state(phase = DirectorPhase.PLANNING),
             DirectorEvent.EnterDialogueMode,
             context
         )
-        assertFalse(planning.accepted)
-        assertEquals(DirectingMode.OBSERVING, planning.state.directingMode)
+        assertTrue(planningDialogue.accepted)
+        assertEquals(DirectingMode.DIALOGUE, planningDialogue.state.directingMode)
+        val planningExit = PhaseReducer.reduce(
+            planningDialogue.state,
+            DirectorEvent.ExitDialogueMode,
+            context
+        ).state
+        assertEquals(DirectingMode.OBSERVING, planningExit.directingMode)
+
+        val dialogueEnabled = PhaseReducer.reduce(
+            enabled,
+            DirectorEvent.EnterDialogueMode,
+            context
+        ).state
+        val switchedDuringDialogue = PhaseReducer.reduce(
+            dialogueEnabled,
+            DirectorEvent.SwitchLiveShot(TestFixtures.CLOSE_ID),
+            context
+        ).state
+        assertTrue(switchedDuringDialogue.directorModeEnabled)
+        assertEquals(DirectingMode.DIALOGUE, switchedDuringDialogue.directingMode)
 
         val planningToggle = PhaseReducer.reduce(
             state(phase = DirectorPhase.PLANNING),

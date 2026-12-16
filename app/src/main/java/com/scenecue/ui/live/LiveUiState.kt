@@ -1,6 +1,7 @@
 package com.scenecue.ui.live
 
 import com.scenecue.data.live.LiveSettings
+import com.scenecue.domain.dialogue.DialogueTurn
 import com.scenecue.domain.engine.DirectorState
 import com.scenecue.domain.live.LiveFrame
 import com.scenecue.domain.model.Project
@@ -30,7 +31,13 @@ data class LiveUiState(
     val settings: LiveSettings = LiveSettings(),
     val showSettings: Boolean = false,
     val statusMessage: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val dialogueTurns: List<DialogueTurn> = emptyList(),
+    val dialogueInput: String = "",
+    val dialogueSending: Boolean = false,
+    val dialogueProviderIsMock: Boolean = true,
+    val dialogueError: String? = null,
+    val speechInputAvailable: Boolean = false
 )
 
 fun Project.toShotItems(): List<ShotItem> =

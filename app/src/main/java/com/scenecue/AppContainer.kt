@@ -1,6 +1,8 @@
 package com.scenecue
 
 import android.content.Context
+import com.scenecue.data.dialogue.MockDialogueProvider
+import com.scenecue.data.dialogue.OpenAiCompatibleDialogueProvider
 import com.scenecue.data.live.LiveSettings
 import com.scenecue.data.live.LiveSettingsStore
 import com.scenecue.data.live.MockLiveAnalysisProvider
@@ -8,12 +10,17 @@ import com.scenecue.data.live.OpenAiCompatibleLiveProvider
 import com.scenecue.data.live.PrefsLiveSettingsStore
 import com.scenecue.data.local.JsonProjectStore
 import com.scenecue.data.local.ProjectStore
+import com.scenecue.domain.dialogue.DialogueProvider
 import com.scenecue.domain.engine.DirectorEngine
 import com.scenecue.domain.live.LiveAnalysisCoordinator
 import com.scenecue.domain.live.LiveAnalysisProvider
 import com.scenecue.domain.live.LiveAnalysisSink
 import com.scenecue.domain.plan.ProjectPlanService
 import com.scenecue.domain.plan.TemplateProjectPlanService
+import com.scenecue.domain.voice.SpeechInput
+import com.scenecue.domain.voice.UnavailableSpeechInput
+import com.scenecue.domain.voice.VoiceOutput
+import com.scenecue.platform.voice.AndroidTtsVoiceOutput
 import kotlinx.coroutines.CoroutineScope
 import okhttp3.OkHttpClient
 
@@ -27,6 +34,8 @@ class AppContainer(context: Context) {
     val projectPlanService: ProjectPlanService = TemplateProjectPlanService()
     val liveSettingsStore: LiveSettingsStore = PrefsLiveSettingsStore(appContext)
     val directorEngine: DirectorEngine = DirectorEngine()
+    val voiceOutput: VoiceOutput = AndroidTtsVoiceOutput(appContext)
+    val speechInput: SpeechInput = UnavailableSpeechInput
 
     private val liveHttpClient: OkHttpClient by lazy {
         OpenAiCompatibleLiveProvider.defaultClient()
@@ -53,4 +62,16 @@ class AppContainer(context: Context) {
         sink = sink,
         scope = scope
     )
+
+    fun createDialogueProvider(settings: LiveSettings): DialogueProvider =
+        if (settings.isMockEffective) {
+            MockDialogueProvider()
+        } else {
+            OpenAiCompatibleDialogueProvider(
+                apiKey = settings.apiKey,
+                baseUrl = settings.baseUrl,
+                model = settings.model,
+                client = liveHttpClient
+            )
+        }
 }
