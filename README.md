@@ -130,8 +130,8 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 
 ## 验证记录（2026-12-16）
 
-- `:app:testDebugUnitTest`：103 个测试，0 failed / 1 skipped（跳过的是默认门禁的 `RealApiSmokeTest`）
-  - 常规 102 个全部通过：原 G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 7 / PhaseReducer 14 / ProjectPlanService 3）+ G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）+ G1.2 本地感知 6 个（LocalFrameAnalyzer 6）+ G1.3 对话 9 个（DialogueIntentRouter 3 / MockDialogueProvider 3 / OpenAiCompatibleDialogueProvider 3）+ 底部双入口交互状态机 8 个（InputInteractionReducer 8）+ G1.4 存储 2 个（loadLatestProject 2）
+- `:app:testDebugUnitTest`：105 个测试，0 failed / 1 skipped（跳过的是默认门禁的 `RealApiSmokeTest`）
+  - 常规 104 个全部通过：基础/存储 41 个（Schema 5 / Coverage 10 / JsonProjectStore 8 / PhaseReducer 14 / ProjectPlanService 4）+ G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）+ G1.2 本地感知 6 个（LocalFrameAnalyzer 6）+ G1.3 对话 9 个（DialogueIntentRouter 3 / MockDialogueProvider 3 / OpenAiCompatibleDialogueProvider 3）+ 底部双入口交互状态机 8 个（InputInteractionReducer 8）
   - 真实 API 冒烟（`SCENECUE_RUN_REAL_API_SMOKE=1` 单独执行）：通过，`deepseek-flash` @ `api.deepseek.com`，约 8988 ms，返回并解析为 `analysisStatus=PARTIAL`、`goalMatch=PARTIAL`、`decision=RETRY`；脱敏记录见 `app/build/reports/live_api_smoke.txt`
 - `:app:assembleDebug`：成功
 - APK：`app/build/outputs/apk/debug/app-debug.apk`（约 10.2 MB，含合成测试视频）
