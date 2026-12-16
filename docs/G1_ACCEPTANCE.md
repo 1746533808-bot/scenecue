@@ -16,6 +16,7 @@
 | 重跑测试并提交 Git | 已完成 | 见第 3 节与 Git 提交历史 |
 | 真机实测（抽帧/UI/切镜头/断网/返回） | 已完成（PLV110 / Android 16） | 无线调试真机实测记录见第 4 节 |
 | G1.1 相机主界面 + 三态模式 | 已完成（真机） | 应用直接进入相机为主的 Live 工作台；`DirectingMode` 区分观察中/对话中/导演模式；按住说话与拍摄为明确占位；计划/详情收进底部抽屉；记录见第 5 节 |
+| G1.2 多模态 API + 场景理解 | 已完成（真机） | 本地快速感知（亮度/对比度/清晰度/帧间变化/稳定性）进入 HUD 与 Provider 上下文；观察模式展示场景观察摘要；真机 UI 验证真实 `deepseek-flash` 场景理解；记录见第 6 节 |
 
 ## 2. 真实 API 冒烟记录
 
@@ -41,10 +42,10 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 
 ## 3. 单测与构建
 
-- 常规全量测试：`78 tests, 0 failed, 1 skipped`
-  - 77 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
+- 常规全量测试：`84 tests, 0 failed, 1 skipped`
+  - 83 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
   - 额外在 `SCENECUE_RUN_REAL_API_SMOKE=1` 下单独执行 `RealApiSmokeTest`：通过（`1 test completed, 0 failed`）
-  - 分布：G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）；G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）；可选真实 API 冒烟 1 个
+  - 分布：G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）；G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）；G1.2 6 个（LocalFrameAnalyzer 6）；可选真实 API 冒烟 1 个
 - 构建：`:app:testDebugUnitTest :app:assembleDebug` 成功；Debug APK：`app/build/outputs/apk/debug/app-debug.apk`
 - 路径说明：项目位于中文路径 `硅\SceneCue`，使用 `scripts/run-gradle.bat`（`subst` 临时 ASCII 盘符）执行 Gradle；直接在该路径跑单测仍会触发 Gradle/Windows argfile 编码问题。
 
@@ -99,3 +100,29 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 - 真实 CameraX 取景/录制与 Take/Coverage 联动（G1.4）；
 - 真实语音 ASR/TTS、对话与指令路由（G1.3）；
 - 真实 API 的真机 UI 端到端（仍由 JVM 冒烟 + MockWebServer 单测覆盖）。
+## 6. G1.2 多模态 API + 场景理解记录（2026-12-16）
+
+### 实现摘要
+
+- 本地快速感知（高频、设备端）：新增 domain/perception/LocalFrameAnalyzer（纯 Kotlin，可单测）与 platform/media/JpegFrameMetricsExtractor（JPEG 降采样解码 → 灰度 → 指标）。每帧计算亮度、对比度、清晰度（平均 |Laplacian|）、帧间变化分与画面是否稳定；主界面 HUD 显示“本地感知：亮度… · 清晰度… · 画面稳定/画面有变化”。
+- 本地指标进入上下文：摘要写入 LiveShotContext.localMetricsSummary，Provider prompt 中标注为粗略估计、不能替代视觉判断；便于模型结合本地稳定性/清晰度做分析，同时不把本地指标当作精确测量。
+- 场景观察展示：OBSERVING 模式主界面底部气泡显示模型返回的“场景观察”摘要（sceneDescription + 提示开启导演模式查看主动建议）；完整场景描述、主体、空间关系、画面问题、目标匹配、置信度/异常仍在“计划/详情”抽屉。
+- 观察模式仍不主动给导演建议；导演模式开关与对话模式行为保持用户控制。
+
+### 真机验证（PLV110 / Android 16 / 无线 ADB）
+
+1. 安装新 APK → 底部任务卡 → 生成计划并自动开始视频模拟：
+   - 主界面在主体识别下方显示 本地感知：亮度偏暗 · 清晰度清晰 · 画面稳定（随合成画面变化更新）；
+   - 观察模式底部显示 场景观察 与离线模拟的场景描述，并提示“开启导演模式可查看主动建议”；
+   - 模式保持“观察中”，分析结果不会自动开启导演模式。
+2. 真实 API 真机 UI 验证（debug 设置临时填入测试 Key，关闭离线模拟）：
+   - 重启后生成计划，主界面状态显示 AI 正在分析当前画面…，随后主体识别更新为真实模型返回的 主唱（合成替身） / 左上彩色圆形元素 / 右上彩色圆形元素；
+   - 打开“计划/详情”抽屉：展示结果来源：真实 API · deepseek-flash、分析对应帧：frameId 19 · 00:19（与当前预览一致）；场景描述完整识别合成占位素材（简化人形主唱、左上黄色圆形、右上紫色圆形、测试说明文字与时间码），并给出主体、空间关系、置信度等结构化内容；
+   - 运行期间无 FATAL/AndroidRuntime 崩溃。
+3. 验证后已清除设备上的测试 Key 与设置（恢复默认 Base URL、离线模拟），未写入日志或仓库。
+
+### 说明与限制
+
+- 当前本地感知帧率与视频模拟一致为 1 fps；接入 CameraX 后会提升为相机预览/分析帧率（G1.4）。
+- deepseek-flash 为推理模型，真机单次分析约数秒到十秒级，UI 会保持“观察/分析中”诚实状态；后续 G1.3 对话模型与视觉模型分离选型时再评估延迟。
+- 真实 API 请求仍需在 debug 构建设置中手动填入测试 Key；正式阶段改为商家 API/后端。

@@ -1,6 +1,6 @@
-# SceneCue（G0 基线 + G1 Live AI 导演能力 + G1.1 相机主界面）
+# SceneCue（G0 基线 + G1 Live AI 导演能力 + G1.1 相机主界面 + G1.2 场景理解）
 
-通用 AI 影像导演的 Android 产品工程。当前已完成 G0 工程基线、G1 Live AI 导演的 Phase 1–4，以及 G1.1 相机主界面重构：**打开应用直接进入相机为主的 Live 工作台（视频模拟占位）→ 多模态 API → 结构化分析 → 三态导演交互**。G1 不包含实时 CameraX 采集、AR 机位、精确移动、拍摄保存和覆盖闭环，`LiveFrameSource` 已为后续 CameraX 预留接口；语音输入输出与真实拍摄目前是明确标注的占位入口。
+通用 AI 影像导演的 Android 产品工程。当前已完成 G0 工程基线、G1 Live AI 导演的 Phase 1–4、G1.1 相机主界面重构，以及 G1.2 多模态场景理解与本地快速感知：**打开应用直接进入相机为主的 Live 工作台（视频模拟占位）→ 本地快速感知 + 多模态 API 低频场景理解 → 结构化分析 → 用户控制的三态导演交互**。G1 不包含实时 CameraX 采集、AR 机位、精确移动、拍摄保存和覆盖闭环，`LiveFrameSource` 已为后续 CameraX 预留接口；语音输入输出与真实拍摄目前是明确标注的占位入口。
 
 ## 当前已完成
 
@@ -26,6 +26,8 @@
 - `domain/engine` 加法扩展：`DirectorState` live 字段、`DirectorEvent` live 事件、`PhaseReducer` live 分支（校验 context/frameId，不自动改 phase/shot，不自动切镜头）、`DirectorEngine` 具体实现
   - 记录实际产出结果的 `liveAnalysisProviderId` 与结果帧 `liveResultContext`（来源标注与帧对齐不随设置切换而漂移）
   - `DirectingMode` 三态：默认 `OBSERVING`（观察中，静默更新视觉提示）；用户按住说话进入 `DIALOGUE`（对话中）；`DIRECTING`（导演模式）只能由用户显式开启/关闭（`directorModeEnabled` 用户偏好），分析结果不会自动切换模式；与 `DirectorPhase` 解耦
+- `domain/perception/LocalFrameAnalyzer` + `platform/media/JpegFrameMetricsExtractor`（G1.2）：每帧在设备端快速计算亮度/对比度/清晰度（Laplacian）/帧间变化与稳定性，作为高频视觉提示源；摘要写入 `LiveShotContext.localMetricsSummary` 并进入 Provider prompt，HUD 显示“本地感知：亮度… · 清晰度… · 画面稳定/有变化”
+- 场景理解：`OBSERVING` 模式主界面显示模型返回的场景观察摘要（不再只有通用占位文案），详细场景描述/主体/空间关系/画面问题/目标匹配等在“计划/详情”抽屉中查看；真实 API 已在真机 UI 端到端验证（`真实 API · deepseek-flash`，正确识别合成测试画面）
 - `platform/media/VideoFileFrameSource`：从 assets/本地 URI 每 1 秒抽 JPEG 帧；无相机权限要求
 - `ui/live`：**G1.1 相机为主界面**（`SceneCueRoot` 直接进入 `LiveScreen`，不再有项目管理首页）
   - 全屏预览（视频模拟占位 + 三分线构图参考 + 分析帧近似框）、顶部 LIVE / SCENE·SHOT / 模式徽标、底部导演建议气泡 + 镜头缺失项 + 按住说话按钮 + 用户拍摄按钮
@@ -78,10 +80,10 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 
 ## 已知边界与未完成项
 
-- 真实 API 冒烟已完成：`deepseek-flash` @ `api.deepseek.com`，合成测试帧返回 `SUCCESS`（约 9 秒，完整解析为 LiveAnalysis）；详见 `docs/G1_ACCEPTANCE.md`。`deepseek-flash` 会消耗推理 token，请求 `max_tokens` 已设为 8192。
-- 真机实测已完成（PLV110 / Android 16 / 无线 ADB）：旧版 Live 链路见 `docs/G1_ACCEPTANCE.md` 第 4 节；G1.1 相机主界面（直接进入工作台、底部任务卡、自动开始模拟、默认观察模式、用户手动开启/关闭导演模式、按住说话在导开/关两种情况下分别回到导演/观察、拍摄占位、计划/详情抽屉与切镜头）见第 5 节。
-- G1.1 仅完成交互骨架：真实 CameraX 取景/录制、真实语音 ASR/TTS 与对话、Take/Coverage 联动尚未接入（分别在 G1.3/G1.4 计划）；当前语音和拍摄按钮均明确占位。
-- 后续阶段（按计划暂缓，不在本轮继续加）：G1.2 多模态场景理解深化、G1.3 实时语音、G1.4 Shot/Take/Coverage + CameraX 拍摄闭环、P0 AR 真机证据复核、AR 录制 + 音频合流、空间探针、空间机位。
+- 真实 API 冒烟已完成：`deepseek-flash` @ `api.deepseek.com`，合成测试帧返回 `SUCCESS`（约 9 秒，完整解析为 LiveAnalysis）；详见 `docs/G1_ACCEPTANCE.md`。`deepseek-flash` 会消耗推理 token，请求 `max_tokens` 已设为 8192；G1.2 已在真机 UI 上验证真实 API 返回的场景理解（来源标注 `真实 API · deepseek-flash`，合成画面识别完整），验证后已清除测试 Key 并恢复离线模拟。
+- 真机实测已完成（PLV110 / Android 16 / 无线 ADB）：旧版 Live 链路见 `docs/G1_ACCEPTANCE.md` 第 4 节；G1.1 相机主界面见第 5 节；G1.2 本地感知与真实 API 场景观察见第 6 节。
+- 当前仍为视频模拟输入，尚无真实 CameraX 取景/录制（G1.4）和真实语音 ASR/TTS（G1.3）；语音和拍摄按钮均为明确占位。
+- 后续阶段：G1.3 实时语音输入输出与连续对话，G1.4 Shot/Take/Coverage + CameraX 拍摄闭环；之后再进入 P0 AR 真机证据复核、AR 录制 + 音频合流、空间探针与空间机位。
 
 ## 文档
 
@@ -94,10 +96,10 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 
 ## 验证记录（2026-12-16）
 
-- `:app:testDebugUnitTest`：78 个测试，0 failed / 1 skipped（跳过的是默认门禁的 `RealApiSmokeTest`）
-  - 常规 77 个全部通过：原 G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）+ G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）
+- `:app:testDebugUnitTest`：84 个测试，0 failed / 1 skipped（跳过的是默认门禁的 `RealApiSmokeTest`）
+  - 常规 83 个全部通过：原 G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）+ G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）+ G1.2 本地感知 6 个（LocalFrameAnalyzer 6）
   - 真实 API 冒烟（`SCENECUE_RUN_REAL_API_SMOKE=1` 单独执行）：通过，`deepseek-flash` @ `api.deepseek.com`，约 8988 ms，返回并解析为 `analysisStatus=PARTIAL`、`goalMatch=PARTIAL`、`decision=RETRY`；脱敏记录见 `app/build/reports/live_api_smoke.txt`
 - `:app:assembleDebug`：成功
 - APK：`app/build/outputs/apk/debug/app-debug.apk`（约 10.2 MB，含合成测试视频）
-- 真机/UI：PLV110（Android 16）无线调试实测通过（旧版 Live 链路见 `docs/G1_ACCEPTANCE.md` 第 4 节；G1.1 相机主界面、三态模式、按住说话占位、拍摄占位、计划/详情抽屉与切镜头见第 5 节）
+- 真机/UI：PLV110（Android 16）无线调试实测通过（旧版 Live 链路见 `docs/G1_ACCEPTANCE.md` 第 4 节；G1.1 相机主界面与用户控制三态见第 5 节；G1.2 本地感知行、场景观察摘要与真实 API 场景理解 UI 见第 6 节）
 - 说明：项目按用户要求位于 `C:\Users\FISHROSE\Desktop\硅\SceneCue`；`scripts/run-gradle.bat` / `scripts/run-gradle.ps1` 通过 `subst` 临时映射 ASCII 盘符规避 Windows 中文路径下 Gradle 测试 worker 的类路径编码问题（直接在该中文路径下运行 `gradlew.bat :app:testDebugUnitTest` 仍会失败）

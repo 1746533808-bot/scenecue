@@ -250,6 +250,9 @@ class OpenAiCompatibleLiveProvider(
         }
         appendLine()
         appendLine("Frame: frameId=${context.frameId}, frameTimestampMs=${context.frameTimestampMs}")
+        context.localMetricsSummary?.takeIf { it.isNotBlank() }?.let {
+            appendLine("- on-device localMetrics (rough estimate, not a substitute for your visual judgment): $it")
+        }
         append(
             "Analyze the attached frame against the project goal and all shot " +
                 "requirements/framing/duration constraints, then return the JSON only."

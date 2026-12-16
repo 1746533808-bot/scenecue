@@ -189,7 +189,8 @@ class OpenAiCompatibleLiveProviderTest {
             ),
             durationRange = DurationRange(3_000L, 6_000L),
             requirements = listOf("主体入框", "头顶留空间"),
-            acceptanceNotes = listOf("主体清晰", "无遮挡")
+            acceptanceNotes = listOf("主体清晰", "无遮挡"),
+            localMetricsSummary = "亮度正常(0.52), 清晰度可能模糊(0.08), 画面有变化(0.12)"
         )
         server.enqueue(MockResponse().setResponseCode(200).setBody(envelope(analysisJson)))
 
@@ -217,7 +218,9 @@ class OpenAiCompatibleLiveProviderTest {
             "ruleOfThirds=true",
             "notes=主体居中偏右",
             "durationRangeMs: 3000..6000",
-            "acceptanceNotes: 主体清晰; 无遮挡"
+            "acceptanceNotes: 主体清晰; 无遮挡",
+            "localMetrics (rough estimate",
+            "亮度正常(0.52), 清晰度可能模糊(0.08), 画面有变化(0.12)"
         ).forEach { expected ->
             assertTrue("prompt missing '$expected':\n$prompt", prompt.contains(expected))
         }

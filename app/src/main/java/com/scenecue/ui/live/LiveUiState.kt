@@ -4,6 +4,7 @@ import com.scenecue.data.live.LiveSettings
 import com.scenecue.domain.engine.DirectorState
 import com.scenecue.domain.live.LiveFrame
 import com.scenecue.domain.model.Project
+import com.scenecue.domain.perception.LocalFrameMetrics
 import com.scenecue.domain.model.Shot
 
 data class ShotItem(
@@ -23,6 +24,7 @@ data class LiveUiState(
     val liveRunning: Boolean = false,
     val previewFrame: LiveFrame? = null,
     val analysisFrame: LiveFrame? = null,
+    val localMetrics: LocalFrameMetrics? = null,
     val activeProviderIsMock: Boolean = true,
     val activeProviderLabel: String = "离线模拟（Mock）",
     val settings: LiveSettings = LiveSettings(),

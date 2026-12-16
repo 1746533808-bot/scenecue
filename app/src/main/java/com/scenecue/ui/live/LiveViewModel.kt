@@ -14,6 +14,8 @@ import com.scenecue.domain.live.LiveStatus
 import com.scenecue.domain.model.CreativeIntent
 import com.scenecue.domain.model.DirectorPhase
 import com.scenecue.domain.model.Project
+import com.scenecue.domain.perception.LocalFrameMetrics
+import com.scenecue.platform.media.JpegFrameMetricsExtractor
 import com.scenecue.platform.media.VideoFileFrameSource
 import com.scenecue.platform.media.VideoSource
 import kotlinx.coroutines.CancellationException
@@ -54,6 +56,7 @@ class LiveViewModel(
     private var coordinatorScope: CoroutineScope? = null
     private var frameJob: Job? = null
     private val frameCache = LinkedHashMap<Long, LiveFrame>()
+    private val metricsExtractor = JpegFrameMetricsExtractor()
 
     init {
         viewModelScope.launch {
@@ -78,12 +81,14 @@ class LiveViewModel(
         val text = _ui.value.taskText.trim().ifBlank { "拍一段 30 秒校园演出短片" }
         closeSession()
         frameCache.clear()
+        metricsExtractor.reset()
         viewModelScope.launch {
             _ui.update {
                 it.copy(
                     generatingPlan = true,
                     liveRunning = false,
                     previewFrame = null,
+                    localMetrics = null,
                     errorMessage = null,
                     statusMessage = "正在生成模板计划…"
                 )
@@ -103,6 +108,7 @@ class LiveViewModel(
                         shots = items,
                         previewFrame = null,
                         analysisFrame = null,
+                        localMetrics = null,
                         liveRunning = false,
                         statusMessage = "已生成模板计划（1 Scene · 3 必需 + 1 可选 Shot），并进入 2D Live 指导",
                         errorMessage = null
@@ -144,6 +150,7 @@ class LiveViewModel(
         }
         if (current.liveRunning) return
         closeSession()
+        metricsExtractor.reset()
 
         val settings = settingsStore.load()
         val isMock = settings.isMockEffective
@@ -167,6 +174,7 @@ class LiveViewModel(
                 settings = settings,
                 liveRunning = true,
                 previewFrame = null,
+                localMetrics = null,
                 activeProviderIsMock = isMock,
                 activeProviderLabel = providerLabel(settings),
                 errorMessage = null,
@@ -186,9 +194,12 @@ class LiveViewModel(
         frameJob = viewModelScope.launch {
             try {
                 source.frames().collect { frame ->
+                    val metrics = withContext(Dispatchers.Default) {
+                        metricsExtractor.extract(frame.jpeg)
+                    }
                     rememberFrame(frame)
-                    _ui.update { it.copy(previewFrame = frame) }
-                    val liveContext = buildLiveContext(project, engine.state.value, frame)
+                    _ui.update { it.copy(previewFrame = frame, localMetrics = metrics) }
+                    val liveContext = buildLiveContext(project, engine.state.value, frame, metrics)
                     if (liveContext != null) {
                         newCoordinator.submit(frame, liveContext)
                     }
@@ -308,7 +319,8 @@ class LiveViewModel(
     private fun buildLiveContext(
         project: Project,
         state: DirectorState,
-        frame: LiveFrame
+        frame: LiveFrame,
+        metrics: LocalFrameMetrics?
     ): LiveShotContext? {
         val sceneId = state.sceneId ?: return null
         val shotId = state.shotId ?: return null
@@ -341,7 +353,8 @@ class LiveViewModel(
             targetSubjectNames = subjectNames,
             framing = shot.framing,
             durationRange = shot.durationRange,
-            acceptanceNotes = shot.acceptanceNotes
+            acceptanceNotes = shot.acceptanceNotes,
+            localMetricsSummary = metrics?.toSummary()
         )
     }
 

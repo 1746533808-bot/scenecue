@@ -34,7 +34,8 @@ data class LiveShotContext(
     val targetSubjectNames: List<String> = emptyList(),
     val framing: FramingSpec = FramingSpec(),
     val durationRange: DurationRange? = null,
-    val acceptanceNotes: List<String> = emptyList()
+    val acceptanceNotes: List<String> = emptyList(),
+    val localMetricsSummary: String? = null
 )
 
 /** True when both contexts refer to the same project version, scene and shot. */

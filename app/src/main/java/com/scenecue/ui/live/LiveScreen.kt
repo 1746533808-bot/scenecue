@@ -332,6 +332,15 @@ private fun LiveHud(
             )
         }
 
+        uiState.localMetrics?.let { metrics ->
+            Text(
+                text = metrics.toDisplayLine(),
+                color = Color.White.copy(alpha = 0.72f),
+                style = MaterialTheme.typography.labelSmall,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
         Spacer(Modifier.weight(1f))
 
         hudNotice?.let { notice ->
@@ -427,8 +436,14 @@ private fun AdviceBubble(
                 }
                 director.liveStatus == LiveStatus.ANALYZING -> "AI 正在观察当前画面…"
                 analysis != null -> {
-                    label = "观察"
-                    "AI 正在观察；开启导演模式后可查看主动建议。"
+                    label = "场景观察"
+                    val description = analysis.sceneDescription.trim()
+                    val base = if (description.isNotEmpty()) {
+                        description
+                    } else {
+                        "AI 正在观察当前画面"
+                    }
+                    "$base · 开启导演模式可查看主动建议。"
                 }
                 else -> null
             }
