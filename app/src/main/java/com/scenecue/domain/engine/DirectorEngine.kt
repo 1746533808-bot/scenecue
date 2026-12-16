@@ -90,6 +90,14 @@ class DirectorEngine(
         onEvent(DirectorEvent.StopLive)
     }
 
+    fun enterDialogueMode() {
+        onEvent(DirectorEvent.EnterDialogueMode)
+    }
+
+    fun exitDialogueMode() {
+        onEvent(DirectorEvent.ExitDialogueMode)
+    }
+
     override fun onLiveAnalysisStarted(context: LiveShotContext, providerId: String) {
         onEvent(DirectorEvent.LiveAnalysisStarted(context, providerId))
     }

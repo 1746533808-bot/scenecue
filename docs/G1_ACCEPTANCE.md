@@ -15,6 +15,7 @@
 | 返回时停止模拟与分析 | 已完成（真机） | `LiveScreen` 顶栏返回与系统 `BackHandler` 统一调用 `LiveViewModel.leaveLive()`：取消抽帧任务、关闭 Coordinator（取消在途请求）、`engine.stopLive()`；真机模拟运行中返回后重新进入显示“已停止模拟（离开 Live 页面）” |
 | 重跑测试并提交 Git | 已完成 | 见第 3 节与 Git 提交历史 |
 | 真机实测（抽帧/UI/切镜头/断网/返回） | 已完成（PLV110 / Android 16） | 无线调试真机实测记录见第 4 节 |
+| G1.1 相机主界面 + 三态模式 | 已完成（真机） | 应用直接进入相机为主的 Live 工作台；`DirectingMode` 区分观察中/对话中/导演模式；按住说话与拍摄为明确占位；计划/详情收进底部抽屉；记录见第 5 节 |
 
 ## 2. 真实 API 冒烟记录
 
@@ -40,14 +41,14 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 
 ## 3. 单测与构建
 
-- 常规全量测试：`76 tests, 0 failed, 1 skipped`
-  - 75 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
+- 常规全量测试：`78 tests, 0 failed, 1 skipped`
+  - 77 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
   - 额外在 `SCENECUE_RUN_REAL_API_SMOKE=1` 下单独执行 `RealApiSmokeTest`：通过（`1 test completed, 0 failed`）
-  - 分布：G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）；G1 38 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 10 / OpenAiProvider 8 / ProviderLabels 3）；可选真实 API 冒烟 1 个
+  - 分布：G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）；G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）；可选真实 API 冒烟 1 个
 - 构建：`:app:testDebugUnitTest :app:assembleDebug` 成功；Debug APK：`app/build/outputs/apk/debug/app-debug.apk`
 - 路径说明：项目位于中文路径 `硅\SceneCue`，使用 `scripts/run-gradle.bat`（`subst` 临时 ASCII 盘符）执行 Gradle；直接在该路径跑单测仍会触发 Gradle/Windows argfile 编码问题。
 
-## 4. 真机 / UI 实测记录
+## 4. 真机 / UI 实测记录（G1 主链路，G1.1 重构前）
 
 设备：PLV110，Android 16（SDK 36），无线调试（adb over Wi-Fi），包名 `com.scenecue`，debug APK。
 
@@ -69,3 +70,33 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 - 真实 API 真机 UI 端到端（真机未输入真实 Key；真实 API 已由 JVM `RealApiSmokeTest` 与 MockWebServer 单测覆盖）；
 - 401/429/5xx/超时的真机逐项 UI 展示（逻辑由单测覆盖）；
 - 横竖屏旋转/后台/进程重建等生命周期场景（G1 可选）。
+
+## 5. G1.1 相机主界面重构记录（2026-12-16）
+
+### 实现摘要
+
+- SceneCueRoot 直接进入 LiveScreen，移除项目管理首页；首次进入只显示紧凑的拍摄任务卡，生成计划后自动进入 POSITIONING 并开始视频模拟。
+- 主界面：全屏视频模拟预览（含三分线构图参考与分析帧近似框）、顶部 LIVE / SCENE·SHOT / 当前镜头、模式徽标与观察状态、底部导演建议气泡 / 缺失项 / 镜头要求、按住说话按钮、用户拍摄按钮。
+- DirectingMode 独立于 DirectorPhase：
+  - OBSERVING：默认/无建议/低置信度/停止/切镜头后；静默更新提示；
+  - DIALOGUE：按住说话期间；分析结果到达也不强制退出；
+  - DIRECTING：分析有可执行建议（目标未匹配/动作非保持/存在构图等 issue/警告异常）时；松开后按当前有效分析自动回到 DIRECTING 或 OBSERVING。
+- 计划、镜头列表、完整 Shot 约束、模拟开关、分析来源/帧对齐、完整分析卡片和重新规划任务收纳在“计划/详情”底部抽屉。
+- 按住说话与拍摄按钮均为明确占位：对话模式提示“语音交互将在 G1.3 接入”；拍摄提示“拍摄功能将在 G1.4 接入”。AI 不自动拍摄。
+
+### 真机验证（PLV110 / Android 16 / 无线 ADB）
+
+1. 重新安装 APK 启动：直接显示相机占位 + 紧凑任务卡（SceneCue / 拍摄任务 / “生成计划并进入拍摄”），无项目管理首页。
+2. 点击“生成计划并进入拍摄”：自动生成模板计划、进入 POSITIONING 并开始视频模拟；约 5 秒后主界面显示 LIVE、SCENE 01 · SHOT 01、舞台全景、模式徽标“导演模式”、场景已识别、主体识别：模拟主体、导演建议气泡、来源“离线模拟（Mock，非真实 API）”、还缺项、按住说话和拍摄按钮。
+3. 三态模式：
+   - 按住说话按钮期间进入“对话模式”，提示“正在聆听…松开结束。语音交互将在 G1.3 接入…”；
+   - 松开后回到“导演模式”并恢复导演建议；
+   - 在“计划/详情”切换到 主唱中景 后：主界面变为 SCENE 01 · SHOT 02、主唱中景，模式回到“观察中 / AI 正在观察场景”，旧分析清空。
+4. 计划/详情抽屉：可看到模板计划、镜头列表、当前镜头完整约束（景别/机位/主体/要求/时长范围/构图约束）、视频模拟控制、分析来源与帧对齐、完整分析内容、重新规划任务；抽屉可关闭。
+5. 运行期间 logcat 无 FATAL/AndroidRuntime 崩溃；验证后应用重启停留在相机主界面（首次任务卡）。
+
+### 尚未接入（按计划）
+
+- 真实 CameraX 取景/录制与 Take/Coverage 联动（G1.4）；
+- 真实语音 ASR/TTS、对话与指令路由（G1.3）；
+- 真实 API 的真机 UI 端到端（仍由 JVM 冒烟 + MockWebServer 单测覆盖）。

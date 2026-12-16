@@ -1,22 +1,27 @@
 package com.scenecue.ui.live
 
 import android.graphics.BitmapFactory
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -26,28 +31,34 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scenecue.BuildConfig
+import com.scenecue.domain.engine.DirectingMode
+import com.scenecue.domain.engine.DirectorState
 import com.scenecue.domain.live.AnalysisStatus
 import com.scenecue.domain.live.LiveAnalysis
 import com.scenecue.domain.live.LiveFrame
@@ -56,145 +67,117 @@ import com.scenecue.domain.live.isMockProviderId
 import com.scenecue.domain.live.providerResultSourceLabel
 import com.scenecue.domain.model.DirectorPhase
 import java.util.Locale
+import kotlinx.coroutines.delay
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LiveScreen(
-    viewModel: LiveViewModel,
-    onBack: () -> Unit
-) {
+fun LiveScreen(viewModel: LiveViewModel) {
     val uiState by viewModel.uiState.collectAsState()
     val director = uiState.director
     val analysis = director.liveAnalysis
     val canSwitchShot = director.phase == DirectorPhase.POSITIONING ||
         director.phase == DirectorPhase.READY_TO_CAPTURE
-    val handleExit: () -> Unit = {
-        viewModel.leaveLive()
-        onBack()
-    }
-    BackHandler(onBack = handleExit)
+    var showDetails by remember { mutableStateOf(false) }
+    var hudNotice by remember { mutableStateOf<String?>(null) }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = "Live AI 导演（G1）",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = uiState.activeProviderLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                navigationIcon = {
-                    TextButton(onClick = handleExit) { Text("返回") }
-                },
-                actions = {
-                    if (BuildConfig.DEBUG) {
-                        TextButton(onClick = viewModel::openSettings) { Text("设置") }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background
-                )
-            )
+    LaunchedEffect(hudNotice) {
+        if (hudNotice != null) {
+            delay(3_000L)
+            hudNotice = null
         }
-    ) { innerPadding ->
-        Column(
+    }
+
+    val previewFrame = uiState.previewFrame
+    val analysisFrame = uiState.analysisFrame
+    val overlayMatchesPreview = analysis != null &&
+        previewFrame != null &&
+        analysisFrame != null &&
+        analysisFrame.frameId == previewFrame.frameId
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+    ) {
+        if (previewFrame != null) {
+            FrameWithBoxes(
+                frame = previewFrame,
+                analysis = if (overlayMatchesPreview) analysis else null,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+                showGrid = true
+            )
+        } else {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "●",
+                        color = Color(0xFFFF5252),
+                        style = MaterialTheme.typography.displaySmall
+                    )
+                    Text(
+                        text = if (uiState.project == null) "等待拍摄任务" else "正在准备相机画面…",
+                        color = Color.White.copy(alpha = 0.8f),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+        }
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Spacer(Modifier.height(2.dp))
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color(0xAA000000),
+                        0.30f to Color.Transparent,
+                        0.62f to Color.Transparent,
+                        1f to Color(0xDD000000)
+                    )
+                )
+        )
 
-            TaskCard(
+        if (uiState.project == null) {
+            SetupOverlay(
                 uiState = uiState,
                 onTaskChange = viewModel::onTaskTextChange,
-                onGenerate = viewModel::generatePlan
+                onGenerate = viewModel::generatePlan,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(horizontal = 20.dp)
             )
+        } else {
+            LiveHud(
+                uiState = uiState,
+                analysis = analysis,
+                canSwitchShot = canSwitchShot,
+                hudNotice = hudNotice,
+                onOpenDetails = { showDetails = true },
+                onOpenSettings = viewModel::openSettings,
+                onBeginVoice = viewModel::beginVoiceDialogue,
+                onEndVoice = viewModel::endVoiceDialogue,
+                onShutter = { hudNotice = "拍摄功能将在 G1.4 接入（当前仅展示用户拍摄入口）" }
+            )
+        }
 
-            uiState.errorMessage?.let { error ->
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = error,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(12.dp)
-                    )
+        if (showDetails) {
+            DetailsSheet(
+                uiState = uiState,
+                analysis = analysis,
+                canSwitchShot = canSwitchShot,
+                onClose = { showDetails = false },
+                onTaskChange = viewModel::onTaskTextChange,
+                onGenerate = viewModel::generatePlan,
+                onSwitchShot = viewModel::switchShot,
+                onToggleSimulation = {
+                    if (uiState.liveRunning) viewModel.stopAnalysis() else viewModel.startAnalysis()
                 }
-            }
-
-            uiState.project?.let { project ->
-                PlanCard(
-                    projectTitle = project.title,
-                    projectBrief = project.brief,
-                    planVersion = project.planVersion,
-                    phase = director.phase,
-                    runtimeMode = director.runtimeMode.name
-                )
-
-                ShotSelectorCard(
-                    uiState = uiState,
-                    canSwitchShot = canSwitchShot,
-                    onSwitchShot = viewModel::switchShot
-                )
-
-                uiState.currentShot?.let { current ->
-                    CurrentShotCard(current)
-                }
-
-                VideoSimulationCard(
-                    uiState = uiState,
-                    analysis = analysis,
-                    onToggle = {
-                        if (uiState.liveRunning) viewModel.stopAnalysis() else viewModel.startAnalysis()
-                    }
-                )
-
-                AnalysisStatusCard(
-                    uiState = uiState,
-                    analysis = analysis
-                )
-
-
-                if (analysis != null) {
-                    LiveAnalysisContent(
-                        analysis = analysis,
-                        uiState = uiState,
-                        canSwitchShot = canSwitchShot,
-                        onSwitchShot = viewModel::switchShot
-                    )
-                }
-            }
-
-            if (uiState.project == null) {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "输入任务后生成模板计划（1 Scene · 3 必需 + 1 可选 Shot），再开始视频模拟分析。当前 G1 只做视频模拟，不接实时相机/AR 机位。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp)
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(20.dp))
+            )
         }
     }
 
@@ -205,6 +188,567 @@ fun LiveScreen(
             onSave = viewModel::saveSettings,
             onClearKey = viewModel::clearApiKey
         )
+    }
+}
+
+@Composable
+private fun LiveHud(
+    uiState: LiveUiState,
+    analysis: LiveAnalysis?,
+    canSwitchShot: Boolean,
+    hudNotice: String?,
+    onOpenDetails: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onBeginVoice: () -> Unit,
+    onEndVoice: () -> Unit,
+    onShutter: () -> Unit
+) {
+    val director = uiState.director
+    val current = uiState.currentShot
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xB3000000),
+                        contentColor = Color.White
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (uiState.liveRunning) Color(0xFFFF5252) else Color(0xFF9E9E9E)
+                                    )
+                            )
+                            Text(
+                                text = "LIVE",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    Text(
+                        text = sceneShotLabel(uiState),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Text(
+                    text = current?.shot?.title ?: "准备拍摄",
+                    color = Color.White.copy(alpha = 0.85f),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OverlayTextButton(text = "计划/详情", onClick = onOpenDetails)
+                if (BuildConfig.DEBUG) {
+                    OverlayTextButton(text = "设置", onClick = onOpenSettings)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ModeChip(director.directingMode)
+            val statusText = when {
+                director.liveStatus == LiveStatus.ANALYZING -> "AI 正在分析当前画面…"
+                director.liveStatus == LiveStatus.READY && analysis != null -> "场景已识别"
+                director.liveStatus == LiveStatus.ERROR -> "分析异常"
+                director.liveStatus == LiveStatus.STOPPED -> "已停止"
+                else -> "AI 正在观察场景"
+            }
+            Text(
+                text = statusText,
+                color = Color.White.copy(alpha = 0.8f),
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+
+        analysis?.let { currentAnalysis ->
+            val subjects = currentAnalysis.subjects.joinToString(" / ") { it.label }.ifBlank { "未识别" }
+            Text(
+                text = "主体识别：$subjects",
+                color = Color.White.copy(alpha = 0.75f),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+
+        Spacer(Modifier.weight(1f))
+
+        hudNotice?.let { notice ->
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xCC1B1B1F),
+                contentColor = Color.White,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+            ) {
+                Text(
+                    text = notice,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
+        AdviceBubble(
+            mode = director.directingMode,
+            director = director,
+            analysis = analysis
+        )
+
+        val shortLine = when {
+            analysis != null && analysis.shotGoalMatch.missing.isNotEmpty() ->
+                "还缺：${analysis.shotGoalMatch.missing.joinToString(" / ")}"
+            current != null && current.shot.requirements.isNotEmpty() ->
+                "镜头要求：${current.shot.requirements.joinToString(" / ")}"
+            current != null -> "当前镜头：${current.shot.title}"
+            else -> ""
+        }
+        if (shortLine.isNotBlank()) {
+            Text(
+                text = shortLine,
+                color = Color.White.copy(alpha = 0.82f),
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 8.dp, bottom = 10.dp)
+            )
+        } else {
+            Spacer(Modifier.height(10.dp))
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            HoldToTalkButton(
+                active = director.directingMode == DirectingMode.DIALOGUE,
+                enabled = canSwitchShot,
+                onStart = onBeginVoice,
+                onEnd = onEndVoice,
+                modifier = Modifier.weight(1f)
+            )
+            ShutterButton(onClick = onShutter)
+        }
+    }
+}
+
+@Composable
+private fun AdviceBubble(
+    mode: DirectingMode,
+    director: DirectorState,
+    analysis: LiveAnalysis?
+) {
+    var label: String? = null
+    var accent = Color(0xFF90CAF9)
+    val text: String? = when (mode) {
+        DirectingMode.DIALOGUE -> {
+            label = "对话模式"
+            accent = Color(0xFF66BB6A)
+            "正在聆听…松开结束。语音交互将在 G1.3 接入，当前为按住说话入口。"
+        }
+        DirectingMode.DIRECTING -> {
+            label = "导演建议"
+            accent = Color(0xFFFFCA28)
+            analysis?.directorDecision?.instruction
+        }
+        DirectingMode.OBSERVING -> {
+            when {
+                director.liveStatus == LiveStatus.ERROR -> {
+                    accent = Color(0xFFFF7043)
+                    "分析错误：${director.liveErrorCode ?: "UNKNOWN"} · ${director.liveErrorMessage.orEmpty()}"
+                }
+                director.liveStatus == LiveStatus.ANALYZING -> "AI 正在观察当前画面…"
+                analysis != null -> "AI 已识别场景，暂无需调整；可按需查看计划/详情。"
+                else -> null
+            }
+        }
+    }
+    if (text == null) return
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xD91A1A1F),
+        contentColor = Color.White,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            label?.let {
+                Text(
+                    text = it,
+                    color = accent,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (mode != DirectingMode.DIALOGUE && analysis != null) {
+                if (isMockProviderId(director.liveAnalysisProviderId) ||
+                    director.liveStatus == LiveStatus.ERROR
+                ) {
+                    val source = providerResultSourceLabel(director.liveAnalysisProviderId)
+                    val suffix = if (director.liveStatus == LiveStatus.ERROR) {
+                        " · 保留上一有效结果"
+                    } else {
+                        ""
+                    }
+                    Text(
+                        text = "来源：$source$suffix",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White.copy(alpha = 0.65f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ModeChip(mode: DirectingMode) {
+    val label: String
+    val dotColor: Color
+    when (mode) {
+        DirectingMode.OBSERVING -> {
+            label = "观察中"
+            dotColor = Color(0xFF64B5F6)
+        }
+        DirectingMode.DIALOGUE -> {
+            label = "对话中"
+            dotColor = Color(0xFF66BB6A)
+        }
+        DirectingMode.DIRECTING -> {
+            label = "导演模式"
+            dotColor = Color(0xFFFFCA28)
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = Color(0x99000000)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dotColor)
+            )
+            Text(
+                text = label,
+                color = Color.White,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}
+
+@Composable
+private fun OverlayTextButton(text: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0x99000000))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            text = text,
+            color = Color.White,
+            style = MaterialTheme.typography.labelMedium
+        )
+    }
+}
+
+@Composable
+private fun HoldToTalkButton(
+    active: Boolean,
+    enabled: Boolean,
+    onStart: () -> Unit,
+    onEnd: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val background = when {
+        !enabled -> Color(0x661E1E1E)
+        active -> Color(0xFF2E7D32)
+        else -> Color(0xCC1E1E1E)
+    }
+    Box(
+        modifier = modifier
+            .height(54.dp)
+            .clip(RoundedCornerShape(28.dp))
+            .background(background)
+            .pointerInput(enabled) {
+                if (enabled) {
+                    detectTapGestures(
+                        onPress = {
+                            onStart()
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                onEnd()
+                            }
+                        }
+                    )
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = if (active) "正在聆听… 松开结束" else "按住说话 · 与 AI 导演沟通",
+            color = if (enabled) Color.White else Color.White.copy(alpha = 0.45f),
+            style = MaterialTheme.typography.labelLarge,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 14.dp)
+        )
+    }
+}
+
+@Composable
+private fun ShutterButton(onClick: () -> Unit) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(64.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.18f))
+                .clickable(onClick = onClick),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(50.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFE53935))
+            )
+        }
+        Text(
+            text = "拍摄",
+            color = Color.White,
+            style = MaterialTheme.typography.labelSmall
+        )
+    }
+}
+
+@Composable
+private fun SetupOverlay(
+    uiState: LiveUiState,
+    onTaskChange: (String) -> Unit,
+    onGenerate: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = Color(0xE61B1B1F),
+        contentColor = Color.White,
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "SceneCue",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "输入拍摄任务，直接进入 AI 导演工作台。相机画面为主界面，AI 负责观察与给出建议。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.White.copy(alpha = 0.78f)
+            )
+            OutlinedTextField(
+                value = uiState.taskText,
+                onValueChange = onTaskChange,
+                label = { Text("拍摄任务") },
+                minLines = 2,
+                modifier = Modifier.fillMaxWidth(),
+                colors = darkFieldColors()
+            )
+            Button(
+                onClick = onGenerate,
+                enabled = !uiState.generatingPlan
+            ) {
+                Text(if (uiState.generatingPlan) "正在生成…" else "生成计划并进入拍摄")
+            }
+            Text(
+                text = "模板计划 · 1 Scene · 3 必需 + 1 可选 Shot（离线规则生成，非 LLM）",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.65f)
+            )
+            uiState.errorMessage?.let { error ->
+                Text(
+                    text = error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color(0xFFFF8A80)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun darkFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = Color.White,
+    unfocusedTextColor = Color.White,
+    cursorColor = Color.White,
+    focusedLabelColor = Color(0xFF90CAF9),
+    unfocusedLabelColor = Color.White.copy(alpha = 0.7f),
+    focusedBorderColor = Color(0xFF90CAF9),
+    unfocusedBorderColor = Color.White.copy(alpha = 0.45f)
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DetailsSheet(
+    uiState: LiveUiState,
+    analysis: LiveAnalysis?,
+    canSwitchShot: Boolean,
+    onClose: () -> Unit,
+    onTaskChange: (String) -> Unit,
+    onGenerate: () -> Unit,
+    onSwitchShot: (String) -> Unit,
+    onToggleSimulation: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0x99000000))
+            .clickable(onClick = onClose)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
+            color = MaterialTheme.colorScheme.background,
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .fillMaxHeight(0.88f)
+                .pointerInput(Unit) {
+                    detectTapGestures(onTap = {})
+                }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .navigationBarsPadding()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "拍摄计划与观察详情",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    TextButton(onClick = onClose) { Text("关闭") }
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    uiState.project?.let { project ->
+                        PlanCard(
+                            projectTitle = project.title,
+                            projectBrief = project.brief,
+                            planVersion = project.planVersion,
+                            phase = uiState.director.phase,
+                            runtimeMode = uiState.director.runtimeMode.name
+                        )
+                        ShotSelectorCard(
+                            uiState = uiState,
+                            canSwitchShot = canSwitchShot,
+                            onSwitchShot = onSwitchShot
+                        )
+                        uiState.currentShot?.let { CurrentShotCard(it) }
+                        SimulationControlCard(
+                            uiState = uiState,
+                            onToggle = onToggleSimulation
+                        )
+                    }
+                    AnalysisStatusCard(
+                        uiState = uiState,
+                        analysis = analysis
+                    )
+                    analysis?.let {
+                        LiveAnalysisContent(
+                            analysis = it,
+                            uiState = uiState,
+                            canSwitchShot = canSwitchShot,
+                            onSwitchShot = onSwitchShot
+                        )
+                    }
+                    TaskCard(
+                        uiState = uiState,
+                        onTaskChange = onTaskChange,
+                        onGenerate = onGenerate
+                    )
+                    Spacer(Modifier.height(16.dp))
+                }
+            }
+        }
     }
 }
 
@@ -224,7 +768,7 @@ private fun TaskCard(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "任务输入",
+                text = if (uiState.project != null) "重新规划任务" else "任务输入",
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -252,11 +796,11 @@ private fun TaskCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            uiState.statusMessage?.let { message ->
+            uiState.errorMessage?.let { error ->
                 Text(
-                    text = message,
+                    text = error,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.error
                 )
             }
         }
@@ -411,9 +955,24 @@ private fun CurrentShotCard(current: ShotItem) {
                 text = "拍摄要求：${shot.requirements.joinToString("；").ifBlank { "无额外要求" }}",
                 style = MaterialTheme.typography.bodyMedium
             )
-            shot.framing.notes?.takeIf { it.isNotBlank() }?.let { notes ->
+            shot.durationRange?.let { range ->
                 Text(
-                    text = "构图提示：$notes",
+                    text = "时长范围：${range.minMs}–${range.maxMs} ms",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            val framing = shot.framing
+            val framingParts = buildList {
+                framing.subjectFrameRatioMin?.let { add("主体占比≥${"%.0f".format(Locale.US, it * 100)}%") }
+                framing.subjectFrameRatioMax?.let { add("主体占比≤${"%.0f".format(Locale.US, it * 100)}%") }
+                framing.headroomRatioMin?.let { add("头顶留白≥${"%.0f".format(Locale.US, it * 100)}%") }
+                framing.ruleOfThirds?.let { add(if (it) "三分法则" else "三分法则关闭") }
+                framing.notes?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+            if (framingParts.isNotEmpty()) {
+                Text(
+                    text = "构图约束：${framingParts.joinToString("；")}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -423,17 +982,10 @@ private fun CurrentShotCard(current: ShotItem) {
 }
 
 @Composable
-private fun VideoSimulationCard(
+private fun SimulationControlCard(
     uiState: LiveUiState,
-    analysis: LiveAnalysis?,
     onToggle: () -> Unit
 ) {
-    val frame = uiState.previewFrame
-    val analysisFrame = uiState.analysisFrame
-    val overlayMatchesPreview = analysis != null &&
-        frame != null &&
-        analysisFrame != null &&
-        analysisFrame.frameId == frame.frameId
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -441,7 +993,7 @@ private fun VideoSimulationCard(
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -472,51 +1024,9 @@ private fun VideoSimulationCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            if (frame != null) {
-                FrameWithBoxes(
-                    frame = frame,
-                    analysis = if (overlayMatchesPreview) analysis else null,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(200.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(160.dp)
-                        .clip(RoundedCornerShape(12.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxSize()
-                    ) {}
-                    Text(
-                        text = if (uiState.liveRunning) "正在抽取视频帧…" else "尚未开始：点击下方按钮开始视频模拟",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-            frame?.let { f ->
+            uiState.previewFrame?.let { frame ->
                 Text(
-                    text = "当前预览帧 ${formatTimestamp(f.timestampMs)} · frameId ${f.frameId}" +
-                        if (overlayMatchesPreview) {
-                            " · 近似框来自该帧的分析结果"
-                        } else {
-                            " · 近似框不叠加在非分析帧上"
-                        },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            if (analysis != null && frame != null && analysisFrame != null &&
-                analysisFrame.frameId != frame.frameId
-            ) {
-                Text(
-                    text = "当前预览 frameId ${frame.frameId} 与最近分析对应帧 frameId ${analysisFrame.frameId} 不同；分析结果与近似框对应的是分析帧，见下方“分析状态”。",
+                    text = "当前预览帧 ${formatTimestamp(frame.timestampMs)} · frameId ${frame.frameId}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -718,7 +1228,9 @@ private fun AnalysisStatusCard(
 private fun FrameWithBoxes(
     frame: LiveFrame,
     analysis: LiveAnalysis?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Crop,
+    showGrid: Boolean = false
 ) {
     val bitmap = remember(frame) {
         BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.size)?.asImageBitmap()
@@ -729,8 +1241,20 @@ private fun FrameWithBoxes(
             bitmap = bitmap,
             contentDescription = "帧预览",
             modifier = Modifier.fillMaxSize(),
-            contentScale = ContentScale.Crop
+            contentScale = contentScale
         )
+        if (showGrid) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val gridColor = Color.White.copy(alpha = 0.20f)
+                val stroke = 1.dp.toPx()
+                for (i in 1..2) {
+                    val x = size.width * i / 3f
+                    val y = size.height * i / 3f
+                    drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), stroke)
+                    drawLine(gridColor, Offset(0f, y), Offset(size.width, y), stroke)
+                }
+            }
+        }
         if (analysis != null) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 analysis.subjects.forEach { subject ->
@@ -964,6 +1488,14 @@ private fun StatusBadge(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
         )
     }
+}
+
+private fun sceneShotLabel(uiState: LiveUiState): String {
+    val current = uiState.currentShot ?: return "SCENE -- · SHOT --"
+    val sceneOrder = uiState.project?.scenes?.firstOrNull { it.id == current.sceneId }?.order
+    val sceneText = sceneOrder?.let { String.format(Locale.US, "%02d", it) } ?: "--"
+    val shotText = String.format(Locale.US, "%02d", current.shot.order)
+    return "SCENE $sceneText · SHOT $shotText"
 }
 
 private fun formatTimestamp(ms: Long): String {

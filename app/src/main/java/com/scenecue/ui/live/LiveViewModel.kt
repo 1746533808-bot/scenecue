@@ -108,6 +108,7 @@ class LiveViewModel(
                         errorMessage = null
                     )
                 }
+                startAnalysis()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -120,6 +121,14 @@ class LiveViewModel(
                 }
             }
         }
+    }
+
+    fun beginVoiceDialogue() {
+        engine.enterDialogueMode()
+    }
+
+    fun endVoiceDialogue() {
+        engine.exitDialogueMode()
     }
 
     fun startAnalysis() {

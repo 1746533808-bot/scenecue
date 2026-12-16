@@ -48,4 +48,6 @@ sealed interface DirectorEvent {
         val providerId: String? = null
     ) : DirectorEvent
     data object StopLive : DirectorEvent
+    data object EnterDialogueMode : DirectorEvent
+    data object ExitDialogueMode : DirectorEvent
 }

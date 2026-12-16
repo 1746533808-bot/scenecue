@@ -1,5 +1,6 @@
 package com.scenecue
 
+import com.scenecue.domain.engine.DirectingMode
 import com.scenecue.domain.engine.DirectorContext
 import com.scenecue.domain.engine.DirectorEngine
 import com.scenecue.domain.engine.DirectorEvent
@@ -247,6 +248,133 @@ class LiveDirectorTest {
         assertNull(switched.liveAnalysisProviderId)
         assertNull(switched.liveResultContext)
         assertNull(switched.liveRequestProviderId)
+    }
+
+    private fun observingAnalysis(): LiveAnalysis = analysis("良好画面").copy(
+        analysisStatus = AnalysisStatus.OK,
+        shotGoalMatch = ShotGoalMatch(status = GoalMatchStatus.MATCH, score = 0.9f),
+        directorDecision = DirectorDecision(
+            action = DirectorAction.KEEP_FRAMING,
+            instruction = "保持当前构图",
+            reason = "目标已匹配"
+        ),
+        currentFrameAnalysis = CurrentFrameAnalysis(summary = "构图与曝光良好"),
+        confidence = 0.9f
+    )
+
+    @Test
+    fun directingModeDistinguishesObservingDialogueAndDirecting() {
+        assertEquals(DirectingMode.OBSERVING, state().directingMode)
+
+        val frame1 = liveContext(TestFixtures.MEDIUM_ID, 1)
+        val started = PhaseReducer.reduce(
+            state(),
+            DirectorEvent.LiveAnalysisStarted(frame1, "mock"),
+            context
+        ).state
+        assertEquals(DirectingMode.OBSERVING, started.directingMode)
+
+        val advising = PhaseReducer.reduce(
+            started,
+            DirectorEvent.LiveAnalysisSucceeded(frame1, analysis(), "mock"),
+            context
+        ).state
+        assertEquals(DirectingMode.DIRECTING, advising.directingMode)
+
+        val dialogue = PhaseReducer.reduce(
+            advising,
+            DirectorEvent.EnterDialogueMode,
+            context
+        )
+        assertTrue(dialogue.accepted)
+        assertEquals(DirectingMode.DIALOGUE, dialogue.state.directingMode)
+
+        val frame2 = liveContext(TestFixtures.MEDIUM_ID, 2)
+        val duringDialogue = PhaseReducer.reduce(
+            PhaseReducer.reduce(
+                dialogue.state,
+                DirectorEvent.LiveAnalysisStarted(frame2, "mock"),
+                context
+            ).state,
+            DirectorEvent.LiveAnalysisSucceeded(frame2, observingAnalysis(), "mock"),
+            context
+        ).state
+        assertEquals(DirectingMode.DIALOGUE, duringDialogue.directingMode)
+
+        val afterDialogue = PhaseReducer.reduce(
+            duringDialogue,
+            DirectorEvent.ExitDialogueMode,
+            context
+        ).state
+        assertEquals(DirectingMode.OBSERVING, afterDialogue.directingMode)
+
+        val dialogueAgain = PhaseReducer.reduce(
+            afterDialogue,
+            DirectorEvent.EnterDialogueMode,
+            context
+        ).state
+        val backToDirecting = PhaseReducer.reduce(
+            dialogueAgain,
+            DirectorEvent.ExitDialogueMode,
+            context
+        ).state
+        assertEquals(DirectingMode.OBSERVING, backToDirecting.directingMode)
+
+        val lowConfidence = PhaseReducer.reduce(
+            started,
+            DirectorEvent.LiveAnalysisSucceeded(
+                frame1,
+                analysis().copy(analysisStatus = AnalysisStatus.LOW_CONFIDENCE, confidence = 0.3f),
+                "mock"
+            ),
+            context
+        ).state
+        assertEquals(DirectingMode.OBSERVING, lowConfidence.directingMode)
+
+        val unable = PhaseReducer.reduce(
+            started,
+            DirectorEvent.LiveAnalysisSucceeded(
+                frame1,
+                analysis().copy(analysisStatus = AnalysisStatus.UNABLE),
+                "mock"
+            ),
+            context
+        ).state
+        assertEquals(DirectingMode.OBSERVING, unable.directingMode)
+    }
+
+    @Test
+    fun directingModeResetsOnSwitchAndStopAndIgnoresDialogueOutsideLivePhases() {
+        val frame = liveContext(TestFixtures.MEDIUM_ID, 1)
+        val directing = PhaseReducer.reduce(
+            PhaseReducer.reduce(state(), DirectorEvent.LiveAnalysisStarted(frame), context).state,
+            DirectorEvent.LiveAnalysisSucceeded(frame, analysis()),
+            context
+        ).state
+        assertEquals(DirectingMode.DIRECTING, directing.directingMode)
+
+        val dialogue = PhaseReducer.reduce(
+            directing,
+            DirectorEvent.EnterDialogueMode,
+            context
+        ).state
+        val switched = PhaseReducer.reduce(
+            dialogue,
+            DirectorEvent.SwitchLiveShot(TestFixtures.CLOSE_ID),
+            context
+        ).state
+        assertEquals(DirectingMode.OBSERVING, switched.directingMode)
+
+        val stopped = PhaseReducer.reduce(directing, DirectorEvent.StopLive, context).state
+        assertEquals(DirectingMode.OBSERVING, stopped.directingMode)
+
+        val planning = PhaseReducer.reduce(
+            state(phase = DirectorPhase.PLANNING),
+            DirectorEvent.EnterDialogueMode,
+            context
+        )
+        assertFalse(planning.accepted)
+        assertEquals(DirectingMode.OBSERVING, planning.state.directingMode)
     }
 
     @Test
