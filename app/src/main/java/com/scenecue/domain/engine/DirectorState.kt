@@ -35,5 +35,6 @@ data class DirectorState(
     val liveRequestProviderId: String? = null,
     val liveAnalysisProviderId: String? = null,
     val liveResultContext: LiveShotContext? = null,
+    val directorModeEnabled: Boolean = false,
     val directingMode: DirectingMode = DirectingMode.OBSERVING
 )

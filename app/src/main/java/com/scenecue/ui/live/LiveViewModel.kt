@@ -131,6 +131,10 @@ class LiveViewModel(
         engine.exitDialogueMode()
     }
 
+    fun setDirectorModeEnabled(enabled: Boolean) {
+        engine.setDirectorModeEnabled(enabled)
+    }
+
     fun startAnalysis() {
         val current = _ui.value
         val project = current.project

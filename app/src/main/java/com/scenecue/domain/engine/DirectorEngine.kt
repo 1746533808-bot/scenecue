@@ -98,6 +98,10 @@ class DirectorEngine(
         onEvent(DirectorEvent.ExitDialogueMode)
     }
 
+    fun setDirectorModeEnabled(enabled: Boolean) {
+        onEvent(DirectorEvent.SetDirectorModeEnabled(enabled))
+    }
+
     override fun onLiveAnalysisStarted(context: LiveShotContext, providerId: String) {
         onEvent(DirectorEvent.LiveAnalysisStarted(context, providerId))
     }

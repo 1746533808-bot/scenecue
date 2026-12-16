@@ -1,10 +1,5 @@
 package com.scenecue.domain.engine
 
-import com.scenecue.domain.live.AnalysisStatus
-import com.scenecue.domain.live.AnomalySeverity
-import com.scenecue.domain.live.DirectorAction
-import com.scenecue.domain.live.GoalMatchStatus
-import com.scenecue.domain.live.LiveAnalysis
 import com.scenecue.domain.live.LiveShotContext
 import com.scenecue.domain.live.LiveStatus
 import com.scenecue.domain.live.sanitizeSubjectIds
@@ -65,6 +60,7 @@ object PhaseReducer {
             DirectorEvent.StopLive -> onStopLive(state)
             DirectorEvent.EnterDialogueMode -> onEnterDialogueMode(state)
             DirectorEvent.ExitDialogueMode -> onExitDialogueMode(state)
+            is DirectorEvent.SetDirectorModeEnabled -> onSetDirectorModeEnabled(state, event)
         }
     }
 
@@ -97,7 +93,11 @@ object PhaseReducer {
                 liveRequestProviderId = null,
                 liveAnalysisProviderId = null,
                 liveResultContext = null,
-                directingMode = DirectingMode.OBSERVING,
+                directingMode = if (state.directorModeEnabled) {
+                    DirectingMode.DIRECTING
+                } else {
+                    DirectingMode.OBSERVING
+                },
                 lastError = null
             )
         )
@@ -116,12 +116,7 @@ object PhaseReducer {
                 liveStatus = LiveStatus.ANALYZING,
                 liveErrorCode = null,
                 liveErrorMessage = null,
-                liveRequestProviderId = event.providerId ?: state.liveRequestProviderId,
-                directingMode = if (state.directingMode == DirectingMode.DIALOGUE) {
-                    DirectingMode.DIALOGUE
-                } else {
-                    DirectingMode.OBSERVING
-                }
+                liveRequestProviderId = event.providerId ?: state.liveRequestProviderId
             )
         )
     }
@@ -150,12 +145,7 @@ object PhaseReducer {
                 liveErrorCode = null,
                 liveErrorMessage = null,
                 liveAnalysisProviderId = providerId,
-                liveResultContext = event.context,
-                directingMode = if (state.directingMode == DirectingMode.DIALOGUE) {
-                    DirectingMode.DIALOGUE
-                } else {
-                    modeForAnalysis(analysis)
-                }
+                liveResultContext = event.context
             )
         )
     }
@@ -187,6 +177,7 @@ object PhaseReducer {
                 liveStatus = LiveStatus.STOPPED,
                 liveAnalysisContext = null,
                 liveRequestProviderId = null,
+                directorModeEnabled = false,
                 directingMode = DirectingMode.OBSERVING
             )
         )
@@ -205,33 +196,32 @@ object PhaseReducer {
         if (state.phase !in livePhases) return ignored(state)
         if (state.directingMode != DirectingMode.DIALOGUE) return noop(state)
         return DirectorTransition(
-            state = state.copy(directingMode = modeForAnalysis(state.liveAnalysis))
+            state = state.copy(directingMode = modeFromUserPreference(state.directorModeEnabled))
         )
     }
 
-    private fun modeForAnalysis(analysis: LiveAnalysis?): DirectingMode {
-        if (analysis == null) return DirectingMode.OBSERVING
-        if (analysis.analysisStatus == AnalysisStatus.UNABLE ||
-            analysis.analysisStatus == AnalysisStatus.LOW_CONFIDENCE ||
-            analysis.confidence < 0.4f
-        ) {
-            return DirectingMode.OBSERVING
+    private fun onSetDirectorModeEnabled(
+        state: DirectorState,
+        event: DirectorEvent.SetDirectorModeEnabled
+    ): DirectorTransition {
+        if (state.phase !in livePhases) {
+            return reject(state, "Director mode can only be changed in live phases")
         }
-        val goalNeedsWork = analysis.shotGoalMatch.status != GoalMatchStatus.MATCH
-        val action = analysis.directorDecision.action
-        val actionable = action != DirectorAction.KEEP_FRAMING &&
-            action != DirectorAction.WAIT &&
-            action != DirectorAction.NONE
-        val hasIssues = analysis.currentFrameAnalysis.compositionIssues.isNotEmpty() ||
-            analysis.currentFrameAnalysis.lightingIssues.isNotEmpty() ||
-            analysis.currentFrameAnalysis.clarityIssues.isNotEmpty()
-        val hasWarningAnomalies = analysis.anomalies.any { it.severity != AnomalySeverity.INFO }
-        return if (goalNeedsWork || actionable || hasIssues || hasWarningAnomalies) {
-            DirectingMode.DIRECTING
+        val nextMode = if (state.directingMode == DirectingMode.DIALOGUE) {
+            DirectingMode.DIALOGUE
         } else {
-            DirectingMode.OBSERVING
+            modeFromUserPreference(event.enabled)
         }
+        return DirectorTransition(
+            state = state.copy(
+                directorModeEnabled = event.enabled,
+                directingMode = nextMode
+            )
+        )
     }
+
+    private fun modeFromUserPreference(enabled: Boolean): DirectingMode =
+        if (enabled) DirectingMode.DIRECTING else DirectingMode.OBSERVING
 
     private fun liveContextMatches(state: DirectorState, context: LiveShotContext): Boolean =
         context.projectId == state.projectId &&

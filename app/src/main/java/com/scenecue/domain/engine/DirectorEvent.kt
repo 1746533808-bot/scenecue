@@ -50,4 +50,5 @@ sealed interface DirectorEvent {
     data object StopLive : DirectorEvent
     data object EnterDialogueMode : DirectorEvent
     data object ExitDialogueMode : DirectorEvent
+    data class SetDirectorModeEnabled(val enabled: Boolean) : DirectorEvent
 }

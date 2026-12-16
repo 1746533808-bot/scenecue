@@ -107,6 +107,16 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 showGrid = true
             )
         } else {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val gridColor = Color.White.copy(alpha = 0.12f)
+                val stroke = 1.dp.toPx()
+                for (i in 1..2) {
+                    val x = size.width * i / 3f
+                    val y = size.height * i / 3f
+                    drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), stroke)
+                    drawLine(gridColor, Offset(0f, y), Offset(size.width, y), stroke)
+                }
+            }
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center
@@ -121,10 +131,17 @@ fun LiveScreen(viewModel: LiveViewModel) {
                         style = MaterialTheme.typography.displaySmall
                     )
                     Text(
-                        text = if (uiState.project == null) "等待拍摄任务" else "正在准备相机画面…",
+                        text = if (uiState.project == null) "等待拍摄目标" else "正在准备相机画面…",
                         color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.bodyMedium
                     )
+                    if (uiState.project == null) {
+                        Text(
+                            text = "按住说话说出拍摄目标（G1.3 接入语音）",
+                            color = Color.White.copy(alpha = 0.65f),
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
         }
@@ -148,8 +165,9 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 onTaskChange = viewModel::onTaskTextChange,
                 onGenerate = viewModel::generatePlan,
                 modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 20.dp)
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 24.dp)
             )
         } else {
             LiveHud(
@@ -159,6 +177,7 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 hudNotice = hudNotice,
                 onOpenDetails = { showDetails = true },
                 onOpenSettings = viewModel::openSettings,
+                onToggleDirectorMode = viewModel::setDirectorModeEnabled,
                 onBeginVoice = viewModel::beginVoiceDialogue,
                 onEndVoice = viewModel::endVoiceDialogue,
                 onShutter = { hudNotice = "拍摄功能将在 G1.4 接入（当前仅展示用户拍摄入口）" }
@@ -199,6 +218,7 @@ private fun LiveHud(
     hudNotice: String?,
     onOpenDetails: () -> Unit,
     onOpenSettings: () -> Unit,
+    onToggleDirectorMode: (Boolean) -> Unit,
     onBeginVoice: () -> Unit,
     onEndVoice: () -> Unit,
     onShutter: () -> Unit
@@ -280,19 +300,25 @@ private fun LiveHud(
             verticalAlignment = Alignment.CenterVertically
         ) {
             ModeChip(director.directingMode)
-            val statusText = when {
-                director.liveStatus == LiveStatus.ANALYZING -> "AI 正在分析当前画面…"
-                director.liveStatus == LiveStatus.READY && analysis != null -> "场景已识别"
-                director.liveStatus == LiveStatus.ERROR -> "分析异常"
-                director.liveStatus == LiveStatus.STOPPED -> "已停止"
-                else -> "AI 正在观察场景"
-            }
-            Text(
-                text = statusText,
-                color = Color.White.copy(alpha = 0.8f),
-                style = MaterialTheme.typography.bodySmall
+            OverlayTextButton(
+                text = if (director.directorModeEnabled) "关闭导演模式" else "开启导演模式",
+                onClick = { onToggleDirectorMode(!director.directorModeEnabled) }
             )
         }
+
+        val statusText = when {
+            director.liveStatus == LiveStatus.ANALYZING -> "AI 正在分析当前画面…"
+            director.liveStatus == LiveStatus.READY && analysis != null -> "场景已识别"
+            director.liveStatus == LiveStatus.ERROR -> "分析异常"
+            director.liveStatus == LiveStatus.STOPPED -> "已停止"
+            else -> "AI 正在观察场景"
+        }
+        Text(
+            text = statusText,
+            color = Color.White.copy(alpha = 0.8f),
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(top = 6.dp)
+        )
 
         analysis?.let { currentAnalysis ->
             val subjects = currentAnalysis.subjects.joinToString(" / ") { it.label }.ifBlank { "未识别" }
@@ -332,7 +358,8 @@ private fun LiveHud(
         )
 
         val shortLine = when {
-            analysis != null && analysis.shotGoalMatch.missing.isNotEmpty() ->
+            director.directingMode == DirectingMode.DIRECTING &&
+                analysis != null && analysis.shotGoalMatch.missing.isNotEmpty() ->
                 "还缺：${analysis.shotGoalMatch.missing.joinToString(" / ")}"
             current != null && current.shot.requirements.isNotEmpty() ->
                 "镜头要求：${current.shot.requirements.joinToString(" / ")}"
@@ -386,7 +413,11 @@ private fun AdviceBubble(
         DirectingMode.DIRECTING -> {
             label = "导演建议"
             accent = Color(0xFFFFCA28)
-            analysis?.directorDecision?.instruction
+            when {
+                analysis != null -> analysis.directorDecision.instruction
+                director.liveStatus == LiveStatus.ANALYZING -> "导演模式已开启，正在分析当前画面…"
+                else -> "导演模式已开启；等待画面分析后给出建议。"
+            }
         }
         DirectingMode.OBSERVING -> {
             when {
@@ -395,7 +426,10 @@ private fun AdviceBubble(
                     "分析错误：${director.liveErrorCode ?: "UNKNOWN"} · ${director.liveErrorMessage.orEmpty()}"
                 }
                 director.liveStatus == LiveStatus.ANALYZING -> "AI 正在观察当前画面…"
-                analysis != null -> "AI 已识别场景，暂无需调整；可按需查看计划/详情。"
+                analysis != null -> {
+                    label = "观察"
+                    "AI 正在观察；开启导演模式后可查看主动建议。"
+                }
                 else -> null
             }
         }
@@ -609,14 +643,14 @@ private fun SetupOverlay(
                 fontWeight = FontWeight.SemiBold
             )
             Text(
-                text = "输入拍摄任务，直接进入 AI 导演工作台。相机画面为主界面，AI 负责观察与给出建议。",
+                text = "说出你的拍摄目标（G1.3 接入语音；当前可先用文字输入）。默认观察模式，导演模式由你手动开启。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color.White.copy(alpha = 0.78f)
             )
             OutlinedTextField(
                 value = uiState.taskText,
                 onValueChange = onTaskChange,
-                label = { Text("拍摄任务") },
+                label = { Text("拍摄目标 / 任务") },
                 minLines = 2,
                 modifier = Modifier.fillMaxWidth(),
                 colors = darkFieldColors()
