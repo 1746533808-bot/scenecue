@@ -48,6 +48,7 @@
   - 拍摄按钮明确提示“G1.4 接入”；AI 不会自动拍摄；离开/退出时停止抽帧、取消在途请求、关闭输入会话并停止 Live 会话
 - **G1.4 真实拍摄闭环**：
   - `platform/camera/CameraXController`：CameraX `PreviewView` 真实取景 + `ImageAnalysis` 每 1 秒生成 JPEG 进入现有 `LiveFrameSource`/`LiveAnalysisCoordinator` 流水线（复用本地感知与 VLM 分析）+ `VideoCapture` 录制（MP4，支持麦克风权限时 `withAudioEnabled()`，拒绝音频权限则降级为无声视频）。
+  - 旋转适配：`MainActivity` 声明 `configChanges` 旋转不重建；`LiveScreen` 监听 `display.rotation` 并同步 `Preview / ImageAnalysis / VideoCapture` 的 targetRotation；分析帧按 `rotationDegrees` 旋转 JPEG；横屏/键盘弹出时 HUD 自动紧凑布局；相机帧时间戳改为相对会话起始毫秒。
   - 权限：manifest 增加 `CAMERA` / `RECORD_AUDIO`；Compose 运行时请求 `CAMERA + RECORD_AUDIO`。相机权限拒绝时自动回退到合成视频模拟（文字输入/对话不受影响）；相机就绪后自动切换为真实相机分析帧。
   - 拍摄：快门按钮由用户触发，`POSITIONING/READY_TO_CAPTURE → (TargetReached) → CAPTURING`；录制中显示 `REC 00:xx` 与“停止”；停止后 `VideoCapture` 完成，生成 `Take` 写入 `JsonProjectStore`（`projects/{projectId}/media/{takeId}.mp4` + `takes/{takeId}.json`，含 `cameraMode=CAMERA_2D`、`hasAudio`、起止单调时钟、时长）→ `REVIEWING`。
   - Take 审核：`TakeReviewPanel` 内嵌 `VideoView` 循环预览 + 时长/音频标记；“接受” → `TakeAccepted`（ACCEPTED，更新覆盖，进入下一必需镜头或 `PROJECT_REVIEW`）；“重拍” → `RetakeRequested`（NEEDS_RETAKE）；“拒绝” → `TakeRejected`（REJECTED）。
