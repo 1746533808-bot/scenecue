@@ -42,6 +42,14 @@ class DirectorEngine(
         }
     }
 
+    fun reset() {
+        synchronized(lock) {
+            plan = null
+            coverage = null
+            _state.value = DirectorState()
+        }
+    }
+
     fun onEvent(event: DirectorEvent) {
         val effects: List<DirectorEffect>
         synchronized(lock) {

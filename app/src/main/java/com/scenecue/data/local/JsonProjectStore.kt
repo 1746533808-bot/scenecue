@@ -37,6 +37,15 @@ class JsonProjectStore(rootDir: File) : ProjectStore {
         }
     }
 
+    override suspend fun deleteProject(projectId: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val dir = projectDir(projectId)
+            if (dir.exists() && !dir.deleteRecursively()) {
+                throw IOException("Unable to delete project directory: ${dir.absolutePath}")
+            }
+        }
+    }
+
     override suspend fun loadLatestProject(): Project? = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (!projectsRoot.isDirectory) return@withLock null

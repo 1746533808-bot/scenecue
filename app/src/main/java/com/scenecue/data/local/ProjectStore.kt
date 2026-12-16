@@ -19,4 +19,5 @@ interface ProjectStore {
     suspend fun deleteTake(projectId: String, takeId: String)
     suspend fun saveShotOverride(override: ShotOverride)
     suspend fun loadShotOverrides(projectId: String): List<ShotOverride>
+    suspend fun deleteProject(projectId: String)
 }

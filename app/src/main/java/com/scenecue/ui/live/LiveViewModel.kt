@@ -1180,6 +1180,59 @@ class LiveViewModel(
         }
     }
 
+    /** Clear the current local project (including its takes) and return to the fresh camera screen. */
+    fun clearProject() {
+        val current = _ui.value
+        if (current.captureRecording) {
+            container.cameraController.stopRecording()
+        }
+        if (current.interaction.state != InputInteractionState.COLLAPSED) {
+            collapseInput()
+        }
+        closeSession()
+        playbackToken += 1
+        cancelVoiceSimulation()
+        cancelDialogueWork()
+        container.voiceOutput.stop()
+        val projectId = current.project?.id
+        engine.reset()
+        frameCache.clear()
+        dialogueHistory.clear()
+        overrides = emptyList()
+        _ui.update {
+            it.copy(
+                project = null,
+                shots = emptyList(),
+                currentShot = null,
+                takes = emptyList(),
+                coverage = null,
+                reviewTake = null,
+                reviewVideoPath = null,
+                previewFrame = null,
+                analysisFrame = null,
+                localMetrics = null,
+                liveRunning = false,
+                captureRecording = false,
+                recordingStartedAtMs = null,
+                captureError = null,
+                dialogueTurns = emptyList(),
+                dialogueInput = "",
+                dialogueSending = false,
+                dialogueError = null,
+                voiceRecognitionText = null,
+                statusMessage = "已清除当前项目，请在下方输入新的拍摄目标",
+                errorMessage = null
+            )
+        }
+        if (projectId != null) {
+            viewModelScope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) { store.deleteProject(projectId) }
+                }
+            }
+        }
+    }
+
     fun openSettings() {
         _ui.update {
             it.copy(

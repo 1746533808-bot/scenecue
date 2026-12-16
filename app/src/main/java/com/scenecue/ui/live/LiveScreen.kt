@@ -45,6 +45,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -366,6 +367,10 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 onSwitchShot = viewModel::switchShot,
                 onToggleSimulation = {
                     if (uiState.liveRunning) viewModel.stopAnalysis() else viewModel.startAnalysis()
+                },
+                onClearProject = {
+                    showDetails = false
+                    viewModel.clearProject()
                 }
             )
         }
@@ -798,7 +803,7 @@ private fun AdviceBubble(
                 director.projectId == null -> {
                     label = "准备"
                     accent = Color(0xFF90CAF9)
-                    "点击麦克风告诉我你的拍摄目标；我会生成镜头计划并开始观察。"
+                    "点下方“文字输入”填写拍摄目标（如：在窗边拍操场），或点“语音交流”体验原型；我会生成计划并开始分析。"
                 }
                 director.liveStatus == LiveStatus.ERROR -> {
                     accent = Color(0xFFFF7043)
@@ -1496,8 +1501,10 @@ private fun DetailsSheet(
     onTaskChange: (String) -> Unit,
     onGenerate: () -> Unit,
     onSwitchShot: (String) -> Unit,
-    onToggleSimulation: () -> Unit
+    onToggleSimulation: () -> Unit,
+    onClearProject: () -> Unit
 ) {
+    var showClearConfirm by remember { mutableStateOf(false) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -1549,6 +1556,12 @@ private fun DetailsSheet(
                             phase = uiState.director.phase,
                             runtimeMode = uiState.director.runtimeMode.name
                         )
+                        OutlinedButton(
+                            onClick = { showClearConfirm = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("清除当前项目，开始新拍摄")
+                        }
                         uiState.coverage?.let { coverage ->
                             CoverageSummaryCard(coverage = coverage, shots = uiState.shots)
                         }
@@ -1584,6 +1597,24 @@ private fun DetailsSheet(
                 }
             }
         }
+    }
+    if (showClearConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("清除当前项目？") },
+            text = { Text("将删除当前项目的计划、Take 与覆盖记录，并返回相机主界面重新输入拍摄目标。API 设置会保留。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearConfirm = false
+                        onClearProject()
+                    }
+                ) { Text("清除并新建") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) { Text("取消") }
+            }
+        )
     }
 }
 

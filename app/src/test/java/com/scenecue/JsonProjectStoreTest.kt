@@ -3,6 +3,7 @@ package com.scenecue
 import com.scenecue.data.local.JsonProjectStore
 import com.scenecue.domain.model.ShotOverride
 import com.scenecue.domain.model.ShotOverrideStatus
+import com.scenecue.domain.model.Take
 import com.scenecue.domain.model.TakeStatus
 import java.io.File
 import kotlinx.coroutines.runBlocking
@@ -61,6 +62,21 @@ class JsonProjectStoreTest {
         store.saveSnapshot(newer)
 
         assertEquals(newer, store.loadLatestProject())
+    }
+
+    @Test
+    fun deleteProjectRemovesSnapshotsAndTakes() = runBlocking {
+        val store = newStore()
+        val project = TestFixtures.project()
+        val take = TestFixtures.take("take-1", TestFixtures.WIDE_ID, TakeStatus.ACCEPTED)
+        store.saveSnapshot(project)
+        store.saveTake(take)
+
+        store.deleteProject(TestFixtures.PROJECT_ID)
+
+        assertNull(store.load(TestFixtures.PROJECT_ID))
+        assertEquals(emptyList<Take>(), store.loadTakes(TestFixtures.PROJECT_ID))
+        assertNull(store.loadLatestProject())
     }
 
     @Test

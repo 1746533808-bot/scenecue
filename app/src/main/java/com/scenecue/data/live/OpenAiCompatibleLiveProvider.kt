@@ -324,6 +324,8 @@ class OpenAiCompatibleLiveProvider(
             |- approximateBox is only an approximate normalized 2D box in frame space.
             |- planSubjectId may only use IDs listed in targetSubjectIds; otherwise use null.
             |- Do not change shot or plan; only provide analysis and suggestions.
+            |- If the photographer's task intentionally shoots through a window, glass, door frame or railing, treat that structure as part of the scene rather than automatically calling it an obstruction, unless it clearly blocks the target subject.
+            |- Avoid repeating identical advice every frame; if the current framing reasonably matches the task, use KEEP_FRAMING.
             |- Output valid JSON only.
         """.trimMargin()
     }

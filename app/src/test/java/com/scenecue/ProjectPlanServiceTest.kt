@@ -46,6 +46,28 @@ class ProjectPlanServiceTest {
     }
 
     @Test
+    fun nonStageTaskGetsGenericPlanWithoutStageSubject() = runBlocking {
+        val project = service.createPlan(
+            CreativeIntent(text = "在窗边拍操场上的学生活动", targetDurationSec = 20)
+        )
+
+        assertEquals("在窗边拍操场上的学生活动", project.brief)
+        assertTrue(project.title.contains("操场"))
+        assertTrue(project.subjects.isEmpty())
+        assertEquals(1, project.scenes.size)
+        val scene = project.scenes.single()
+        assertEquals("在窗边拍操场上的学生活动", scene.description)
+        val shots = scene.shots
+        assertEquals(3, shots.count { it.required })
+        assertEquals(1, shots.count { !it.required })
+        shots.forEach { shot ->
+            assertTrue(shot.targetSubjectIds.isEmpty())
+            assertTrue(shot.title.contains("主唱").not())
+        }
+        assertTrue(shots.first().requirements.any { it.contains("操场") })
+    }
+
+    @Test
     fun revisePlanIncrementsPlanVersion() = runBlocking {
         val original = service.createPlan(CreativeIntent(text = "初版"))
         val revised = service.revisePlan(original, "把重点放在主唱特写")
