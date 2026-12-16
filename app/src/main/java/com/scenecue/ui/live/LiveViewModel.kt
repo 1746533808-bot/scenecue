@@ -11,6 +11,7 @@ import com.scenecue.AppContainer
 import com.scenecue.data.live.LiveSettings
 import com.scenecue.domain.asset.CoverageCalculator
 import com.scenecue.domain.engine.DirectorEvent
+import com.scenecue.domain.dialogue.DialogueErrorCode
 import com.scenecue.domain.dialogue.DialogueIntent
 import com.scenecue.domain.dialogue.DialogueIntentRouter
 import com.scenecue.domain.dialogue.DialogueOutcome
@@ -1180,11 +1181,18 @@ class LiveViewModel(
     }
 
     fun openSettings() {
-        _ui.update { it.copy(showSettings = true, settings = settingsStore.load()) }
+        _ui.update {
+            it.copy(
+                showSettings = true,
+                settings = settingsStore.load(),
+                apiTesting = false,
+                apiTestMessage = null
+            )
+        }
     }
 
     fun closeSettings() {
-        _ui.update { it.copy(showSettings = false) }
+        _ui.update { it.copy(showSettings = false, apiTesting = false) }
     }
 
     fun saveSettings(baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) {
@@ -1196,33 +1204,124 @@ class LiveViewModel(
             useMock = useMock
         )
         settingsStore.save(merged)
-        _ui.update { it.copy(dialogueProviderIsMock = merged.isMockEffective) }
-        applySettingsToUi(merged)
+        _ui.update {
+            it.copy(
+                settings = merged,
+                showSettings = false,
+                apiTesting = false,
+                apiTestMessage = null,
+                dialogueProviderIsMock = merged.isMockEffective
+            )
+        }
+        applyProviderSettings(merged)
     }
 
     fun clearApiKey() {
         val existing = settingsStore.load()
         val cleared = existing.copy(apiKey = "", useMock = true)
         settingsStore.save(cleared)
-        applySettingsToUi(cleared)
+        _ui.update {
+            it.copy(
+                settings = cleared,
+                apiTestMessage = null,
+                apiTesting = false,
+                dialogueProviderIsMock = true
+            )
+        }
+        applyProviderSettings(cleared)
     }
 
-    private fun applySettingsToUi(updated: LiveSettings) {
-        _ui.update { current ->
-            if (current.liveRunning) {
-                current.copy(
-                    settings = updated,
-                    showSettings = false,
-                    statusMessage = "设置已保存，将在下一次开始时生效"
+    /** Test direct API connectivity using the current dialog values (existing key if input is blank). */
+    fun testApiConnection(baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) {
+        if (_ui.value.apiTesting) return
+        val existing = settingsStore.load()
+        val merged = LiveSettings(
+            baseUrl = baseUrl.trim().ifBlank { LiveSettings.DEFAULT_BASE_URL },
+            model = model.trim().ifBlank { LiveSettings.DEFAULT_MODEL },
+            apiKey = apiKeyInput.trim().ifBlank { existing.apiKey },
+            useMock = useMock
+        )
+        if (merged.isMockEffective) {
+            _ui.update {
+                it.copy(apiTestMessage = "当前为离线模拟或未配置 API Key，不会调用真实 API。")
+            }
+            return
+        }
+        _ui.update { it.copy(apiTesting = true, apiTestMessage = "正在测试连接…") }
+        viewModelScope.launch {
+            val startedAt = System.currentTimeMillis()
+            val provider = container.createDialogueProvider(merged)
+            val outcome = try {
+                provider.reply(
+                    DialogueRequest(
+                        project = null,
+                        sceneTitle = null,
+                        shot = null,
+                        latestAnalysis = null,
+                        localMetricsSummary = null,
+                        history = emptyList(),
+                        userText = "连接测试：请只回复 OK"
+                    )
                 )
-            } else {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DialogueOutcome.Failure(
+                    DialogueErrorCode.UNKNOWN,
+                    e.message ?: e::class.java.simpleName
+                )
+            }
+            val elapsedMs = System.currentTimeMillis() - startedAt
+            val message = when (outcome) {
+                is DialogueOutcome.Success ->
+                    "连接成功（${elapsedMs}ms）：${outcome.reply.take(40)}"
+                is DialogueOutcome.Failure ->
+                    "连接失败（${outcome.code}，${elapsedMs}ms）：${outcome.message.take(80)}"
+            }
+            _ui.update { it.copy(apiTesting = false, apiTestMessage = message) }
+        }
+    }
+
+    private fun applyProviderSettings(updated: LiveSettings) {
+        if (_ui.value.liveRunning && _ui.value.project != null) {
+            restartLiveSessionWithNewSettings(updated)
+        } else {
+            _ui.update { current ->
                 current.copy(
                     settings = updated,
-                    showSettings = false,
                     activeProviderIsMock = updated.isMockEffective,
                     activeProviderLabel = providerLabel(updated)
                 )
             }
+        }
+    }
+
+    private fun restartLiveSessionWithNewSettings(settings: LiveSettings) {
+        val project = _ui.value.project ?: return
+        closeSession()
+        metricsExtractor.reset()
+        val provider = container.createLiveProvider(settings)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val newCoordinator = container.createLiveCoordinator(provider, engine, scope)
+        coordinator = newCoordinator
+        coordinatorScope = scope
+        _ui.update {
+            it.copy(
+                settings = settings,
+                activeProviderIsMock = settings.isMockEffective,
+                activeProviderLabel = providerLabel(settings),
+                previewFrame = null,
+                localMetrics = null,
+                errorMessage = null,
+                statusMessage = if (settings.isMockEffective) {
+                    "已切换为离线模拟 Provider（Mock）"
+                } else {
+                    "已切换为真实 API（${settings.model}）"
+                }
+            )
+        }
+        frameJob = viewModelScope.launch {
+            collectFrames(project, newCoordinator)
         }
     }
 

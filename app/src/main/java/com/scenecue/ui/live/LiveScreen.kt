@@ -375,8 +375,11 @@ fun LiveScreen(viewModel: LiveViewModel) {
     if (uiState.showSettings && BuildConfig.DEBUG) {
         LiveSettingsDialog(
             settings = uiState.settings,
+            apiTesting = uiState.apiTesting,
+            apiTestMessage = uiState.apiTestMessage,
             onDismiss = viewModel::closeSettings,
             onSave = viewModel::saveSettings,
+            onTest = viewModel::testApiConnection,
             onClearKey = viewModel::clearApiKey
         )
     }
@@ -469,31 +472,47 @@ private fun LiveHud(
                                 )
                             }
                         }
-                        Text(
-                            text = sceneShotLabel(uiState),
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
+                    Text(
+                        text = sceneShotLabel(uiState),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text(
                         text = current?.shot?.title ?: "准备拍摄",
                         color = Color.White.copy(alpha = 0.85f),
                         style = MaterialTheme.typography.bodySmall
                     )
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OverlayTextButton(
-                        text = if (uiState.project != null) "计划/详情" else "计划",
-                        onClick = onOpenDetails
+                    Text(
+                        text = uiState.activeProviderLabel,
+                        color = if (uiState.activeProviderIsMock) {
+                            Color.White.copy(alpha = 0.55f)
+                        } else {
+                            Color(0xFF81C784)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    if (BuildConfig.DEBUG) {
-                        OverlayTextButton(text = "设置", onClick = onOpenSettings)
-                    }
                 }
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OverlayTextButton(
+                    text = if (uiState.project != null) "计划/详情" else "计划",
+                    onClick = onOpenDetails
+                )
+                if (BuildConfig.DEBUG) {
+                    OverlayTextButton(text = "API 设置", onClick = onOpenSettings)
+                }
+            }
             }
 
             if (dense) {

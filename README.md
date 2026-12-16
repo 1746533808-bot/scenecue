@@ -94,8 +94,14 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 6. 点击语音面板“关闭”或系统返回：停止语音采集/模拟/播报并收拢为双入口，对话上下文保留；不自动开麦（观察模式默认 COLLAPSED）。
 7. 已有项目并开启导演模式：若交互栏收拢会自动展开语音渠道（可关闭麦克风），语音空闲且出现新有效建议时用 TTS 播报一句短句（15 秒节流、同建议不重复、低置信度不播报）。
 8. 点击右上角“计划/详情”打开底部抽屉：查看计划/完整 Shot 约束、切换镜头、启停视频模拟、查看分析来源/帧对齐/完整分析内容、重新规划任务。
-9. 右上角“设置”（仅 debug）：保持/切换离线模拟，或填测试 API Key + 关闭离线模拟；Key 不回显明文、不进日志/仓库。
+9. 右上角“API 设置”（仅 debug）：保持/切换离线模拟，或填测试 API Key + 关闭离线模拟；支持“测试连接”；保存后立即生效（若正在运行自动重启分析会话），无需连接电脑。
 10. 异常验证：断网 / 错误 Key / 错误对话模型 → 面板显示一行简短错误；视频模拟继续运行。
+
+### 手机直连 DeepSeek API（户外测试）
+- 应用通过手机自身网络直接访问 Base URL（默认 `https://api.deepseek.com/chat/completions`，模型 `deepseek-flash`），不需要电脑代理或保持 ADB 连接。
+- 在应用右上角点“API 设置”：填写 Base URL / 模型 / API Key（只存本机应用私有 SharedPreferences，不回显明文、不写日志/仓库），关闭“使用离线模拟”，可先点“测试连接”，再点“保存并应用”。
+- 保存后顶部显示当前 Provider（`真实 API · deepseek-flash` 为绿色；离线模拟为灰色）；正在运行时立即切换新 Provider 重新分析，离线/真实切换无需重启 App。
+- 清除已保存的 Key 后自动回到离线模拟；正式发布仍将改为后端代理/短期凭证，不能把长期 Key 内置到 APK。
 
 截图见 `docs/screenshots/`：`01_collapsed.png`（双入口收拢）、`02_text_expanded.png`（文字展开 + 键盘）、`03_text_responding.png`（文字回答）、`04_voice_expanded.png`（语音展开）、`05_voice_listening.png`（正在聆听/波形）、`07_voice_responding.png`（AI 回答中）。
 

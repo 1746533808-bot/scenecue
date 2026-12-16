@@ -6,8 +6,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -26,8 +29,11 @@ import com.scenecue.data.live.LiveSettings
 @Composable
 fun LiveSettingsDialog(
     settings: LiveSettings,
+    apiTesting: Boolean,
+    apiTestMessage: String?,
     onDismiss: () -> Unit,
     onSave: (baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) -> Unit,
+    onTest: (baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) -> Unit,
     onClearKey: () -> Unit
 ) {
     var baseUrl by remember { mutableStateOf(settings.baseUrl) }
@@ -37,9 +43,12 @@ fun LiveSettingsDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Live 测试设置（仅 debug）") },
+        title = { Text("API 设置（手机直连 DeepSeek）") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Text(
                     text = "当前 API Key：${settings.maskedKey}",
                     style = MaterialTheme.typography.labelMedium,
@@ -72,8 +81,26 @@ fun LiveSettingsDialog(
                     Spacer(Modifier.width(8.dp))
                     Text("使用离线模拟（不调用真实 API）")
                 }
+                OutlinedButton(
+                    onClick = { onTest(baseUrl, model, apiKeyInput, useMock) },
+                    enabled = !apiTesting,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (apiTesting) "正在测试连接…" else "测试连接")
+                }
+                apiTestMessage?.let { message ->
+                    Text(
+                        text = message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (message.startsWith("连接成功")) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
+                    )
+                }
                 Text(
-                    text = "Key 只保存在本机应用私有存储，不写入日志、测试报告或仓库。未配置 Key 时自动使用离线模拟。",
+                    text = "应用直接通过手机网络访问 Base URL，不需要连接电脑；保存后立即生效。Key 只保存在本机应用私有存储，不写入日志或仓库。未配置 Key 时自动使用离线模拟。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -86,7 +113,7 @@ fun LiveSettingsDialog(
         },
         confirmButton = {
             TextButton(onClick = { onSave(baseUrl, model, apiKeyInput, useMock) }) {
-                Text("保存")
+                Text("保存并应用")
             }
         },
         dismissButton = {

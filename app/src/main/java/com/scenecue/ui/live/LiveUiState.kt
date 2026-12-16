@@ -51,7 +51,9 @@ data class LiveUiState(
     val reviewVideoPath: String? = null,
     val takes: List<Take> = emptyList(),
     val coverage: CoverageReport? = null,
-    val captureError: String? = null
+    val captureError: String? = null,
+    val apiTesting: Boolean = false,
+    val apiTestMessage: String? = null
 )
 
 fun Project.toShotItems(): List<ShotItem> =
