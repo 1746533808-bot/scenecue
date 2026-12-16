@@ -10,6 +10,7 @@ import com.scenecue.domain.interaction.InputInteraction
 import com.scenecue.domain.perception.LocalFrameMetrics
 import com.scenecue.domain.model.Shot
 import com.scenecue.domain.model.Take
+import com.scenecue.platform.camera.CameraControlState
 
 data class ShotItem(
     val sceneId: String,
@@ -19,7 +20,7 @@ data class ShotItem(
 )
 
 data class LiveUiState(
-    val taskText: String = "拍一段 30 秒校园演出短片，突出主唱和现场氛围",
+    val taskText: String = "拍一段记录当前场景的短片",
     val generatingPlan: Boolean = false,
     val project: Project? = null,
     val shots: List<ShotItem> = emptyList(),
@@ -54,7 +55,8 @@ data class LiveUiState(
     val captureError: String? = null,
     val apiTesting: Boolean = false,
     val apiTestMessage: String? = null,
-    val planSourceLabel: String? = null
+    val planSourceLabel: String? = null,
+    val cameraControls: CameraControlState = CameraControlState()
 )
 
 fun Project.toShotItems(): List<ShotItem> =

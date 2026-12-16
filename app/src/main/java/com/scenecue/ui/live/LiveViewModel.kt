@@ -41,6 +41,7 @@ import com.scenecue.domain.model.Take
 import com.scenecue.domain.model.TakeStatus
 import com.scenecue.domain.perception.LocalFrameMetrics
 import com.scenecue.domain.plan.PlanSource
+import com.scenecue.platform.camera.CameraCaptureMode
 import com.scenecue.platform.media.JpegFrameMetricsExtractor
 import com.scenecue.platform.media.VideoFileFrameSource
 import com.scenecue.platform.media.VideoSource
@@ -115,8 +116,43 @@ class LiveViewModel(
             }
         }
         viewModelScope.launch {
+            container.cameraController.controlState.collect { controls ->
+                _ui.update { it.copy(cameraControls = controls) }
+            }
+        }
+        viewModelScope.launch {
             restoreLatestProjectIfAny()
         }
+    }
+
+    fun setCaptureMode(mode: CameraCaptureMode) {
+        val current = _ui.value
+        if (current.captureRecording || current.cameraControls.photoCapturing) return
+        container.cameraController.setCaptureMode(mode)
+    }
+
+    fun setZoomRatio(ratio: Float) {
+        container.cameraController.setZoomRatio(ratio)
+    }
+
+    fun zoomBy(factor: Float) {
+        container.cameraController.zoomBy(factor)
+    }
+
+    fun focusAt(nx: Float, ny: Float) {
+        container.cameraController.focusAtNormalized(nx, ny)
+    }
+
+    fun focusCenter() {
+        container.cameraController.focusAtNormalized(0.5f, 0.5f)
+    }
+
+    fun setExposureIndex(index: Int) {
+        container.cameraController.setExposureIndex(index)
+    }
+
+    fun adjustExposure(delta: Int) {
+        container.cameraController.adjustExposure(delta)
     }
 
     fun attachCamera(
@@ -240,9 +276,11 @@ class LiveViewModel(
                 )
             }
             try {
-                val outcome = planService.createPlanOutcome(
-                    CreativeIntent(text = text, targetDurationSec = 30)
-                )
+                val outcome = withContext(Dispatchers.IO) {
+                    planService.createPlanOutcome(
+                        CreativeIntent(text = text, targetDurationSec = 30)
+                    )
+                }
                 val project = outcome.project
                 val isAiPlan = outcome.source == PlanSource.AI_GENERATED
                 withContext(Dispatchers.IO) { store.saveSnapshot(project) }
@@ -315,6 +353,16 @@ class LiveViewModel(
     }
 
     fun openVoiceInput() {
+        if (!container.speechInput.isAvailable) {
+            _ui.update {
+                it.copy(
+                    speechInputAvailable = false,
+                    dialogueError = "此手机没有系统语音识别服务，请使用键盘输入",
+                    statusMessage = "语音识别不可用：请使用键盘输入拍摄目标"
+                )
+            }
+            return
+        }
         val current = _ui.value.interaction
         val switchingFromOtherChannel = current.channel == InputChannel.TEXT
         playbackToken += 1
@@ -374,7 +422,8 @@ class LiveViewModel(
             if (!director.directorModeEnabled) return
             lastSpokenAdvice = null
             lastSpokenAtMs = 0L
-            if (_ui.value.interaction.state == InputInteractionState.COLLAPSED &&
+            if (_ui.value.speechInputAvailable &&
+                _ui.value.interaction.state == InputInteractionState.COLLAPSED &&
                 (director.phase == DirectorPhase.POSITIONING ||
                     director.phase == DirectorPhase.READY_TO_CAPTURE)
             ) {
@@ -442,7 +491,7 @@ class LiveViewModel(
                 }
                 appendDialogueTurn(DialogueRole.DIRECTOR, result.reply)
                 _ui.update { it.copy(dialogueSending = false, dialogueError = result.error) }
-                speakReply(result.reply)
+                finishResponse()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -528,11 +577,7 @@ class LiveViewModel(
                 ) {
                     return@launch
                 }
-                val utterance = if (_ui.value.project == null) {
-                    "拍一段 30 秒校园演出短片"
-                } else {
-                    "现在画面怎么样"
-                }
+                val utterance = "现在画面怎么样"
                 _ui.update {
                     it.copy(
                         voiceRecognitionText = utterance,
@@ -719,9 +764,11 @@ class LiveViewModel(
         frameCache.clear()
         metricsExtractor.reset()
         overrides = emptyList()
-        val outcome = planService.createPlanOutcome(
-            CreativeIntent(text = text, targetDurationSec = 30)
-        )
+        val outcome = withContext(Dispatchers.IO) {
+            planService.createPlanOutcome(
+                CreativeIntent(text = text, targetDurationSec = 30)
+            )
+        }
         val project = outcome.project
         val isAiPlan = outcome.source == PlanSource.AI_GENERATED
         withContext(Dispatchers.IO) { store.saveSnapshot(project) }
@@ -758,10 +805,23 @@ class LiveViewModel(
             )
         }
         startAnalysis()
-        if (_ui.value.interaction.state != InputInteractionState.COLLAPSED &&
-            !engine.state.value.directorModeEnabled
+        if (_ui.value.interaction.state != InputInteractionState.COLLAPSED) {
+            _ui.update { current ->
+                current.copy(
+                    interaction = InputInteractionReducer.reduce(
+                        current.interaction,
+                        InputInteractionEvent.COLLAPSE
+                    ),
+                    dialogueSending = false,
+                    dialogueError = null,
+                    voiceRecognitionText = null
+                )
+            }
+        }
+        if (!engine.state.value.directorModeEnabled &&
+            engine.state.value.directingMode == DirectingMode.DIALOGUE
         ) {
-            engine.enterDialogueMode()
+            engine.exitDialogueMode()
         }
         val firstShot = items.firstOrNull()?.shot?.title ?: "第一个镜头"
         val sourceHint = if (isAiPlan) "" else "（模板兜底）"
@@ -935,6 +995,10 @@ class LiveViewModel(
             }
             return
         }
+        if (current.cameraControls.captureMode == CameraCaptureMode.PHOTO) {
+            startPhotoCapture(project, sceneId, shotId)
+            return
+        }
         val takeId = "take-${UUID.randomUUID()}"
         val mediaDir = File(context.filesDir, "projects/${project.id}/media").apply { mkdirs() }
         val outputFile = File(mediaDir, "$takeId.mp4")
@@ -978,6 +1042,90 @@ class LiveViewModel(
     fun stopCapture() {
         if (!_ui.value.captureRecording) return
         container.cameraController.stopRecording()
+    }
+
+    private fun startPhotoCapture(project: Project, sceneId: String, shotId: String) {
+        val takeId = "take-${UUID.randomUUID()}"
+        val mediaDir = File(context.filesDir, "projects/${project.id}/media").apply { mkdirs() }
+        val outputFile = File(mediaDir, "$takeId.jpg")
+        _ui.update { it.copy(captureError = null, statusMessage = "正在拍照…") }
+        val started = container.cameraController.takePhoto(outputFile) { success, message ->
+            viewModelScope.launch(Dispatchers.Main) {
+                onPhotoFinalized(
+                    takeId = takeId,
+                    file = outputFile,
+                    projectId = project.id,
+                    sceneId = sceneId,
+                    shotId = shotId,
+                    planVersion = project.planVersion,
+                    success = success,
+                    message = message
+                )
+            }
+        }
+        if (!started) {
+            engine.onEvent(DirectorEvent.CaptureFailed("无法拍照"))
+            _ui.update { it.copy(captureError = "无法拍照：相机未就绪或正在拍摄") }
+            runCatching { outputFile.delete() }
+        }
+    }
+
+    private suspend fun onPhotoFinalized(
+        takeId: String,
+        file: File,
+        projectId: String,
+        sceneId: String,
+        shotId: String,
+        planVersion: Int,
+        success: Boolean,
+        message: String?
+    ) {
+        if (!success) {
+            engine.onEvent(DirectorEvent.CaptureFailed(message ?: "拍照失败"))
+            _ui.update { it.copy(captureError = "拍照失败：${message ?: "未知错误"}") }
+            runCatching { file.delete() }
+            return
+        }
+        val now = System.currentTimeMillis()
+        val take = Take(
+            id = takeId,
+            projectId = projectId,
+            sceneId = sceneId,
+            shotId = shotId,
+            planVersion = planVersion,
+            assetUri = "projects/$projectId/media/$takeId.jpg",
+            mediaType = ShotMediaType.PHOTO,
+            durationMs = null,
+            recordedAt = now,
+            capture = CaptureMeta(
+                cameraMode = CameraMode.CAMERA_2D,
+                hasAudio = false
+            ),
+            status = TakeStatus.PENDING_REVIEW
+        )
+        try {
+            withContext(Dispatchers.IO) { store.saveTake(take) }
+            val project = _ui.value.project ?: return
+            val takes = _ui.value.takes + take
+            val coverage = computeCoverage(project, takes)
+            engine.bindCoverage(coverage)
+            engine.onEvent(DirectorEvent.CaptureCompleted(take.id))
+            _ui.update {
+                it.copy(
+                    takes = takes,
+                    coverage = coverage,
+                    reviewTake = take,
+                    reviewVideoPath = file.absolutePath,
+                    captureError = null,
+                    statusMessage = "照片已拍摄，等待审核"
+                )
+            }
+        } catch (e: Exception) {
+            engine.onEvent(DirectorEvent.CaptureFailed("保存失败：${e.message}"))
+            _ui.update {
+                it.copy(captureError = "保存失败：${e.message ?: e::class.java.simpleName}")
+            }
+        }
     }
 
     private suspend fun onRecordingFinalized(

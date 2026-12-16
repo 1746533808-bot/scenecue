@@ -310,3 +310,37 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 - 单测：`SceneCuePlanServiceTest` 4 项（模型计划解析/按需求文案与主体映射、非法 JSON 回退、401 回退且不泄露 Key、Mock 模式不发请求）+ `ProjectPlanServiceTest` 新增兜底不推断舞台/主唱测试；全量 `111 tests, 0 failed / 2 skipped`（跳过的是 opt-in 真实 API 冒烟测试）。
 - 真实 API 冒烟（`SCENECUE_RUN_REAL_API_SMOKE=1`，JVM，任务“在窗边拍操场上的学生活动，窗框作为前景构图，不要当作遮挡物”）：`source=AI_GENERATED`，生成主体“操场上的学生群像 / 窗框与窗台”，镜头包含“窗边取景的操场全景 / 学生活动中景 / 窗边学生特写 / 环境细节（可选）”，要求包含“以窗框为前景框架构图，不将窗框判作遮挡物”。
 - 真机（PLV110 / Android 16，真实 `deepseek-flash`）：在文字输入发送英文任务 `shoot playground through window keep window frame in frame` 后，计划生成为“隔窗全景：窗框框住整个操场”，UI 显示真实 API 且开始分析当前画面；验证后已清除测试项目并保留 API Key，App 留在全新“准备拍摄”界面。
+
+## 13. 相机控件、HUD 精简、横屏适配与文字/语音体验修复
+
+### 相机控件（`CameraXController` + `LiveScreen`）
+- 新增 `CameraControlState`（`StateFlow`）：焦段/倍率/变焦范围、曝光补偿范围与 EV、对焦状态、拍摄模式、拍照中状态。
+- 变焦：双指捏合（`detectTransformGestures`）与 `−/+` 按钮（`setZoomRatio`），点击倍率复位 1x；通过 `Camera2CameraInfo` 读取主摄焦距与传感器尺寸计算 35mm 等效焦段，当前倍率下实时显示（如 `23mm · 1x` → `36mm · 1.6x`）。
+- 照片/视频：`CameraCaptureMode.PHOTO` 时会话绑定 `ImageCapture`（预览+分析+拍照），视频模式绑定 `VideoCapture`；切换时重建 CameraX 会话且保持 1fps 分析帧流；照片保存为 `projects/<id>/media/<takeId>.jpg`，生成 `ShotMediaType.PHOTO` 的 Take，进入“照片审核”面板（静态图预览、接受/重拍/拒绝），并正常参与 Coverage 计算。
+- 对焦：点击预览任意点按归一化坐标调用 `startFocusAndMetering(FLAG_AF|FLAG_AE)`，画面显示白色对焦圈（非黄色识别框）；工具栏提供中心自动对焦按钮。
+- 亮度：读取 `ExposureState` 支持范围，太阳图标展开曝光补偿滑杆（EV 实时显示，`setExposureCompensationIndex`）。
+
+### HUD 与布局
+- 精简约 HUD：顶部只保留当前镜头标题（单行省略）、短状态文本、`导演`/`计划`/设置图标；移除 `LIVE`、`真实 API`、`SCENE 01 · SHOT 01`、`观察中` 模式 chip、主体识别行、本地感知行与长镜头要求行；错误/提示仍按需显示。
+- 移除真实相机与帧预览上的黄色主体框；保留极淡三分线网格；焦点环为白色。
+- 底部输入从通栏“文字输入/语音交流”改为两个圆形图标（键盘/麦克风）+ 居中快门；拍摄建议气泡压到最多 2 行。
+- 工具栏一行容纳变焦/焦段、照片/视频切换、自动对焦、亮度；曝光滑杆仅在点击太阳图标时展开。
+- 横屏使用同一紧凑布局但限制宽度（建议气泡 `max 360dp`、输入面板 `max 520dp`、审核面板 `max 440dp`），控件居中；键盘弹出时隐藏顶部与底部控件只保留输入条。
+
+### 文字输入与语音
+- 文字面板改为单行紧凑输入 + 发送/收起，输入文本保存在局部状态，不再每次按键触发整个 LiveScreen/ViewModel 状态重组；发送改用 IME Send 或按钮，发送后立即收起键盘并显示进度条。
+- 计划生成放到 `Dispatchers.IO`；文本对话回复后直接结束响应态（不再等待 TTS 播报），首次创建计划完成后自动折叠输入面板，避免“发完文字卡住”。
+- 语音：实测设备 `adb shell cmd package query-services -a android.speech.RecognitionService` 返回 `No services found`，无系统语音识别服务；麦克风图标现在明确提示“此手机没有系统语音识别服务，请用键盘输入”，不再运行虚假的“模拟说话”并移除了默认校园演出语音台词；真实 ASR 仍属后续云端/离线接入项。
+
+### 计划质量
+- `SceneCuePlanService` 规划 prompt 增强为专业摄影指导：按任务自由规划 3–5 个镜头（2–4 必需 + 1 可选，不机械套 3+1）、镜头顺序/景别有变化、要求具体可执行（最多 3 条/每条 ≤20 字）、可给出变焦/焦段建议、标题 ≤12 字/目标 ≤40 字/场景描述 ≤80 字，避免空泛模板话。
+- 真实 API 冒烟复测（同“窗边拍操场”任务）：`title=窗边操场活动`，4 个镜头“窗框前景全景 / 窗格中学生 / 长焦抓拍特写 / 缓慢横移收尾”，要求含 `窗框不遮挡学生主体 / 建议2x长焦 / 建议3x长焦压缩`，标题/描述更短更具体。
+
+### 真机验证（PLV110 / Android 16）
+- 变焦/焦段：初始 `23mm · 1x`，点击 `+` 两次变为 `36mm · 1.6x`，点击倍率复位 1x。
+- 照片模式：切换“照片”后快门文案变为“拍照”，真实拍照生成 `take-...jpg` 文件并显示“照片审核 / 照片 · 静态图像”面板；测试 Take 已拒绝并清理，未影响用户计划。
+- 亮度：点击太阳图标出现亮度滑杆与 EV 文本，点击右侧后读数从 `0.0 EV` 变为 `+2.0 EV`。
+- 文字输入：键盘图标打开单行输入面板，输入 `what framing is good` 发送后键盘收起、面板回到建议区域并显示 AI 回复“到看台高处俯拍，让跑道边线作引导线”，无卡死/崩溃。
+- 语音：点击麦克风显示“此手机没有系统语音识别服务，请用键盘输入”。
+- 横屏（`user_rotation 1`，2354×1080）：标题/按钮/建议/相机控件/快门/图标均位于屏幕范围内（最高内容 y≈1020 < 1080），无超长控件；恢复 `user_rotation 0`。
+- 全程无 FATAL EXCEPTION / CameraX bind 错误；最终已安装最新 APK，保留用户计划与 API Key。
