@@ -47,13 +47,13 @@ P0 的 AR 渲染、GL 纹理编码、权限/会话管理代码可在验证后**�
 
 本机 Windows 的项目路径包含中文时，Gradle 的测试 worker 会把测试类路径写成 UTF-8 的 argfile，而 JVM 启动器按本地编码读取，导致所有单元测试在初始化时 `ClassNotFoundException`（工程仍可 assemble APK）。这是已知的 Gradle/Windows 路径编码问题（参见 [gradle#30391](https://github.com/gradle/gradle/issues/30391)、[gradle#30304](https://github.com/gradle/gradle/issues/30304)）。
 
-**已采用的规避措施：** 产品工程建在 `C:\Users\FISHROSE\Desktop\SceneCue`（ASCII 路径）；测试在该路径下执行。不要把它移回 `软件创新` 下的中文目录再跑单测。P0 仍在中文目录，只做构建/真机验证，不强制在中文路径跑单测。
+**已采用的规避措施：** 产品工程按用户要求放在 `C:\Users\FISHROSE\Desktop\硅\SceneCue`；由于路径含中文，`gradle.properties` 已设置 `android.overridePathCheck=true`。运行单元测试时使用 `scripts/run-gradle.bat`（或 `scripts/run-gradle.ps1`；自动用 `subst` 映射临时 ASCII 盘符后调用 Gradle），或在纯 ASCII 路径下运行。直接在该中文路径下执行 `gradlew :app:testDebugUnitTest` 仍会因上述编码问题失败。P0 仍在中文目录，只做构建/真机验证。
 
 ---
 
 ## 2. 产品工程目录
 
-产品根目录：`C:\Users\FISHROSE\Desktop\SceneCue`（纯 ASCII 路径；不要放在含中文的 `软件创新` 目录下，原因见 1.2）。P0 工程保持在原位置，不改动。
+产品根目录：`C:\Users\FISHROSE\Desktop\硅\SceneCue`（位于用户指定的 `硅` 文件夹内；路径含中文，测试请用 `scripts/run-gradle.bat`，原因见 1.2）。P0 工程保持在原位置，不改动。
 
 ```text
 SceneCue/

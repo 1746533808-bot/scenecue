@@ -1,5 +1,7 @@
 package com.scenecue.domain.engine
 
+import com.scenecue.domain.live.LiveAnalysis
+import com.scenecue.domain.live.LiveShotContext
 import com.scenecue.domain.model.Project
 
 sealed interface DirectorEvent {
@@ -28,4 +30,22 @@ sealed interface DirectorEvent {
     data object FinishProject : DirectorEvent
     data class SelectShot(val shotId: String) : DirectorEvent
     data class NextShotResolved(val sceneId: String?, val shotId: String?) : DirectorEvent
+
+    data class SwitchLiveShot(val shotId: String) : DirectorEvent
+    data class LiveAnalysisStarted(
+        val context: LiveShotContext,
+        val providerId: String? = null
+    ) : DirectorEvent
+    data class LiveAnalysisSucceeded(
+        val context: LiveShotContext,
+        val analysis: LiveAnalysis,
+        val providerId: String? = null
+    ) : DirectorEvent
+    data class LiveAnalysisFailed(
+        val context: LiveShotContext,
+        val errorCode: String,
+        val message: String,
+        val providerId: String? = null
+    ) : DirectorEvent
+    data object StopLive : DirectorEvent
 }

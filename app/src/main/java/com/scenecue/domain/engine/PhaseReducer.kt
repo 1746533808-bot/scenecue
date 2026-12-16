@@ -1,5 +1,8 @@
 package com.scenecue.domain.engine
 
+import com.scenecue.domain.live.LiveShotContext
+import com.scenecue.domain.live.LiveStatus
+import com.scenecue.domain.live.sanitizeSubjectIds
 import com.scenecue.domain.model.CoverageReport
 import com.scenecue.domain.model.CoverageStatus
 import com.scenecue.domain.model.DirectorPhase
@@ -50,8 +53,134 @@ object PhaseReducer {
             DirectorEvent.FinishProject -> onFinishProject(state, context)
             is DirectorEvent.SelectShot -> onSelectShot(state, event, context)
             is DirectorEvent.NextShotResolved -> onNextShotResolved(state, event)
+            is DirectorEvent.SwitchLiveShot -> onSwitchLiveShot(state, event, context)
+            is DirectorEvent.LiveAnalysisStarted -> onLiveAnalysisStarted(state, event)
+            is DirectorEvent.LiveAnalysisSucceeded -> onLiveAnalysisSucceeded(state, event, context)
+            is DirectorEvent.LiveAnalysisFailed -> onLiveAnalysisFailed(state, event)
+            DirectorEvent.StopLive -> onStopLive(state)
         }
     }
+
+    private val livePhases = setOf(DirectorPhase.POSITIONING, DirectorPhase.READY_TO_CAPTURE)
+
+    private fun onSwitchLiveShot(
+        state: DirectorState,
+        event: DirectorEvent.SwitchLiveShot,
+        context: DirectorContext
+    ): DirectorTransition {
+        if (state.phase !in livePhases) {
+            return reject(state, "SwitchLiveShot is only valid in POSITIONING or READY_TO_CAPTURE")
+        }
+        val plan = context.plan ?: return reject(state, "No project plan bound")
+        if (state.projectId != plan.id || state.planVersion != plan.planVersion) {
+            return reject(state, "Plan is stale for live shot switch")
+        }
+        val found = findShot(plan, event.shotId) ?: return reject(state, "Shot not found")
+        return DirectorTransition(
+            state = state.copy(
+                projectId = plan.id,
+                planVersion = plan.planVersion,
+                sceneId = found.first.id,
+                shotId = found.second.id,
+                liveStatus = LiveStatus.IDLE,
+                liveAnalysis = null,
+                liveAnalysisContext = null,
+                liveErrorCode = null,
+                liveErrorMessage = null,
+                liveRequestProviderId = null,
+                liveAnalysisProviderId = null,
+                liveResultContext = null,
+                lastError = null
+            )
+        )
+    }
+
+    private fun onLiveAnalysisStarted(
+        state: DirectorState,
+        event: DirectorEvent.LiveAnalysisStarted
+    ): DirectorTransition {
+        if (state.phase !in livePhases) return ignored(state)
+        if (state.liveStatus == LiveStatus.STOPPED) return ignored(state)
+        if (!liveContextMatches(state, event.context)) return ignored(state)
+        return DirectorTransition(
+            state = state.copy(
+                liveAnalysisContext = event.context,
+                liveStatus = LiveStatus.ANALYZING,
+                liveErrorCode = null,
+                liveErrorMessage = null,
+                liveRequestProviderId = event.providerId ?: state.liveRequestProviderId
+            )
+        )
+    }
+
+    private fun onLiveAnalysisSucceeded(
+        state: DirectorState,
+        event: DirectorEvent.LiveAnalysisSucceeded,
+        context: DirectorContext
+    ): DirectorTransition {
+        if (state.phase !in livePhases) return ignored(state)
+        if (!liveContextMatches(state, event.context)) return ignored(state)
+        val expected = state.liveAnalysisContext ?: return ignored(state)
+        if (expected != event.context) return ignored(state)
+        val knownSubjectIds = context.plan?.subjects?.map { it.id }?.toSet()
+        val analysis = if (knownSubjectIds != null) {
+            event.analysis.sanitizeSubjectIds(knownSubjectIds)
+        } else {
+            event.analysis
+        }
+        val providerId = event.providerId ?: state.liveRequestProviderId
+        return DirectorTransition(
+            state = state.copy(
+                liveAnalysis = analysis,
+                liveAnalysisContext = event.context,
+                liveStatus = LiveStatus.READY,
+                liveErrorCode = null,
+                liveErrorMessage = null,
+                liveAnalysisProviderId = providerId,
+                liveResultContext = event.context
+            )
+        )
+    }
+
+    private fun onLiveAnalysisFailed(
+        state: DirectorState,
+        event: DirectorEvent.LiveAnalysisFailed
+    ): DirectorTransition {
+        if (state.phase !in livePhases) return ignored(state)
+        if (!liveContextMatches(state, event.context)) return ignored(state)
+        val expected = state.liveAnalysisContext ?: return ignored(state)
+        if (expected != event.context) return ignored(state)
+        return DirectorTransition(
+            state = state.copy(
+                liveStatus = LiveStatus.ERROR,
+                liveErrorCode = event.errorCode,
+                liveErrorMessage = event.message,
+                liveRequestProviderId = event.providerId ?: state.liveRequestProviderId
+            )
+        )
+    }
+
+    private fun onStopLive(state: DirectorState): DirectorTransition {
+        if (state.liveStatus == LiveStatus.STOPPED) {
+            return DirectorTransition(state = state)
+        }
+        return DirectorTransition(
+            state = state.copy(
+                liveStatus = LiveStatus.STOPPED,
+                liveAnalysisContext = null,
+                liveRequestProviderId = null
+            )
+        )
+    }
+
+    private fun liveContextMatches(state: DirectorState, context: LiveShotContext): Boolean =
+        context.projectId == state.projectId &&
+            context.planVersion == state.planVersion &&
+            context.sceneId == state.sceneId &&
+            context.shotId == state.shotId
+
+    private fun ignored(state: DirectorState): DirectorTransition =
+        DirectorTransition(state = state, accepted = false)
 
     private fun onPlanConfirmed(
         state: DirectorState,
