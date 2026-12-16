@@ -307,6 +307,19 @@ class LiveDirectorTest {
         ).state
         assertEquals(DirectingMode.DIRECTING, backToDirecting.directingMode)
 
+        val dialogueAgain = PhaseReducer.reduce(
+            backToDirecting,
+            DirectorEvent.EnterDialogueMode,
+            context
+        ).state
+        val enabledDuringDialogue = PhaseReducer.reduce(
+            dialogueAgain,
+            DirectorEvent.SetDirectorModeEnabled(true),
+            context
+        ).state
+        assertTrue(enabledDuringDialogue.directorModeEnabled)
+        assertEquals(DirectingMode.DIRECTING, enabledDuringDialogue.directingMode)
+
         val disabledDuringDialogue = PhaseReducer.reduce(
             PhaseReducer.reduce(
                 backToDirecting,

@@ -53,7 +53,6 @@ class MockDialogueProviderTest {
     fun answersQuestionAboutCurrentFrameUsingLatestAnalysis() = runBlocking {
         val outcome = provider.reply(request("现在画面怎么样")) as DialogueOutcome.Success
 
-        assertTrue(outcome.reply.contains("主体清晰"))
         assertTrue(outcome.reply.contains("略微向右移动"))
     }
 
@@ -61,8 +60,8 @@ class MockDialogueProviderTest {
     fun acknowledgesFollowUpAdjustmentAsCurrentShotContext() = runBlocking {
         val outcome = provider.reply(request("再往左一点")) as DialogueOutcome.Success
 
-        assertTrue(outcome.reply.contains("再往左一点"))
-        assertTrue(outcome.reply.contains(shot.title))
+        assertTrue(outcome.reply.contains("微调"))
+        assertTrue(outcome.reply.length < 20)
     }
 
     @Test
@@ -71,6 +70,6 @@ class MockDialogueProviderTest {
         assertTrue(aboutGoal.reply.contains(shot.title))
 
         val noShot = provider.reply(request("我想拍一个舞台短片", targetShot = null)) as DialogueOutcome.Success
-        assertTrue(noShot.reply.contains("拍摄计划"))
+        assertTrue(noShot.reply.contains("拍什么"))
     }
 }

@@ -33,7 +33,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,9 +68,9 @@ import com.scenecue.domain.live.LiveStatus
 import com.scenecue.domain.live.isMockProviderId
 import com.scenecue.domain.live.providerResultSourceLabel
 import com.scenecue.domain.model.DirectorPhase
+import com.scenecue.domain.voice.VoiceSessionState
 import java.util.Locale
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.yield
 
 @Composable
 fun LiveScreen(viewModel: LiveViewModel) {
@@ -97,10 +96,11 @@ fun LiveScreen(viewModel: LiveViewModel) {
         analysisFrame != null &&
         analysisFrame.frameId == previewFrame.frameId
 
-    BackHandler(enabled = director.directingMode == DirectingMode.DIALOGUE) {
-        viewModel.endVoiceDialogue()
+    val voiceActive = uiState.voiceSession != VoiceSessionState.OFF
+    BackHandler(enabled = voiceActive) {
+        viewModel.stopVoiceSession()
     }
-    BackHandler(enabled = showDetails && director.directingMode != DirectingMode.DIALOGUE) {
+    BackHandler(enabled = showDetails && !voiceActive) {
         showDetails = false
     }
 
@@ -178,7 +178,7 @@ fun LiveScreen(viewModel: LiveViewModel) {
             onOpenDetails = { showDetails = true },
             onOpenSettings = viewModel::openSettings,
             onToggleDirectorMode = viewModel::setDirectorModeEnabled,
-            onOpenDialogue = viewModel::beginVoiceDialogue,
+            onToggleVoice = viewModel::toggleVoiceSession,
             onShutter = {
                 hudNotice = if (uiState.project == null) {
                     "请先与 AI 导演对话，确定拍摄目标"
@@ -188,7 +188,7 @@ fun LiveScreen(viewModel: LiveViewModel) {
             }
         )
 
-        if (showDetails && uiState.project != null) {
+        if (showDetails && !voiceActive) {
             DetailsSheet(
                 uiState = uiState,
                 analysis = analysis,
@@ -203,14 +203,6 @@ fun LiveScreen(viewModel: LiveViewModel) {
             )
         }
 
-        if (director.directingMode == DirectingMode.DIALOGUE) {
-            DialogueSheet(
-                uiState = uiState,
-                onInputChange = viewModel::onDialogueInputChange,
-                onSubmit = viewModel::submitDialogue,
-                onClose = viewModel::endVoiceDialogue
-            )
-        }
     }
 
     if (uiState.showSettings && BuildConfig.DEBUG) {
@@ -232,16 +224,18 @@ private fun LiveHud(
     onOpenDetails: () -> Unit,
     onOpenSettings: () -> Unit,
     onToggleDirectorMode: (Boolean) -> Unit,
-    onOpenDialogue: () -> Unit,
+    onToggleVoice: () -> Unit,
     onShutter: () -> Unit
 ) {
     val director = uiState.director
     val current = uiState.currentShot
+    val voiceActive = uiState.voiceSession != VoiceSessionState.OFF
     Column(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
             .navigationBarsPadding()
+            .imePadding()
             .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
         Row(
@@ -297,9 +291,10 @@ private fun LiveHud(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (uiState.project != null) {
-                    OverlayTextButton(text = "计划/详情", onClick = onOpenDetails)
-                }
+                OverlayTextButton(
+                    text = if (uiState.project != null) "计划/详情" else "计划",
+                    onClick = onOpenDetails
+                )
                 if (BuildConfig.DEBUG) {
                     OverlayTextButton(text = "设置", onClick = onOpenSettings)
                 }
@@ -376,43 +371,49 @@ private fun LiveHud(
             }
         }
 
-        AdviceBubble(
-            mode = director.directingMode,
-            director = director,
-            analysis = analysis
-        )
-
-        val shortLine = when {
-            director.directingMode == DirectingMode.DIRECTING &&
-                analysis != null && analysis.shotGoalMatch.missing.isNotEmpty() ->
-                "还缺：${analysis.shotGoalMatch.missing.joinToString(" / ")}"
-            current != null && current.shot.requirements.isNotEmpty() ->
-                "镜头要求：${current.shot.requirements.joinToString(" / ")}"
-            current != null -> "当前镜头：${current.shot.title}"
-            else -> ""
-        }
-        if (shortLine.isNotBlank()) {
-            Text(
-                text = shortLine,
-                color = Color.White.copy(alpha = 0.82f),
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 8.dp, bottom = 10.dp)
-            )
+        if (voiceActive) {
+            VoicePanel(uiState = uiState)
         } else {
-            Spacer(Modifier.height(10.dp))
+            AdviceBubble(
+                mode = director.directingMode,
+                director = director,
+                analysis = analysis
+            )
+
+            val shortLine = when {
+                director.directingMode == DirectingMode.DIRECTING &&
+                    analysis != null && analysis.shotGoalMatch.missing.isNotEmpty() ->
+                    "还缺：${analysis.shotGoalMatch.missing.joinToString(" / ")}"
+                current != null && current.shot.requirements.isNotEmpty() ->
+                    "镜头要求：${current.shot.requirements.joinToString(" / ")}"
+                current != null -> "当前镜头：${current.shot.title}"
+                else -> ""
+            }
+            if (shortLine.isNotBlank()) {
+                Text(
+                    text = shortLine,
+                    color = Color.White.copy(alpha = 0.82f),
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 8.dp, bottom = 10.dp)
+                )
+            } else {
+                Spacer(Modifier.height(10.dp))
+            }
         }
+
+        Spacer(Modifier.height(8.dp))
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            HoldToTalkButton(
-                active = director.directingMode == DirectingMode.DIALOGUE,
+            VoiceSessionButton(
+                state = uiState.voiceSession,
                 enabled = director.phase == DirectorPhase.PLANNING || canSwitchShot,
-                onOpen = onOpenDialogue,
+                onClick = onToggleVoice,
                 modifier = Modifier.weight(1f)
             )
             ShutterButton(onClick = onShutter)
@@ -576,27 +577,36 @@ private fun OverlayTextButton(text: String, onClick: () -> Unit) {
 }
 
 @Composable
-private fun HoldToTalkButton(
-    active: Boolean,
+private fun VoiceSessionButton(
+    state: VoiceSessionState,
     enabled: Boolean,
-    onOpen: () -> Unit,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val active = state != VoiceSessionState.OFF
     val background = when {
         !enabled -> Color(0x661E1E1E)
-        active -> Color(0xFF2E7D32)
+        state == VoiceSessionState.LISTENING -> Color(0xFF2E7D32)
+        state == VoiceSessionState.ANSWERING -> Color(0xFF1565C0)
+        active -> Color(0xCC2E7D32)
         else -> Color(0xCC1E1E1E)
+    }
+    val label = when (state) {
+        VoiceSessionState.OFF -> "点击与 AI 导演交流"
+        VoiceSessionState.LISTENING -> "正在聆听 · 点击关闭麦克风"
+        VoiceSessionState.ANSWERING -> "正在回答 · 点击关闭麦克风"
+        VoiceSessionState.WAITING -> "继续交流 · 点击关闭麦克风"
     }
     Box(
         modifier = modifier
             .height(54.dp)
             .clip(RoundedCornerShape(28.dp))
             .background(background)
-            .clickable(enabled = enabled, onClick = onOpen),
+            .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Text(
-            text = if (active) "对话进行中…" else "按住说话 · 与 AI 导演沟通",
+            text = label,
             color = if (enabled) Color.White else Color.White.copy(alpha = 0.45f),
             style = MaterialTheme.typography.labelLarge,
             maxLines = 1,
@@ -642,177 +652,92 @@ private fun ShutterButton(onClick: () -> Unit) {
 }
 
 @Composable
-private fun DialogueSheet(
-    uiState: LiveUiState,
-    onInputChange: (String) -> Unit,
-    onSubmit: () -> Unit,
-    onClose: () -> Unit
-) {
-    val scrollState = rememberScrollState()
-    LaunchedEffect(uiState.dialogueTurns.size, uiState.dialogueSending) {
-        yield()
-        scrollState.scrollTo(scrollState.maxValue)
+private fun VoicePanel(uiState: LiveUiState) {
+    val state = uiState.voiceSession
+    val title: String
+    val subtitle: String
+    val accent: Color
+    when (state) {
+        VoiceSessionState.LISTENING -> {
+            title = "我在听……"
+            subtitle = "说出你的拍摄想法"
+            accent = Color(0xFF66BB6A)
+        }
+        VoiceSessionState.ANSWERING -> {
+            title = "正在回答"
+            subtitle = if (uiState.dialogueSending) "正在思考…" else "可直接打断"
+            accent = Color(0xFF64B5F6)
+        }
+        VoiceSessionState.WAITING -> {
+            title = "继续交流"
+            subtitle = "直接说下一句即可"
+            accent = Color(0xFFB0BEC5)
+        }
+        VoiceSessionState.OFF -> {
+            title = ""
+            subtitle = ""
+            accent = Color.White
+        }
     }
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0x99000000))
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = {})
-            }
+    val latestReply = uiState.dialogueTurns.lastOrNull { it.role == DialogueRole.DIRECTOR }?.text
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xD91A1A1F),
+        contentColor = Color.White,
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Surface(
-            shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-            color = Color(0xF21B1B1F),
-            contentColor = Color.White,
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .fillMaxHeight(0.78f)
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .navigationBarsPadding()
-                    .imePadding()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(
-                            text = "与 AI 导演对话",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White
-                        )
-                        Text(
-                            text = if (uiState.dialogueProviderIsMock) {
-                                "离线模拟对话（非真实 API）"
-                            } else {
-                                "真实 API 对话 · ${uiState.settings.model}"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.65f)
-                        )
-                    }
-                    TextButton(onClick = onClose) {
-                        Text("结束对话", color = Color(0xFF90CAF9))
-                    }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        color = accent,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = subtitle,
+                        color = Color.White.copy(alpha = 0.7f),
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
                 Text(
-                    text = if (uiState.speechInputAvailable) {
-                        "按住说话，松开后发送语音指令。"
-                    } else {
-                        "本机暂无可用的语音识别服务，当前使用文字对话兜底；语音输入接口（SpeechInput）已预留。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Color.White.copy(alpha = 0.68f),
-                    modifier = Modifier.padding(horizontal = 16.dp)
+                    text = if (uiState.dialogueProviderIsMock) "离线模拟" else "真实 API",
+                    color = Color.White.copy(alpha = 0.55f),
+                    style = MaterialTheme.typography.labelSmall
                 )
-                Spacer(Modifier.height(8.dp))
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(scrollState)
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    if (uiState.dialogueTurns.isEmpty()) {
-                        Text(
-                            text = "直接说出拍摄目标（如“拍一段 30 秒校园演出短片”），或者问：“现在画面怎么样？”“开启导演模式”“下一个镜头”。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.7f)
-                        )
-                    }
-                    uiState.dialogueTurns.forEach { turn ->
-                        val isUser = turn.role == DialogueRole.USER
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = if (isUser) Color(0xFF2F6FEB) else Color(0xFF2C2C33),
-                                contentColor = Color.White,
-                                modifier = Modifier.fillMaxWidth(0.86f)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    Text(
-                                        text = if (isUser) "你" else "AI 导演",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White.copy(alpha = 0.65f)
-                                    )
-                                    Text(
-                                        text = turn.text,
-                                        style = MaterialTheme.typography.bodyMedium
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (uiState.dialogueSending) {
-                        Text(
-                            text = "AI 导演正在思考…",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White.copy(alpha = 0.7f)
-                        )
-                    }
-                    uiState.dialogueError?.let { error ->
-                        Text(
-                            text = "错误：$error",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFFF8A80)
-                        )
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedTextField(
-                        value = uiState.dialogueInput,
-                        onValueChange = onInputChange,
-                        placeholder = {
-                            Text("输入想对导演说的话", color = Color.White.copy(alpha = 0.5f))
-                        },
-                        modifier = Modifier.weight(1f),
-                        maxLines = 3,
-                        colors = darkFieldColors()
-                    )
-                    Button(
-                        onClick = onSubmit,
-                        enabled = uiState.dialogueInput.isNotBlank() && !uiState.dialogueSending
-                    ) {
-                        Text("发送")
-                    }
-                }
+            }
+            if (state == VoiceSessionState.ANSWERING &&
+                !uiState.dialogueSending &&
+                !latestReply.isNullOrBlank()
+            ) {
+                Text(
+                    text = latestReply,
+                    color = Color.White.copy(alpha = 0.92f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            uiState.dialogueError?.let { error ->
+                Text(
+                    text = "错误：$error",
+                    color = Color(0xFFFF8A80),
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }
 }
-
-@Composable
-private fun darkFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedTextColor = Color.White,
-    unfocusedTextColor = Color.White,
-    cursorColor = Color.White,
-    focusedLabelColor = Color(0xFF90CAF9),
-    unfocusedLabelColor = Color.White.copy(alpha = 0.7f),
-    focusedBorderColor = Color(0xFF90CAF9),
-    unfocusedBorderColor = Color.White.copy(alpha = 0.45f)
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

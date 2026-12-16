@@ -212,10 +212,10 @@ object PhaseReducer {
         if (state.phase !in livePhases) {
             return reject(state, "Director mode can only be changed in live phases")
         }
-        val nextMode = if (state.directingMode == DirectingMode.DIALOGUE) {
-            DirectingMode.DIALOGUE
-        } else {
-            modeFromUserPreference(event.enabled)
+        val nextMode = when {
+            event.enabled -> DirectingMode.DIRECTING
+            state.directingMode == DirectingMode.DIALOGUE -> DirectingMode.DIALOGUE
+            else -> DirectingMode.OBSERVING
         }
         return DirectorTransition(
             state = state.copy(

@@ -43,10 +43,10 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 
 ## 3. 单测与构建
 
-- 常规全量测试：`93 tests, 0 failed, 1 skipped`
-  - 92 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
+- 常规全量测试：`98 tests, 0 failed, 1 skipped`
+  - 97 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
   - 额外在 `SCENECUE_RUN_REAL_API_SMOKE=1` 下单独执行 `RealApiSmokeTest`：通过（`1 test completed, 0 failed`）
-  - 分布：G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）；G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）；G1.2 6 个（LocalFrameAnalyzer 6）；G1.3 9 个（DialogueIntentRouter 3 / MockDialogueProvider 3 / OpenAiCompatibleDialogueProvider 3）；可选真实 API 冒烟 1 个
+  - 分布：G0 37 个；G1/G1.1 40 个；G1.2 本地感知 6 个；G1.3 对话 9 个；语音会话状态机 5 个（VoiceSessionReducer 5）；可选真实 API 冒烟 1 个
 - 构建：`:app:testDebugUnitTest :app:assembleDebug` 成功；Debug APK：`app/build/outputs/apk/debug/app-debug.apk`
 - 路径说明：项目位于中文路径 `硅\SceneCue`，使用 `scripts/run-gradle.bat`（`subst` 临时 ASCII 盘符）执行 Gradle；直接在该路径跑单测仍会触发 Gradle/Windows argfile 编码问题。
 
@@ -164,3 +164,31 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 - 真实 ASR：SpeechInput 尚未接平台实现（本机无系统识别服务）；后续需选择云端 ASR（/audio/transcriptions 类接口，需 ASR baseUrl/model/key）或离线 ASR 模型。
 - 对话内核的真实 API 真机端到端（Mock 对话已真机验证；真实对话 Provider 已由 MockWebServer 单测覆盖，待与 ASR/Key 一起在真机验证）。
 - Take/Coverage 联动与真实拍摄（G1.4）。
+## 8. 语音会话状态机与极简同页面板记录（2026-12-16）
+
+### 交互定稿（方案 B：点击开启的连续语音会话）
+
+- VoiceSessionState：OFF（未开启交流）→ LISTENING（我在听……）→ ANSWERING（正在回答）→ WAITING（继续交流，无需再次点击）；再次点击麦克风按钮随时 STOP → OFF。
+- 打断：ANSWERING 期间再次点击麦克风会立即停止 TTS 并结束会话；后续接入语音输入时，speech_started 会在本地 VAD 检测到用户说话时打断 TTS 并回到 LISTENING（INTERRUPT 转移已实现并单测）。
+- 导演模式：开启时自动开启语音会话（用户可手动关闭麦克风）；会话空闲且出现新的有效建议时进行一次主动 TTS 播报（同一建议不重复、8 秒最小间隔、低置信度/UNABLE 不播报）；关闭导演模式时若语音是导演模式自动开启的则一起关闭麦克风，否则保留用户手动开启的语音会话。
+- 观察模式绝不默认开启麦克风；默认 OFF。
+
+### 极简界面（按反馈移除文字输入与话痨）
+
+- 相机页不再显示文字输入框、发送按钮或历史聊天墙；VoicePanel 只展示当前语音状态标题/一行副标题、来源标记（离线模拟/真实 API）、ANSWERING 时最多两行的当前回答，以及一行错误提示（如有）。
+- 底部主按钮按状态显示：点击与 AI 导演交流 / 正在聆听 · 点击关闭麦克风 / 正在回答 · 点击关闭麦克风 / 继续交流 · 点击关闭麦克风。
+- AI 输出缩短：Mock 对话回复改为 1 句短反馈/单个动作；真实对话 Provider prompt 强制“最多 1–2 句、只给一个动作、不要问候/复述/长篇解释”；Mock 视觉建议缩短为“【模拟】向右微调构图。”；计划创建、切镜头、导演模式开关等回复均压缩为短句。
+- 对话历史仍在后台保留用于上下文记忆（最近 60 轮；模型取最近 10 条），但不在主界面铺开。
+
+### 真机验证（PLV110 / Android 16 / 无线 ADB）
+
+1. 新 APK 启动直接进入相机观察界面，无居中任务卡、无文字输入；底部按钮为“点击与 AI 导演交流”。
+2. 点击按钮 → 模式切到“对话中”，同页出现“我在听…… / 说出你的拍摄想法”状态面板，底部按钮变为“正在聆听 · 点击关闭麦克风”；UI 层级中 EditText 数量为 0（确认无文字输入）。
+3. 再次点击按钮 → 麦克风关闭，回到观察界面。
+4. TTS 真机验证（上一节与本次构建）：SceneCueTts: TTS ready langResult=1、speak ... result=0；本次精简输出后的自动播报/主动建议逻辑已由状态机单测与 TTS 回调路径覆盖。
+5. 运行期间无 FATAL/AndroidRuntime 崩溃。
+
+### 说明与下一步
+
+- 本机无系统 ASR；移除文字输入后，新项目创建需在 ASR 接入后通过语音目标完成。SpeechInput 接口已预留；建议下一步接云端 ASR（/audio/transcriptions 类接口）或离线 ASR，并加入本地 VAD：只在会话开启且检测到语音片段时上传，麦克风状态保持清晰可见。
+- G1.4（Shot/Take/Coverage + CameraX 拍摄闭环）尚未开始。

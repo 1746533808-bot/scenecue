@@ -73,7 +73,7 @@ class OpenAiCompatibleDialogueProvider(
                 return@use httpFailure(resp.code, bodyText)
             }
             try {
-                DialogueOutcome.Success(extractContent(bodyText).trim())
+                DialogueOutcome.Success(shortenReply(extractContent(bodyText)))
             } catch (e: Exception) {
                 failure(
                     DialogueErrorCode.INVALID_RESPONSE,
@@ -153,9 +153,10 @@ class OpenAiCompatibleDialogueProvider(
         appendLine()
         appendLine("Photographer says: ${request.userText}")
         append(
-            "Reply to the photographer in Simplified Chinese, concise (1-3 sentences), " +
-                "specific and actionable. Treat short follow-ups as adjustments to the current shot. " +
-                "Never claim you moved the camera or took a photo; do not output metric distances."
+            "Reply in Simplified Chinese with ONE short sentence (<=25 characters) giving at most " +
+                "one concrete action. No greetings, no context restatement, no explanation unless asked. " +
+                "Treat short follow-ups as adjustments to the current shot. Never claim you moved the " +
+                "camera or took a photo; do not output metric distances."
         )
     }
 
@@ -222,8 +223,9 @@ class OpenAiCompatibleDialogueProvider(
         private const val MAX_HISTORY_MESSAGES = 10
         private const val SYSTEM_PROMPT =
             "You are SceneCue's on-set AI director talking to the photographer. " +
-                "You help the photographer make better image decisions while they stay in control. " +
-                "Remember the current project/shot/constraints and recent adjustments; short follow-ups " +
-                "like '再往左一点' refer to the current shot. Keep replies short, concrete and in Simplified Chinese."
+                "Help them make better image decisions while they stay in control. " +
+                "Be terse: one clear action per reply, never chatty. Remember the current shot and " +
+                "recent adjustments; short follow-ups refer to the current shot. " +
+                "Reply in Simplified Chinese."
     }
 }

@@ -86,7 +86,7 @@ class MockLiveAnalysisProvider(
             ),
             directorDecision = DirectorDecision(
                 action = DirectorAction.ADJUST_FRAMING,
-                instruction = "【模拟】保持当前镜头，微调构图使「${context.shotTitle}」更清晰",
+                instruction = "微调构图",
                 reason = "离线模拟占位建议，不会驱动真实流程变化",
                 priority = 0.3f
             ),

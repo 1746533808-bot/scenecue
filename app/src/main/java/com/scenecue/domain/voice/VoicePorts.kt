@@ -2,7 +2,11 @@ package com.scenecue.domain.voice
 
 /** Voice output boundary (currently implemented with Android TextToSpeech). */
 interface VoiceOutput {
-    fun speak(text: String)
+    /**
+     * Speak [text], interrupting any previous utterance. [onDone] is invoked once playback
+     * completes, fails, or is superseded/stopped.
+     */
+    fun speak(text: String, onDone: () -> Unit = {})
     fun stop()
     fun release()
 }
@@ -14,7 +18,9 @@ sealed interface SpeechInputResult {
 }
 
 /**
- * Voice input boundary reserved for G1.3 ASR (system recognizer or cloud transcription).
+ * Voice input boundary reserved for ASR (system recognizer or cloud transcription).
+ * Planned continuous-session contract: local VAD gates capture, only speech segments are
+ * transcribed/uploaded while the session is active, and mic state is always visible.
  * Until an ASR backend is configured the app uses the dialogue text fallback.
  */
 interface SpeechInput {
