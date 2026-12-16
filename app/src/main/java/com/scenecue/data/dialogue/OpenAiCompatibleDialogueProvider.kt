@@ -180,6 +180,13 @@ class OpenAiCompatibleDialogueProvider(
         return content
     }
 
+    private fun shortenReply(reply: String): String {
+        val firstLine = reply.trim().lineSequence().firstOrNull()?.trim().orEmpty()
+        val firstSentence = firstLine.split('。').firstOrNull()?.trim().orEmpty()
+        val chosen = firstSentence.ifEmpty { firstLine }
+        return if (chosen.length > 60) chosen.take(60) + "…" else chosen
+    }
+
     private fun httpFailure(code: Int, body: String): DialogueOutcome.Failure {
         val redacted = body.replace(apiKey, "***").take(200).trim()
         return when (code) {

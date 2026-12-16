@@ -148,7 +148,7 @@ fun LiveScreen(viewModel: LiveViewModel) {
                     )
                     if (uiState.project == null) {
                         Text(
-                            text = "按住说话说出拍摄目标（G1.3 接入语音）",
+                            text = "点击麦克风说出拍摄目标（语音识别待接入）",
                             color = Color.White.copy(alpha = 0.65f),
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -449,7 +449,7 @@ private fun AdviceBubble(
                 director.projectId == null -> {
                     label = "准备"
                     accent = Color(0xFF90CAF9)
-                    "按住说话或输入文字，告诉我你的拍摄目标；我会生成镜头计划并开始观察。"
+                    "点击麦克风告诉我你的拍摄目标；我会生成镜头计划并开始观察。"
                 }
                 director.liveStatus == LiveStatus.ERROR -> {
                     accent = Color(0xFFFF7043)

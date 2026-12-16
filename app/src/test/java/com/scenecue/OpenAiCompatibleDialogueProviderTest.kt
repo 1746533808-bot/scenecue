@@ -100,7 +100,7 @@ class OpenAiCompatibleDialogueProviderTest {
         val outcome = provider().reply(request("这样呢，再往左一点"))
 
         val success = outcome as DialogueOutcome.Success
-        assertEquals("好的，比刚才更居中了，再向右一点。", success.reply)
+        assertEquals("好的，比刚才更居中了，再向右一点", success.reply)
         val recorded = server.takeRequest()
         assertEquals("/chat/completions", recorded.path)
         assertEquals("Bearer sk-dialogue-test", recorded.getHeader("Authorization"))
