@@ -267,3 +267,27 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 - ARCore 3D 机位、空间探针、位姿 sidecar（G1.4 目前为 2D CameraX 模式）。
 - 真实 ASR（语音渠道仍为原型模拟）。
 - 项目/场景管理多项目列表（当前仅恢复最近项目；旧项目保留在 files/projects 下）。
+
+## 11. G1.4 真机复核与旋转适配记录（2026-12-16）
+
+### 真机复核发现
+- 真实 CameraX 画面 + 真实 DeepSeek：已实际返回镜头内真实环境分析（识别到瓷砖墙、插排与线缆、展板，随后识别到桌面笔记本电脑、电源插排、手持瓶状物与手、前景遮挡等），来源标注 `真实 API · deepseek-flash`；确认不是合成视频画面。
+- 发现并记录的问题：
+  1. `deepseek-flash` 在真实相机连续调用下延迟较长，状态长时间处于 `AI 正在分析当前画面…`；需后续观察/调整节流或模型。
+  2. CameraX 分析帧 `timestampMs` 之前写入 `System.currentTimeMillis()`，导致“当前预览帧 29957104:19”之类的错误时间显示；已修复为相对相机会话起始的单调毫秒。
+  3. 屏幕旋转时 Preview/ImageAnalysis/VideoCapture targetRotation 未同步，分析帧会横置/近似框错位；已修复。
+- 复核过程中未出现 FATAL/AndroidRuntime 崩溃；验证结束后已清除设备上的测试 Key 并恢复离线模拟。
+
+### 旋转适配措施
+- `AndroidManifest`：`MainActivity` 增加 `configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"`，旋转不重建 Activity，CameraX 会话与 ViewModel 保持。
+- `CameraXController`：
+  - `attach(..., rotation)` 初始化并绑定 `Preview/ImageAnalysis/VideoCapture` 的 targetRotation；
+  - `updateTargetRotation(rotation)` 在显示旋转变化时同步三者；
+  - `ImageAnalysis` 帧按 `imageInfo.rotationDegrees` 旋转 JPEG 输出后再进入现有 Live 分析流水线（本地感知、VLM、近似框对齐）；
+  - `LiveFrame.timestampMs` 改为 `SystemClock.elapsedRealtime() - sessionStartElapsedMs`。
+- `LiveScreen/LiveHud`：监听 `LocalView.display.rotation` 与 `LocalConfiguration.orientation`；横屏/键盘弹出使用紧凑 HUD（减少纵向占用、隐藏非必要行），文字/语音面板保持在键盘上方且不遮挡关键取景区域。
+- 真机验证（PLV110 / Android 16）：
+  - `adb shell settings put system user_rotation 1` 旋转横屏：日志 `SceneCueCamera: target rotation updated to 1`，Activity 进程未重建，HUD 自动压缩为横屏布局（顶部行 + 模式/状态行 + 建议 + 双入口/快门均在屏幕内）。
+  - 横屏下打开文字输入面板：面板与发送按钮均位于屏幕可见范围内，无崩溃。
+  - 旋转回竖屏 `user_rotation 0`：日志 `SceneCueCamera: target rotation updated to 0`，布局恢复竖屏完整 HUD。
+- 说明：横屏旋转时录制中的视频方向由 CameraX `VideoCapture.targetRotation` 同步；旋转过程中的录制已做基础验证（无崩溃/继续录制），长时间横竖屏混录尚未作为专项证据。

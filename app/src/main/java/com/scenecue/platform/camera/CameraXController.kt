@@ -3,10 +3,15 @@ package com.scenecue.platform.camera
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.os.SystemClock
 import android.util.Log
+import android.view.Surface
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
 import androidx.camera.core.ImageAnalysis
@@ -50,26 +55,36 @@ class CameraXController(private val context: Context) {
         private set
 
     private var provider: ProcessCameraProvider? = null
+    private var previewUseCase: Preview? = null
+    private var analysisUseCase: ImageAnalysis? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
     private var frameCounter = 0L
     private var lastEmitMs = 0L
     private var frameIntervalMs = 1_000L
+    private var currentRotation: Int = Surface.ROTATION_0
+    private var sessionStartElapsedMs: Long = 0L
 
     fun attach(
         lifecycleOwner: LifecycleOwner,
         previewView: PreviewView,
+        rotation: Int = Surface.ROTATION_0,
         onReady: (Boolean) -> Unit
     ) {
+        currentRotation = rotation
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             try {
                 val cameraProvider = future.get()
                 provider = cameraProvider
                 cameraProvider.unbindAll()
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(previewView.surfaceProvider)
-                }
+                val preview = Preview.Builder()
+                    .setTargetRotation(rotation)
+                    .build()
+                    .also {
+                        it.setSurfaceProvider(previewView.surfaceProvider)
+                    }
+                previewUseCase = preview
                 val recorder = Recorder.Builder()
                     .setQualitySelector(
                         QualitySelector.from(
@@ -79,10 +94,13 @@ class CameraXController(private val context: Context) {
                     )
                     .build()
                 val capture = VideoCapture.withOutput(recorder)
+                capture.targetRotation = rotation
                 videoCapture = capture
                 val analysis = ImageAnalysis.Builder()
+                    .setTargetRotation(rotation)
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
+                analysisUseCase = analysis
                 analysis.setAnalyzer(analysisExecutor) { imageProxy -> analyzeFrame(imageProxy) }
                 cameraProvider.bindToLifecycle(
                     lifecycleOwner,
@@ -91,8 +109,11 @@ class CameraXController(private val context: Context) {
                     capture,
                     analysis
                 )
+                frameCounter = 0L
+                lastEmitMs = 0L
+                sessionStartElapsedMs = SystemClock.elapsedRealtime()
                 isReady = true
-                Log.d(TAG, "camera ready")
+                Log.d(TAG, "camera ready rotation=$rotation")
                 onReady(true)
             } catch (e: Exception) {
                 Log.w(TAG, "camera attach failed", e)
@@ -102,12 +123,24 @@ class CameraXController(private val context: Context) {
         }, mainExecutor)
     }
 
+    /** Update Preview / ImageAnalysis / VideoCapture target rotation when display rotates. */
+    fun updateTargetRotation(rotation: Int) {
+        if (currentRotation == rotation) return
+        currentRotation = rotation
+        runCatching { previewUseCase?.targetRotation = rotation }
+        runCatching { analysisUseCase?.targetRotation = rotation }
+        runCatching { videoCapture?.targetRotation = rotation }
+        Log.d(TAG, "target rotation updated to $rotation")
+    }
+
     fun detach() {
         isReady = false
         runCatching { recording?.close() }
         recording = null
         runCatching { provider?.unbindAll() }
         provider = null
+        previewUseCase = null
+        analysisUseCase = null
         videoCapture = null
     }
 
@@ -166,13 +199,28 @@ class CameraXController(private val context: Context) {
             val out = ByteArrayOutputStream()
             val compressed = yuv.compressToJpeg(Rect(0, 0, width, height), 75, out)
             if (!compressed) return
+            val rotationDegrees = imageProxy.imageInfo.rotationDegrees
+            val jpegBytes = if (rotationDegrees == 0) {
+                out.toByteArray()
+            } else {
+                rotateJpeg(out.toByteArray(), rotationDegrees)
+            }
             lastEmitMs = now
+            val widthOut: Int
+            val heightOut: Int
+            if (rotationDegrees == 90 || rotationDegrees == 270) {
+                widthOut = height
+                heightOut = width
+            } else {
+                widthOut = width
+                heightOut = height
+            }
             val frame = LiveFrame(
                 frameId = frameCounter++,
-                timestampMs = now,
-                jpeg = out.toByteArray(),
-                sourceWidth = width,
-                sourceHeight = height
+                timestampMs = (SystemClock.elapsedRealtime() - sessionStartElapsedMs).coerceAtLeast(0L),
+                jpeg = jpegBytes,
+                sourceWidth = widthOut,
+                sourceHeight = heightOut
             )
             _frames.tryEmit(frame)
         } catch (e: Exception) {
@@ -213,6 +261,33 @@ class CameraXController(private val context: Context) {
             }
         }
         return out
+    }
+
+    private fun rotateJpeg(jpeg: ByteArray, degrees: Int): ByteArray {
+        val source = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return jpeg
+        var rotated: Bitmap? = null
+        return try {
+            val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+            val result = Bitmap.createBitmap(
+                source,
+                0,
+                0,
+                source.width,
+                source.height,
+                matrix,
+                true
+            )
+            rotated = result
+            val out = ByteArrayOutputStream()
+            result.compress(Bitmap.CompressFormat.JPEG, 75, out)
+            out.toByteArray()
+        } catch (e: Exception) {
+            Log.w(TAG, "rotateJpeg failed", e)
+            jpeg
+        } finally {
+            if (rotated != null && rotated !== source) rotated.recycle()
+            source.recycle()
+        }
     }
 
     companion object {

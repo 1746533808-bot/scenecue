@@ -1,6 +1,7 @@
 package com.scenecue.ui.live
 
 import android.content.Context
+import android.view.Surface
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModel
@@ -116,13 +117,21 @@ class LiveViewModel(
         }
     }
 
-    fun attachCamera(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
-        container.cameraController.attach(lifecycleOwner, previewView) { ready ->
+    fun attachCamera(
+        lifecycleOwner: LifecycleOwner,
+        previewView: PreviewView,
+        rotation: Int = Surface.ROTATION_0
+    ) {
+        container.cameraController.attach(lifecycleOwner, previewView, rotation) { ready ->
             _ui.update { it.copy(cameraReady = ready) }
             if (ready && _ui.value.liveRunning && !usingCameraFrames) {
                 restartFrameCollection()
             }
         }
+    }
+
+    fun updateCameraRotation(rotation: Int) {
+        container.cameraController.updateTargetRotation(rotation)
     }
 
     fun detachCamera() {

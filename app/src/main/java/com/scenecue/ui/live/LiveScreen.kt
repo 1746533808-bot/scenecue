@@ -2,7 +2,9 @@ package com.scenecue.ui.live
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
+import android.view.Surface
 import android.view.ViewGroup
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
@@ -27,10 +29,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -65,8 +69,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.draw.clip
@@ -107,6 +114,15 @@ fun LiveScreen(viewModel: LiveViewModel) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val configuration = LocalConfiguration.current
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val displayRotation = view.display?.rotation ?: when (configuration.orientation) {
+        Configuration.ORIENTATION_LANDSCAPE -> Surface.ROTATION_90
+        else -> Surface.ROTATION_0
+    }
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val keyboardVisible = WindowInsets.ime.getBottom(density) > 0
     val director = uiState.director
     val analysis = director.liveAnalysis
     val canSwitchShot = director.phase == DirectorPhase.POSITIONING ||
@@ -143,6 +159,9 @@ fun LiveScreen(viewModel: LiveViewModel) {
     }
     LaunchedEffect(audioPermission) {
         viewModel.setAudioPermission(audioPermission)
+    }
+    LaunchedEffect(displayRotation) {
+        viewModel.updateCameraRotation(displayRotation)
     }
     DisposableEffect(cameraPermission) {
         onDispose {
@@ -189,7 +208,7 @@ fun LiveScreen(viewModel: LiveViewModel) {
                         )
                         scaleType = PreviewView.ScaleType.FILL_CENTER
                         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                        viewModel.attachCamera(lifecycleOwner, this)
+                        viewModel.attachCamera(lifecycleOwner, this, displayRotation)
                     }
                 },
                 update = { viewModel.setAudioPermission(audioPermission) },
@@ -324,6 +343,8 @@ fun LiveScreen(viewModel: LiveViewModel) {
             onRetakeTake = viewModel::retakeTake,
             onRejectTake = viewModel::rejectTake,
             onFinishProject = viewModel::finishProject,
+            dense = isLandscape || keyboardVisible,
+            hideTop = isLandscape && keyboardVisible,
             onShutter = {
                 when {
                     uiState.project == null -> hudNotice = "请先与 AI 导演对话，确定拍摄目标"
@@ -381,6 +402,8 @@ private fun LiveHud(
     onRetakeTake: () -> Unit,
     onRejectTake: () -> Unit,
     onFinishProject: () -> Unit,
+    dense: Boolean,
+    hideTop: Boolean,
     onShutter: () -> Unit
 ) {
     val director = uiState.director
@@ -394,145 +417,186 @@ private fun LiveHud(
             delay(500L)
         }
     }
+    val statusText = when {
+        director.liveStatus == LiveStatus.ANALYZING -> "AI 正在分析当前画面…"
+        director.liveStatus == LiveStatus.READY && analysis != null -> "场景已识别"
+        director.liveStatus == LiveStatus.ERROR -> "分析异常"
+        director.liveStatus == LiveStatus.STOPPED -> "已停止"
+        else -> "AI 正在观察场景"
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .padding(horizontal = 16.dp, vertical = if (dense) 6.dp else 12.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xB3000000),
-                        contentColor = Color.White
+        if (!hideTop) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xB3000000),
+                            contentColor = Color.White
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (uiState.liveRunning) Color(0xFFFF5252) else Color(0xFF9E9E9E)
-                                    )
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (uiState.liveRunning) Color(0xFFFF5252) else Color(0xFF9E9E9E)
+                                        )
+                                )
+                                Text(
+                                    text = "LIVE",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        Text(
+                            text = sceneShotLabel(uiState),
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(
+                        text = current?.shot?.title ?: "准备拍摄",
+                        color = Color.White.copy(alpha = 0.85f),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OverlayTextButton(
+                        text = if (uiState.project != null) "计划/详情" else "计划",
+                        onClick = onOpenDetails
+                    )
+                    if (BuildConfig.DEBUG) {
+                        OverlayTextButton(text = "设置", onClick = onOpenSettings)
+                    }
+                }
+            }
+
+            if (dense) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ModeChip(director.directingMode)
+                    if (uiState.captureRecording) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = Color(0xCCD32F2F),
+                            contentColor = Color.White
+                        ) {
                             Text(
-                                text = "LIVE",
-                                color = Color.White,
+                                text = "● REC ${formatTimestamp(recordingSeconds * 1000L)}",
                                 style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
                         }
                     }
                     Text(
-                        text = sceneShotLabel(uiState),
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold
+                        text = statusText,
+                        color = Color.White.copy(alpha = 0.82f),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                }
-                Text(
-                    text = current?.shot?.title ?: "准备拍摄",
-                    color = Color.White.copy(alpha = 0.85f),
-                    style = MaterialTheme.typography.bodySmall
-                )
-            }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OverlayTextButton(
-                    text = if (uiState.project != null) "计划/详情" else "计划",
-                    onClick = onOpenDetails
-                )
-                if (BuildConfig.DEBUG) {
-                    OverlayTextButton(text = "设置", onClick = onOpenSettings)
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                ModeChip(director.directingMode)
-                if (uiState.captureRecording) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = Color(0xCCD32F2F),
-                        contentColor = Color.White
-                    ) {
-                        Text(
-                            text = "● REC ${formatTimestamp(recordingSeconds * 1000L)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    if (uiState.project != null) {
+                        OverlayTextButton(
+                            text = if (director.directorModeEnabled) "关闭导演模式" else "开启导演模式",
+                            onClick = { onToggleDirectorMode(!director.directorModeEnabled) }
                         )
                     }
                 }
-            }
-            if (uiState.project != null) {
-                OverlayTextButton(
-                    text = if (director.directorModeEnabled) "关闭导演模式" else "开启导演模式",
-                    onClick = { onToggleDirectorMode(!director.directorModeEnabled) }
+            } else {
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        ModeChip(director.directingMode)
+                        if (uiState.captureRecording) {
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = Color(0xCCD32F2F),
+                                contentColor = Color.White
+                            ) {
+                                Text(
+                                    text = "● REC ${formatTimestamp(recordingSeconds * 1000L)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                    if (uiState.project != null) {
+                        OverlayTextButton(
+                            text = if (director.directorModeEnabled) "关闭导演模式" else "开启导演模式",
+                            onClick = { onToggleDirectorMode(!director.directorModeEnabled) }
+                        )
+                    }
+                }
+
+                Text(
+                    text = statusText,
+                    color = Color.White.copy(alpha = 0.8f),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(top = 6.dp)
                 )
+
+                analysis?.let { currentAnalysis ->
+                    val subjects = currentAnalysis.subjects.joinToString(" / ") { it.label }.ifBlank { "未识别" }
+                    Text(
+                        text = "主体识别：$subjects",
+                        color = Color.White.copy(alpha = 0.75f),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+
+                uiState.localMetrics?.let { metrics ->
+                    Text(
+                        text = metrics.toDisplayLine(),
+                        color = Color.White.copy(alpha = 0.72f),
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
             }
-        }
-
-        val statusText = when {
-            director.liveStatus == LiveStatus.ANALYZING -> "AI 正在分析当前画面…"
-            director.liveStatus == LiveStatus.READY && analysis != null -> "场景已识别"
-            director.liveStatus == LiveStatus.ERROR -> "分析异常"
-            director.liveStatus == LiveStatus.STOPPED -> "已停止"
-            else -> "AI 正在观察场景"
-        }
-        Text(
-            text = statusText,
-            color = Color.White.copy(alpha = 0.8f),
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.padding(top = 6.dp)
-        )
-
-        analysis?.let { currentAnalysis ->
-            val subjects = currentAnalysis.subjects.joinToString(" / ") { it.label }.ifBlank { "未识别" }
-            Text(
-                text = "主体识别：$subjects",
-                color = Color.White.copy(alpha = 0.75f),
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-
-        uiState.localMetrics?.let { metrics ->
-            Text(
-                text = metrics.toDisplayLine(),
-                color = Color.White.copy(alpha = 0.72f),
-                style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.padding(top = 4.dp)
-            )
         }
 
         Spacer(Modifier.weight(1f))
@@ -605,23 +669,25 @@ private fun LiveHud(
                                     director = director,
                                     analysis = analysis
                                 )
-                                val shortLine = when {
-                                    director.directingMode == DirectingMode.DIRECTING &&
-                                        analysis != null && analysis.shotGoalMatch.missing.isNotEmpty() ->
-                                        "还缺：${analysis.shotGoalMatch.missing.joinToString(" / ")}"
-                                    current != null && current.shot.requirements.isNotEmpty() ->
-                                        "镜头要求：${current.shot.requirements.joinToString(" / ")}"
-                                    current != null -> "当前镜头：${current.shot.title}"
-                                    else -> ""
-                                }
-                                if (shortLine.isNotBlank()) {
-                                    Text(
-                                        text = shortLine,
-                                        color = Color.White.copy(alpha = 0.82f),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                if (!dense) {
+                                    val shortLine = when {
+                                        director.directingMode == DirectingMode.DIRECTING &&
+                                            analysis != null && analysis.shotGoalMatch.missing.isNotEmpty() ->
+                                            "还缺：${analysis.shotGoalMatch.missing.joinToString(" / ")}"
+                                        current != null && current.shot.requirements.isNotEmpty() ->
+                                            "镜头要求：${current.shot.requirements.joinToString(" / ")}"
+                                        current != null -> "当前镜头：${current.shot.title}"
+                                        else -> ""
+                                    }
+                                    if (shortLine.isNotBlank()) {
+                                        Text(
+                                            text = shortLine,
+                                            color = Color.White.copy(alpha = 0.82f),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
