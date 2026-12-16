@@ -1,7 +1,14 @@
 package com.scenecue.ui.live
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.view.ViewGroup
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloat
@@ -35,25 +42,33 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -80,19 +95,62 @@ import com.scenecue.domain.live.LiveFrame
 import com.scenecue.domain.live.LiveStatus
 import com.scenecue.domain.live.isMockProviderId
 import com.scenecue.domain.live.providerResultSourceLabel
+import com.scenecue.domain.model.CoverageReport
+import com.scenecue.domain.model.CoverageStatus
 import com.scenecue.domain.model.DirectorPhase
+import com.scenecue.domain.model.Take
 import java.util.Locale
 import kotlinx.coroutines.delay
 
 @Composable
 fun LiveScreen(viewModel: LiveViewModel) {
     val uiState by viewModel.uiState.collectAsState()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val director = uiState.director
     val analysis = director.liveAnalysis
     val canSwitchShot = director.phase == DirectorPhase.POSITIONING ||
         director.phase == DirectorPhase.READY_TO_CAPTURE
     var showDetails by remember { mutableStateOf(false) }
     var hudNotice by remember { mutableStateOf<String?>(null) }
+    var cameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var audioPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var permissionRequested by remember { mutableStateOf(false) }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        cameraPermission = result[Manifest.permission.CAMERA] ?: cameraPermission
+        audioPermission = result[Manifest.permission.RECORD_AUDIO] ?: audioPermission
+        viewModel.setAudioPermission(audioPermission)
+    }
+    LaunchedEffect(Unit) {
+        if (!permissionRequested && (!cameraPermission || !audioPermission)) {
+            permissionRequested = true
+            permissionLauncher.launch(
+                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+            )
+        }
+    }
+    LaunchedEffect(audioPermission) {
+        viewModel.setAudioPermission(audioPermission)
+    }
+    DisposableEffect(cameraPermission) {
+        onDispose {
+            if (cameraPermission) {
+                viewModel.detachCamera()
+            }
+        }
+    }
 
     LaunchedEffect(hudNotice) {
         if (hudNotice != null) {
@@ -121,7 +179,70 @@ fun LiveScreen(viewModel: LiveViewModel) {
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        if (previewFrame != null) {
+        if (cameraPermission) {
+            AndroidView(
+                factory = { ctx ->
+                    PreviewView(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        scaleType = PreviewView.ScaleType.FILL_CENTER
+                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                        viewModel.attachCamera(lifecycleOwner, this)
+                    }
+                },
+                update = { viewModel.setAudioPermission(audioPermission) },
+                modifier = Modifier.fillMaxSize()
+            )
+            if (uiState.cameraReady) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val gridColor = Color.White.copy(alpha = 0.18f)
+                    val stroke = 1.dp.toPx()
+                    for (i in 1..2) {
+                        val x = size.width * i / 3f
+                        val y = size.height * i / 3f
+                        drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), stroke)
+                        drawLine(gridColor, Offset(0f, y), Offset(size.width, y), stroke)
+                    }
+                    analysis?.subjects?.forEach { subject ->
+                        val box = subject.approximateBox ?: return@forEach
+                        val left = box.left.coerceIn(0f, 1f) * size.width
+                        val top = box.top.coerceIn(0f, 1f) * size.height
+                        val right = box.right.coerceIn(0f, 1f) * size.width
+                        val bottom = box.bottom.coerceIn(0f, 1f) * size.height
+                        drawRect(
+                            color = Color(0xFFFFD54F),
+                            topLeft = Offset(left, top),
+                            size = Size(
+                                (right - left).coerceAtLeast(1f),
+                                (bottom - top).coerceAtLeast(1f)
+                            ),
+                            style = Stroke(width = 2.dp.toPx())
+                        )
+                    }
+                }
+            } else if (previewFrame != null) {
+                FrameWithBoxes(
+                    frame = previewFrame,
+                    analysis = if (overlayMatchesPreview) analysis else null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                    showGrid = true
+                )
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "正在启动相机…",
+                        color = Color.White.copy(alpha = 0.8f),
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            }
+        } else if (previewFrame != null) {
             FrameWithBoxes(
                 frame = previewFrame,
                 analysis = if (overlayMatchesPreview) analysis else null,
@@ -154,17 +275,14 @@ fun LiveScreen(viewModel: LiveViewModel) {
                         style = MaterialTheme.typography.displaySmall
                     )
                     Text(
-                        text = if (uiState.project == null) "等待拍摄目标" else "正在准备相机画面…",
+                        text = if (uiState.project == null) {
+                            "未授权相机：使用视频模拟，仍可文字输入生成计划"
+                        } else {
+                            "未授权相机：正在使用视频模拟画面…"
+                        },
                         color = Color.White.copy(alpha = 0.8f),
                         style = MaterialTheme.typography.bodyMedium
                     )
-                    if (uiState.project == null) {
-                        Text(
-                            text = "点击麦克风说出拍摄目标（语音识别待接入）",
-                            color = Color.White.copy(alpha = 0.65f),
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
                 }
             }
         }
@@ -202,11 +320,16 @@ fun LiveScreen(viewModel: LiveViewModel) {
             onSubmitText = viewModel::submitDialogue,
             onSimulateVoice = viewModel::startSimulatedVoiceTurn,
             onFinishListening = viewModel::finishVoiceListening,
+            onAcceptTake = viewModel::acceptTake,
+            onRetakeTake = viewModel::retakeTake,
+            onRejectTake = viewModel::rejectTake,
+            onFinishProject = viewModel::finishProject,
             onShutter = {
-                hudNotice = if (uiState.project == null) {
-                    "请先与 AI 导演对话，确定拍摄目标"
-                } else {
-                    "拍摄功能将在 G1.4 接入（当前仅展示用户拍摄入口）"
+                when {
+                    uiState.project == null -> hudNotice = "请先与 AI 导演对话，确定拍摄目标"
+                    !uiState.cameraReady -> hudNotice = "相机未授权或未就绪，无法拍摄"
+                    uiState.captureRecording -> viewModel.stopCapture()
+                    else -> viewModel.startCapture()
                 }
             }
         )
@@ -254,11 +377,23 @@ private fun LiveHud(
     onSubmitText: () -> Unit,
     onSimulateVoice: () -> Unit,
     onFinishListening: () -> Unit,
+    onAcceptTake: () -> Unit,
+    onRetakeTake: () -> Unit,
+    onRejectTake: () -> Unit,
+    onFinishProject: () -> Unit,
     onShutter: () -> Unit
 ) {
     val director = uiState.director
     val current = uiState.currentShot
-    val inputEnabled = director.phase == DirectorPhase.PLANNING || canSwitchShot
+    val inputEnabled = (director.phase == DirectorPhase.PLANNING || canSwitchShot) &&
+        !uiState.captureRecording
+    val recordingSeconds by produceState(0L, uiState.captureRecording, uiState.recordingStartedAtMs) {
+        while (uiState.captureRecording && uiState.recordingStartedAtMs != null) {
+            value = ((System.currentTimeMillis() - uiState.recordingStartedAtMs) / 1_000L)
+                .coerceAtLeast(0L)
+            delay(500L)
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -337,7 +472,26 @@ private fun LiveHud(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ModeChip(director.directingMode)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ModeChip(director.directingMode)
+                if (uiState.captureRecording) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = Color(0xCCD32F2F),
+                        contentColor = Color.White
+                    ) {
+                        Text(
+                            text = "● REC ${formatTimestamp(recordingSeconds * 1000L)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
             if (uiState.project != null) {
                 OverlayTextButton(
                     text = if (director.directorModeEnabled) "关闭导演模式" else "开启导演模式",
@@ -400,89 +554,131 @@ private fun LiveHud(
             }
         }
 
-        Crossfade(
-            targetState = uiState.interaction,
-            animationSpec = tween(220),
-            label = "bottom-input-bar",
-            modifier = Modifier.animateContentSize()
-        ) { interaction ->
-            when (interaction.state) {
-                InputInteractionState.COLLAPSED -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AdviceBubble(
-                            mode = director.directingMode,
-                            director = director,
-                            analysis = analysis
-                        )
-                        val shortLine = when {
-                            director.directingMode == DirectingMode.DIRECTING &&
-                                analysis != null && analysis.shotGoalMatch.missing.isNotEmpty() ->
-                                "还缺：${analysis.shotGoalMatch.missing.joinToString(" / ")}"
-                            current != null && current.shot.requirements.isNotEmpty() ->
-                                "镜头要求：${current.shot.requirements.joinToString(" / ")}"
-                            current != null -> "当前镜头：${current.shot.title}"
-                            else -> ""
+        uiState.captureError?.let { error ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = Color(0xCC7F1D1D),
+                contentColor = Color.White,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+            ) {
+                Text(
+                    text = "拍摄：$error",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(10.dp)
+                )
+            }
+        }
+
+        val reviewTake = uiState.reviewTake
+        when {
+            reviewTake != null -> {
+                TakeReviewPanel(
+                    take = reviewTake,
+                    videoPath = uiState.reviewVideoPath,
+                    onAccept = onAcceptTake,
+                    onRetake = onRetakeTake,
+                    onReject = onRejectTake
+                )
+            }
+            director.phase == DirectorPhase.PROJECT_REVIEW ||
+                director.phase == DirectorPhase.COMPLETED -> {
+                ProjectReviewPanel(
+                    coverage = uiState.coverage,
+                    completed = director.phase == DirectorPhase.COMPLETED,
+                    onFinishProject = onFinishProject
+                )
+            }
+            else -> {
+                Crossfade(
+                    targetState = uiState.interaction,
+                    animationSpec = tween(220),
+                    label = "bottom-input-bar",
+                    modifier = Modifier.animateContentSize()
+                ) { interaction ->
+                    when (interaction.state) {
+                        InputInteractionState.COLLAPSED -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                AdviceBubble(
+                                    mode = director.directingMode,
+                                    director = director,
+                                    analysis = analysis
+                                )
+                                val shortLine = when {
+                                    director.directingMode == DirectingMode.DIRECTING &&
+                                        analysis != null && analysis.shotGoalMatch.missing.isNotEmpty() ->
+                                        "还缺：${analysis.shotGoalMatch.missing.joinToString(" / ")}"
+                                    current != null && current.shot.requirements.isNotEmpty() ->
+                                        "镜头要求：${current.shot.requirements.joinToString(" / ")}"
+                                    current != null -> "当前镜头：${current.shot.title}"
+                                    else -> ""
+                                }
+                                if (shortLine.isNotBlank()) {
+                                    Text(
+                                        text = shortLine,
+                                        color = Color.White.copy(alpha = 0.82f),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    ShutterButton(
+                                        recording = uiState.captureRecording,
+                                        onClick = onShutter
+                                    )
+                                }
+                                CollapsedInputBar(
+                                    enabled = inputEnabled,
+                                    onOpenText = onOpenText,
+                                    onOpenVoice = onOpenVoice
+                                )
+                            }
                         }
-                        if (shortLine.isNotBlank()) {
-                            Text(
-                                text = shortLine,
-                                color = Color.White.copy(alpha = 0.82f),
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
+                        InputInteractionState.TEXT_EXPANDED -> {
+                            TextInputPanel(
+                                uiState = uiState,
+                                onInputChange = onTextInputChange,
+                                onSend = onSubmitText,
+                                onSwitchVoice = onOpenVoice,
+                                onCollapse = onCollapseInput
                             )
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            ShutterButton(onClick = onShutter)
+                        InputInteractionState.AI_RESPONDING -> {
+                            if (interaction.channel == InputChannel.TEXT) {
+                                TextInputPanel(
+                                    uiState = uiState,
+                                    onInputChange = onTextInputChange,
+                                    onSend = onSubmitText,
+                                    onSwitchVoice = onOpenVoice,
+                                    onCollapse = onCollapseInput
+                                )
+                            } else {
+                                VoiceInputPanel(
+                                    uiState = uiState,
+                                    onSimulateVoice = onSimulateVoice,
+                                    onFinishListening = onFinishListening,
+                                    onSwitchText = onOpenText,
+                                    onCollapse = onCollapseInput
+                                )
+                            }
                         }
-                        CollapsedInputBar(
-                            enabled = inputEnabled,
-                            onOpenText = onOpenText,
-                            onOpenVoice = onOpenVoice
-                        )
+                        InputInteractionState.VOICE_EXPANDED,
+                        InputInteractionState.VOICE_LISTENING,
+                        InputInteractionState.VOICE_PROCESSING -> {
+                            VoiceInputPanel(
+                                uiState = uiState,
+                                onSimulateVoice = onSimulateVoice,
+                                onFinishListening = onFinishListening,
+                                onSwitchText = onOpenText,
+                                onCollapse = onCollapseInput
+                            )
+                        }
                     }
-                }
-                InputInteractionState.TEXT_EXPANDED -> {
-                    TextInputPanel(
-                        uiState = uiState,
-                        onInputChange = onTextInputChange,
-                        onSend = onSubmitText,
-                        onSwitchVoice = onOpenVoice,
-                        onCollapse = onCollapseInput
-                    )
-                }
-                InputInteractionState.AI_RESPONDING -> {
-                    if (interaction.channel == InputChannel.TEXT) {
-                        TextInputPanel(
-                            uiState = uiState,
-                            onInputChange = onTextInputChange,
-                            onSend = onSubmitText,
-                            onSwitchVoice = onOpenVoice,
-                            onCollapse = onCollapseInput
-                        )
-                    } else {
-                        VoiceInputPanel(
-                            uiState = uiState,
-                            onSimulateVoice = onSimulateVoice,
-                            onFinishListening = onFinishListening,
-                            onSwitchText = onOpenText,
-                            onCollapse = onCollapseInput
-                        )
-                    }
-                }
-                InputInteractionState.VOICE_EXPANDED,
-                InputInteractionState.VOICE_LISTENING,
-                InputInteractionState.VOICE_PROCESSING -> {
-                    VoiceInputPanel(
-                        uiState = uiState,
-                        onSimulateVoice = onSimulateVoice,
-                        onFinishListening = onFinishListening,
-                        onSwitchText = onOpenText,
-                        onCollapse = onCollapseInput
-                    )
                 }
             }
         }
@@ -702,7 +898,7 @@ private fun CollapsedInputBar(
 }
 
 @Composable
-private fun ShutterButton(onClick: () -> Unit) {
+private fun ShutterButton(recording: Boolean, onClick: () -> Unit) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -715,24 +911,163 @@ private fun ShutterButton(onClick: () -> Unit) {
                 .clickable(onClick = onClick),
             contentAlignment = Alignment.Center
         ) {
-            Box(
-                modifier = Modifier
-                    .size(50.dp)
-                    .clip(CircleShape)
-                    .background(Color.White)
-            )
-            Box(
-                modifier = Modifier
-                    .size(40.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFFE53935))
-            )
+            if (recording) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xFFE53935))
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(50.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFFE53935))
+                )
+            }
         }
         Text(
-            text = "拍摄",
+            text = if (recording) "停止" else "拍摄",
             color = Color.White,
             style = MaterialTheme.typography.labelSmall
         )
+    }
+}
+
+@Composable
+private fun TakeReviewPanel(
+    take: Take,
+    videoPath: String?,
+    onAccept: () -> Unit,
+    onRetake: () -> Unit,
+    onReject: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xF21A1A1F),
+        contentColor = Color.White,
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Take 审核",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                val seconds = String.format(Locale.US, "%.1f", (take.durationMs ?: 0L) / 1000.0)
+                Text(
+                    text = "${seconds}s · ${if (take.capture?.hasAudio == true) "含音频" else "无音频"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.7f)
+                )
+            }
+            if (!videoPath.isNullOrBlank()) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            setVideoPath(videoPath)
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = true
+                                start()
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(160.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onAccept,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF2E7D32),
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) { Text("接受") }
+                OutlinedButton(
+                    onClick = onRetake,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                    modifier = Modifier.weight(1f)
+                ) { Text("重拍") }
+                OutlinedButton(
+                    onClick = onReject,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White),
+                    modifier = Modifier.weight(1f)
+                ) { Text("拒绝") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProjectReviewPanel(
+    coverage: CoverageReport?,
+    completed: Boolean,
+    onFinishProject: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = Color(0xF21A1A1F),
+        contentColor = Color.White,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = if (completed) "项目已完成" else "项目审查",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (coverage != null) {
+                Text(
+                    text = "必需镜头覆盖 ${coverage.requiredCovered}/${coverage.requiredTotal} · " +
+                        "可选 ${coverage.optionalCovered}/${coverage.optionalTotal}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.85f)
+                )
+            }
+            if (!completed) {
+                Button(
+                    onClick = onFinishProject,
+                    enabled = coverage != null && coverage.missingRequiredShotIds.isEmpty(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF2E7D32),
+                        contentColor = Color.White
+                    )
+                ) { Text("完成项目") }
+            } else {
+                Text(
+                    text = "必需镜头已全部覆盖，可继续查看“计划/详情”。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.7f)
+                )
+            }
+        }
     }
 }
 
@@ -1129,6 +1464,9 @@ private fun DetailsSheet(
                             phase = uiState.director.phase,
                             runtimeMode = uiState.director.runtimeMode.name
                         )
+                        uiState.coverage?.let { coverage ->
+                            CoverageSummaryCard(coverage = coverage, shots = uiState.shots)
+                        }
                         ShotSelectorCard(
                             uiState = uiState,
                             canSwitchShot = canSwitchShot,
@@ -1295,13 +1633,20 @@ private fun ShotSelectorCard(
             ) {
                 uiState.shots.forEach { item ->
                     val selected = uiState.director.shotId == item.shot.id
+                    val status = uiState.coverage?.scenes
+                        ?.firstOrNull { it.sceneId == item.sceneId }
+                        ?.shots
+                        ?.firstOrNull { it.shotId == item.shot.id }
+                        ?.status
+                    val suffix = status?.let { " · ${coverageStatusLabel(it)}" } ?: ""
                     FilterChip(
                         selected = selected,
                         enabled = canSwitchShot,
                         onClick = { onSwitchShot(item.shot.id) },
                         label = {
                             Text(
-                                text = (if (item.shot.required) "必需 · " else "可选 · ") + item.shot.title
+                                text = (if (item.shot.required) "必需 · " else "可选 · ") +
+                                    item.shot.title + suffix
                             )
                         }
                     )
@@ -1319,6 +1664,48 @@ private fun ShotSelectorCard(
                     text = "提示：$error",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CoverageSummaryCard(coverage: CoverageReport, shots: List<ShotItem>) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "覆盖状态",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "必需 ${coverage.requiredCovered}/${coverage.requiredTotal} · " +
+                    "可选 ${coverage.optionalCovered}/${coverage.optionalTotal}",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
+            coverage.scenes.flatMap { it.shots }.forEach { progress ->
+                val title = shots.firstOrNull { it.shot.id == progress.shotId }?.shot?.title
+                    ?: progress.shotId
+                Text(
+                    text = "${if (progress.required) "必需" else "可选"} · $title：${coverageStatusLabel(progress.status)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (coverage.missingRequiredShotIds.isNotEmpty()) {
+                Text(
+                    text = "缺失必需镜头：${coverage.missingRequiredShotIds.size} 个",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
                 )
             }
         }
@@ -1900,6 +2287,16 @@ private fun StatusBadge(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
         )
     }
+}
+
+private fun coverageStatusLabel(status: CoverageStatus): String = when (status) {
+    CoverageStatus.NOT_STARTED -> "未开始"
+    CoverageStatus.IN_PROGRESS -> "拍摄中"
+    CoverageStatus.PENDING_REVIEW -> "待审核"
+    CoverageStatus.COVERED -> "已覆盖"
+    CoverageStatus.NEEDS_RETAKE -> "需重拍"
+    CoverageStatus.SKIPPED -> "已跳过"
+    CoverageStatus.OPTIONAL_UNCOVERED -> "可选未拍"
 }
 
 private fun sceneShotLabel(uiState: LiveUiState): String {

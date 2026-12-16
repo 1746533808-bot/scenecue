@@ -3,6 +3,7 @@ package com.scenecue.domain.engine
 import com.scenecue.domain.live.LiveAnalysis
 import com.scenecue.domain.live.LiveAnalysisSink
 import com.scenecue.domain.live.LiveShotContext
+import com.scenecue.domain.model.CoverageReport
 import com.scenecue.domain.model.Project
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,10 +28,17 @@ class DirectorEngine(
     private val _state = MutableStateFlow(DirectorState())
     val state: StateFlow<DirectorState> = _state.asStateFlow()
     private var plan: Project? = null
+    private var coverage: CoverageReport? = null
 
     fun bindPlan(project: Project) {
         synchronized(lock) {
             plan = project
+        }
+    }
+
+    fun bindCoverage(report: CoverageReport?) {
+        synchronized(lock) {
+            coverage = report
         }
     }
 
@@ -40,7 +48,7 @@ class DirectorEngine(
             val transition = reducer.reduce(
                 state = _state.value,
                 event = event,
-                context = DirectorContext(plan = plan)
+                context = DirectorContext(plan = plan, coverage = coverage)
             )
             _state.value = transition.state
             effects = transition.effects

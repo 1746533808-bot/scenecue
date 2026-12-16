@@ -10,6 +10,7 @@ import com.scenecue.domain.model.Take
  */
 interface ProjectStore {
     suspend fun load(projectId: String): Project?
+    suspend fun loadLatestProject(): Project?
     suspend fun save(plan: Project)
     suspend fun saveSnapshot(plan: Project)
     suspend fun loadSnapshot(projectId: String, planVersion: Int): Project?

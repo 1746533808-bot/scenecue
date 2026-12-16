@@ -44,6 +44,31 @@ class JsonProjectStoreTest {
     }
 
     @Test
+    fun loadLatestProjectReturnsMostRecentlyUpdatedProject() = runBlocking {
+        val store = newStore()
+        val older = TestFixtures.project().copy(
+            id = "project-older",
+            planVersion = 1,
+            updatedAt = 1_000L
+        )
+        val newer = TestFixtures.project().copy(
+            id = "project-newer",
+            planVersion = 2,
+            updatedAt = 9_999_999_999_999L
+        )
+
+        store.saveSnapshot(older)
+        store.saveSnapshot(newer)
+
+        assertEquals(newer, store.loadLatestProject())
+    }
+
+    @Test
+    fun loadLatestProjectReturnsNullWhenNoProjects() = runBlocking {
+        assertNull(newStore().loadLatestProject())
+    }
+
+    @Test
     fun saveLoadAndDeleteTake() = runBlocking {
         val store = newStore()
         val take = TestFixtures.take("take-1", TestFixtures.WIDE_ID, TakeStatus.ACCEPTED)

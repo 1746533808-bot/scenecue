@@ -756,7 +756,20 @@ object PhaseReducer {
                 phase = DirectorPhase.POSITIONING,
                 guidanceEnabled = false,
                 activeCandidateId = null,
-                lastError = null
+                lastError = null,
+                liveStatus = LiveStatus.IDLE,
+                liveAnalysis = null,
+                liveAnalysisContext = null,
+                liveErrorCode = null,
+                liveErrorMessage = null,
+                liveRequestProviderId = null,
+                liveAnalysisProviderId = null,
+                liveResultContext = null,
+                directingMode = when {
+                    state.directingMode == DirectingMode.DIALOGUE -> DirectingMode.DIALOGUE
+                    state.directorModeEnabled -> DirectingMode.DIRECTING
+                    else -> DirectingMode.OBSERVING
+                }
             ),
             effects = listOf(DirectorEffect.RequestCandidates(event.shotId))
         )

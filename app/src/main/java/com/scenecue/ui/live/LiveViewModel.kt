@@ -1,11 +1,15 @@
 package com.scenecue.ui.live
 
 import android.content.Context
+import androidx.camera.view.PreviewView
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.scenecue.AppContainer
 import com.scenecue.data.live.LiveSettings
+import com.scenecue.domain.asset.CoverageCalculator
+import com.scenecue.domain.engine.DirectorEvent
 import com.scenecue.domain.dialogue.DialogueIntent
 import com.scenecue.domain.dialogue.DialogueIntentRouter
 import com.scenecue.domain.dialogue.DialogueOutcome
@@ -23,9 +27,16 @@ import com.scenecue.domain.live.LiveAnalysisCoordinator
 import com.scenecue.domain.live.LiveFrame
 import com.scenecue.domain.live.LiveShotContext
 import com.scenecue.domain.live.LiveStatus
+import com.scenecue.domain.model.CameraMode
+import com.scenecue.domain.model.CaptureMeta
+import com.scenecue.domain.model.CoverageReport
 import com.scenecue.domain.model.CreativeIntent
 import com.scenecue.domain.model.DirectorPhase
 import com.scenecue.domain.model.Project
+import com.scenecue.domain.model.ShotMediaType
+import com.scenecue.domain.model.ShotOverride
+import com.scenecue.domain.model.Take
+import com.scenecue.domain.model.TakeStatus
 import com.scenecue.domain.perception.LocalFrameMetrics
 import com.scenecue.platform.media.JpegFrameMetricsExtractor
 import com.scenecue.platform.media.VideoFileFrameSource
@@ -43,6 +54,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
 
 class LiveViewModel(
     appContext: Context,
@@ -80,6 +93,10 @@ class LiveViewModel(
     private var voiceAutoStartedByDirector = false
     private var lastSpokenAdvice: String? = null
     private var lastSpokenAtMs = 0L
+    private var usingCameraFrames = false
+    private var overrides: List<ShotOverride> = emptyList()
+    private var captureStartMonoNs = 0L
+    private var captureStartWallMs = 0L
 
     init {
         viewModelScope.launch {
@@ -93,6 +110,83 @@ class LiveViewModel(
                 }
                 maybeProactiveAdvice(director)
             }
+        }
+        viewModelScope.launch {
+            restoreLatestProjectIfAny()
+        }
+    }
+
+    fun attachCamera(lifecycleOwner: LifecycleOwner, previewView: PreviewView) {
+        container.cameraController.attach(lifecycleOwner, previewView) { ready ->
+            _ui.update { it.copy(cameraReady = ready) }
+            if (ready && _ui.value.liveRunning && !usingCameraFrames) {
+                restartFrameCollection()
+            }
+        }
+    }
+
+    fun detachCamera() {
+        container.cameraController.detach()
+        _ui.update { it.copy(cameraReady = false) }
+        usingCameraFrames = false
+    }
+
+    fun setAudioPermission(granted: Boolean) {
+        if (_ui.value.audioPermissionGranted != granted) {
+            _ui.update { it.copy(audioPermissionGranted = granted) }
+        }
+    }
+
+    private suspend fun restoreLatestProjectIfAny() {
+        try {
+            val project = withContext(Dispatchers.IO) { store.loadLatestProject() } ?: return
+            val takes = withContext(Dispatchers.IO) { store.loadTakes(project.id) }
+            val loadedOverrides = withContext(Dispatchers.IO) { store.loadShotOverrides(project.id) }
+            overrides = loadedOverrides
+            val coverage = computeCoverage(project, takes)
+            engine.bindPlan(project)
+            engine.bindCoverage(coverage)
+            engine.startLive()
+            val items = project.toShotItems()
+            val missing = coverage.missingRequiredShotIds.firstOrNull()
+            if (missing != null && engine.state.value.shotId != missing) {
+                engine.switchLiveShot(missing)
+            }
+            val currentShot = items.firstOrNull { it.shot.id == engine.state.value.shotId }
+            _ui.update {
+                it.copy(
+                    project = project,
+                    shots = items,
+                    currentShot = currentShot ?: it.currentShot,
+                    taskText = project.brief,
+                    takes = takes,
+                    coverage = coverage,
+                    statusMessage = "已恢复上次项目（必需覆盖 ${coverage.requiredCovered}/${coverage.requiredTotal}）"
+                )
+            }
+            startAnalysis()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _ui.update { it.copy(errorMessage = "恢复项目失败：${e.message ?: e::class.java.simpleName}") }
+        }
+    }
+
+    private fun computeCoverage(project: Project, takes: List<Take>): CoverageReport =
+        CoverageCalculator.compute(
+            project = project,
+            takes = takes,
+            overrides = overrides,
+            generatedAt = System.currentTimeMillis()
+        )
+
+    private fun restartFrameCollection() {
+        val project = _ui.value.project ?: return
+        val coord = coordinator ?: return
+        frameJob?.cancel()
+        usingCameraFrames = false
+        frameJob = viewModelScope.launch {
+            collectFrames(project, coord)
         }
     }
 
@@ -110,6 +204,7 @@ class LiveViewModel(
         frameCache.clear()
         metricsExtractor.reset()
         dialogueHistory.clear()
+        overrides = emptyList()
         viewModelScope.launch {
             _ui.update {
                 it.copy(
@@ -121,6 +216,13 @@ class LiveViewModel(
                     dialogueInput = "",
                     dialogueError = null,
                     errorMessage = null,
+                    takes = emptyList(),
+                    coverage = null,
+                    reviewTake = null,
+                    reviewVideoPath = null,
+                    captureRecording = false,
+                    recordingStartedAtMs = null,
+                    captureError = null,
                     statusMessage = "正在生成模板计划…"
                 )
             }
@@ -130,6 +232,7 @@ class LiveViewModel(
                 )
                 withContext(Dispatchers.IO) { store.saveSnapshot(project) }
                 engine.bindPlan(project)
+                engine.bindCoverage(null)
                 engine.startLive()
                 val items = project.toShotItems()
                 _ui.update { current ->
@@ -141,6 +244,8 @@ class LiveViewModel(
                         analysisFrame = null,
                         localMetrics = null,
                         liveRunning = false,
+                        takes = emptyList(),
+                        coverage = null,
                         statusMessage = "已生成模板计划（1 Scene · 3 必需 + 1 可选 Shot），并进入 2D Live 指导",
                         errorMessage = null
                     )
@@ -593,11 +698,13 @@ class LiveViewModel(
         closeSession()
         frameCache.clear()
         metricsExtractor.reset()
+        overrides = emptyList()
         val project = planService.createPlan(
             CreativeIntent(text = text, targetDurationSec = 30)
         )
         withContext(Dispatchers.IO) { store.saveSnapshot(project) }
         engine.bindPlan(project)
+        engine.bindCoverage(null)
         engine.startLive()
         val items = project.toShotItems()
         val settings = settingsStore.load()
@@ -612,6 +719,13 @@ class LiveViewModel(
                 liveRunning = false,
                 taskText = text,
                 dialogueProviderIsMock = settings.isMockEffective,
+                takes = emptyList(),
+                coverage = null,
+                reviewTake = null,
+                reviewVideoPath = null,
+                captureRecording = false,
+                recordingStartedAtMs = null,
+                captureError = null,
                 statusMessage = "已生成模板计划（1 Scene · 3 必需 + 1 可选 Shot），并进入 2D Live 指导",
                 errorMessage = null
             )
@@ -694,47 +808,318 @@ class LiveViewModel(
                 activeProviderIsMock = isMock,
                 activeProviderLabel = providerLabel(settings),
                 errorMessage = null,
-                statusMessage = if (isMock) {
-                    "视频模拟已开始：离线模拟 Provider（非真实模型）"
-                } else {
-                    "视频模拟已开始：真实 API（${settings.model}）"
+                statusMessage = when {
+                    container.cameraController.isReady && isMock ->
+                        "真实相机已就绪（1 秒采样）：离线模拟 Provider"
+                    container.cameraController.isReady ->
+                        "真实相机已就绪（1 秒采样）：真实 API（${settings.model}）"
+                    isMock -> "视频模拟已开始：离线模拟 Provider（非真实模型）"
+                    else -> "视频模拟已开始：真实 API（${settings.model}）"
                 }
             )
         }
 
-        val source = VideoFileFrameSource(
-            context = context,
-            source = VideoSource.Asset(DEMO_ASSET_PATH),
-            intervalMs = FRAME_INTERVAL_MS
-        )
         frameJob = viewModelScope.launch {
-            try {
-                source.frames().collect { frame ->
-                    val metrics = withContext(Dispatchers.Default) {
-                        metricsExtractor.extract(frame.jpeg)
-                    }
-                    rememberFrame(frame)
-                    _ui.update { it.copy(previewFrame = frame, localMetrics = metrics) }
-                    val liveContext = buildLiveContext(project, engine.state.value, frame, metrics)
-                    if (liveContext != null) {
-                        newCoordinator.submit(frame, liveContext)
-                    }
+            collectFrames(project, newCoordinator)
+        }
+    }
+
+    private suspend fun collectFrames(project: Project, coord: LiveAnalysisCoordinator) {
+        val useCamera = container.cameraController.isReady
+        usingCameraFrames = useCamera
+        try {
+            val flow = if (useCamera) {
+                container.cameraController.frames
+            } else {
+                VideoFileFrameSource(
+                    context = context,
+                    source = VideoSource.Asset(DEMO_ASSET_PATH),
+                    intervalMs = FRAME_INTERVAL_MS
+                ).frames()
+            }
+            flow.collect { frame ->
+                val metrics = withContext(Dispatchers.Default) {
+                    metricsExtractor.extract(frame.jpeg)
                 }
+                rememberFrame(frame)
+                _ui.update { it.copy(previewFrame = frame, localMetrics = metrics) }
+                val liveContext = buildLiveContext(project, engine.state.value, frame, metrics)
+                if (liveContext != null) {
+                    coord.submit(frame, liveContext)
+                }
+            }
+            if (!useCamera) {
                 _ui.update {
                     it.copy(
                         liveRunning = false,
                         statusMessage = "视频模拟播放结束（可点击开始重新播放）"
                     )
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _ui.update {
+                it.copy(
+                    liveRunning = false,
+                    errorMessage = (if (useCamera) "相机分析帧失败：" else "视频模拟失败：") +
+                        (e.message ?: e::class.java.simpleName)
+                )
+            }
+        }
+    }
+
+    fun startCapture() {
+        val current = _ui.value
+        val project = current.project
+        if (project == null) {
+            _ui.update { it.copy(captureError = "请先确定拍摄目标") }
+            return
+        }
+        if (!current.cameraReady) {
+            _ui.update { it.copy(captureError = "相机未授权或未就绪，当前为模拟画面，无法拍摄") }
+            return
+        }
+        if (current.captureRecording) return
+        val state = engine.state.value
+        val shotId = state.shotId
+        val sceneId = state.sceneId
+        if (shotId == null || sceneId == null) {
+            _ui.update { it.copy(captureError = "没有当前镜头") }
+            return
+        }
+        if (state.phase != DirectorPhase.POSITIONING &&
+            state.phase != DirectorPhase.READY_TO_CAPTURE
+        ) {
+            _ui.update { it.copy(captureError = "当前阶段不能拍摄") }
+            return
+        }
+        if (current.interaction.state != InputInteractionState.COLLAPSED) {
+            collapseInput()
+        }
+        if (engine.state.value.phase == DirectorPhase.POSITIONING) {
+            engine.onEvent(DirectorEvent.TargetReached("camera-2d"))
+        }
+        engine.onEvent(DirectorEvent.StartCapture)
+        if (engine.state.value.phase != DirectorPhase.CAPTURING) {
+            _ui.update {
+                it.copy(captureError = engine.state.value.lastError ?: "无法开始拍摄")
+            }
+            return
+        }
+        val takeId = "take-${UUID.randomUUID()}"
+        val mediaDir = File(context.filesDir, "projects/${project.id}/media").apply { mkdirs() }
+        val outputFile = File(mediaDir, "$takeId.mp4")
+        val withAudio = current.audioPermissionGranted && container.cameraController.hasAudioPermission()
+        val started = container.cameraController.startRecording(
+            outputFile = outputFile,
+            withAudio = withAudio
+        ) { success, message ->
+            viewModelScope.launch(Dispatchers.Main) {
+                onRecordingFinalized(
+                    takeId = takeId,
+                    file = outputFile,
+                    projectId = project.id,
+                    sceneId = sceneId,
+                    shotId = shotId,
+                    planVersion = project.planVersion,
+                    withAudio = withAudio,
+                    success = success,
+                    message = message
+                )
+            }
+        }
+        if (!started) {
+            engine.onEvent(DirectorEvent.CaptureFailed("无法启动录像"))
+            _ui.update { it.copy(captureError = "无法启动录像") }
+            runCatching { outputFile.delete() }
+            return
+        }
+        captureStartMonoNs = System.nanoTime()
+        captureStartWallMs = System.currentTimeMillis()
+        _ui.update {
+            it.copy(
+                captureRecording = true,
+                recordingStartedAtMs = captureStartWallMs,
+                captureError = null,
+                statusMessage = "正在录制…"
+            )
+        }
+    }
+
+    fun stopCapture() {
+        if (!_ui.value.captureRecording) return
+        container.cameraController.stopRecording()
+    }
+
+    private suspend fun onRecordingFinalized(
+        takeId: String,
+        file: File,
+        projectId: String,
+        sceneId: String,
+        shotId: String,
+        planVersion: Int,
+        withAudio: Boolean,
+        success: Boolean,
+        message: String?
+    ) {
+        _ui.update { it.copy(captureRecording = false, recordingStartedAtMs = null) }
+        if (!success) {
+            engine.onEvent(DirectorEvent.CaptureFailed(message ?: "录制失败"))
+            _ui.update { it.copy(captureError = "录制失败：${message ?: "未知错误"}") }
+            runCatching { file.delete() }
+            return
+        }
+        val endMonoNs = System.nanoTime()
+        val durationMs = ((endMonoNs - captureStartMonoNs) / 1_000_000L).coerceAtLeast(0L)
+        val take = Take(
+            id = takeId,
+            projectId = projectId,
+            sceneId = sceneId,
+            shotId = shotId,
+            planVersion = planVersion,
+            assetUri = "projects/$projectId/media/$takeId.mp4",
+            mediaType = ShotMediaType.VIDEO,
+            durationMs = durationMs,
+            recordedAt = System.currentTimeMillis(),
+            capture = CaptureMeta(
+                cameraMode = CameraMode.CAMERA_2D,
+                hasAudio = withAudio,
+                startMonotonicNs = captureStartMonoNs,
+                endMonotonicNs = endMonoNs
+            ),
+            status = TakeStatus.PENDING_REVIEW
+        )
+        try {
+            withContext(Dispatchers.IO) { store.saveTake(take) }
+            val project = _ui.value.project ?: return
+            val takes = _ui.value.takes + take
+            val coverage = computeCoverage(project, takes)
+            engine.bindCoverage(coverage)
+            engine.onEvent(DirectorEvent.CaptureCompleted(take.id))
+            _ui.update {
+                it.copy(
+                    takes = takes,
+                    coverage = coverage,
+                    reviewTake = take,
+                    reviewVideoPath = file.absolutePath,
+                    captureError = null,
+                    statusMessage = "录制完成，等待审核"
+                )
+            }
+        } catch (e: Exception) {
+            engine.onEvent(DirectorEvent.CaptureFailed("保存失败：${e.message}"))
+            _ui.update {
+                it.copy(captureError = "保存失败：${e.message ?: e::class.java.simpleName}")
+            }
+        }
+    }
+
+    fun acceptTake() {
+        val take = _ui.value.reviewTake ?: return
+        val project = _ui.value.project ?: return
+        viewModelScope.launch {
+            try {
+                val updated = take.copy(status = TakeStatus.ACCEPTED)
+                withContext(Dispatchers.IO) { store.saveTake(updated) }
+                val takes = _ui.value.takes.map { if (it.id == updated.id) updated else it }
+                val coverage = computeCoverage(project, takes)
+                engine.bindCoverage(coverage)
+                engine.onEvent(DirectorEvent.TakeAccepted(updated.id))
                 _ui.update {
                     it.copy(
-                        liveRunning = false,
-                        errorMessage = "视频模拟失败：${e.message ?: e::class.java.simpleName}"
+                        takes = takes,
+                        coverage = coverage,
+                        reviewTake = null,
+                        reviewVideoPath = null,
+                        statusMessage = "Take 已接受"
                     )
                 }
+                advanceAfterShotAccepted(project, coverage)
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(captureError = "接受失败：${e.message ?: e::class.java.simpleName}")
+                }
+            }
+        }
+    }
+
+    private fun advanceAfterShotAccepted(project: Project, coverage: CoverageReport) {
+        if (engine.state.value.phase != DirectorPhase.SHOT_COMPLETED) return
+        if (coverage.missingRequiredShotIds.isEmpty()) {
+            engine.onEvent(DirectorEvent.AllRequiredShotsDone)
+            _ui.update { it.copy(statusMessage = "全部必需镜头已覆盖，进入项目审查") }
+            return
+        }
+        val nextId = coverage.missingRequiredShotIds.first()
+        val nextScene = project.scenes.firstNotNullOfOrNull { scene ->
+            scene.shots.firstOrNull { it.id == nextId }?.let { scene to it }
+        } ?: return
+        coordinator?.onContextChanged()
+        engine.onEvent(DirectorEvent.NextShotResolved(nextScene.first.id, nextScene.second.id))
+        lastSpokenAdvice = null
+        lastSpokenAtMs = 0L
+        _ui.update { it.copy(statusMessage = "进入下一镜头：${nextScene.second.title}") }
+    }
+
+    fun retakeTake() {
+        reviewReject(TakeStatus.NEEDS_RETAKE, DirectorEvent.RetakeRequested, "已要求重拍")
+    }
+
+    fun rejectTake() {
+        reviewReject(TakeStatus.REJECTED, DirectorEvent.TakeRejected, "已拒绝该 Take")
+    }
+
+    private fun reviewReject(status: TakeStatus, event: DirectorEvent, message: String) {
+        val take = _ui.value.reviewTake ?: return
+        val project = _ui.value.project ?: return
+        viewModelScope.launch {
+            try {
+                val updated = take.copy(status = status)
+                withContext(Dispatchers.IO) { store.saveTake(updated) }
+                val takes = _ui.value.takes.map { if (it.id == updated.id) updated else it }
+                val coverage = computeCoverage(project, takes)
+                engine.bindCoverage(coverage)
+                engine.onEvent(event)
+                _ui.update {
+                    it.copy(
+                        takes = takes,
+                        coverage = coverage,
+                        reviewTake = null,
+                        reviewVideoPath = null,
+                        statusMessage = message
+                    )
+                }
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(captureError = "更新失败：${e.message ?: e::class.java.simpleName}")
+                }
+            }
+        }
+    }
+
+    fun finishProject() {
+        val project = _ui.value.project ?: return
+        engine.onEvent(DirectorEvent.FinishProject)
+        if (engine.state.value.phase == DirectorPhase.COMPLETED) {
+            val updated = project.copy(
+                status = com.scenecue.domain.model.ProjectStatus.COMPLETED,
+                updatedAt = System.currentTimeMillis()
+            )
+            viewModelScope.launch {
+                runCatching {
+                    withContext(Dispatchers.IO) { store.saveSnapshot(updated) }
+                }
+                _ui.update {
+                    it.copy(
+                        project = updated,
+                        statusMessage = "项目已完成"
+                    )
+                }
+            }
+        } else {
+            _ui.update {
+                it.copy(statusMessage = engine.state.value.lastError ?: "尚不能完成项目")
             }
         }
     }
@@ -902,6 +1287,9 @@ class LiveViewModel(
     }
 
     override fun onCleared() {
+        if (_ui.value.captureRecording) {
+            container.cameraController.stopRecording()
+        }
         if (_ui.value.interaction.state != InputInteractionState.COLLAPSED) {
             collapseInput()
         }
@@ -911,6 +1299,7 @@ class LiveViewModel(
         cancelVoiceSimulation()
         cancelDialogueWork()
         container.voiceOutput.stop()
+        container.cameraController.detach()
         super.onCleared()
     }
 

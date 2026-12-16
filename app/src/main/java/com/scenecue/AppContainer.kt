@@ -20,6 +20,7 @@ import com.scenecue.domain.plan.TemplateProjectPlanService
 import com.scenecue.domain.voice.SpeechInput
 import com.scenecue.domain.voice.UnavailableSpeechInput
 import com.scenecue.domain.voice.VoiceOutput
+import com.scenecue.platform.camera.CameraXController
 import com.scenecue.platform.voice.AndroidTtsVoiceOutput
 import kotlinx.coroutines.CoroutineScope
 import okhttp3.OkHttpClient
@@ -36,6 +37,7 @@ class AppContainer(context: Context) {
     val directorEngine: DirectorEngine = DirectorEngine()
     val voiceOutput: VoiceOutput = AndroidTtsVoiceOutput(appContext)
     val speechInput: SpeechInput = UnavailableSpeechInput
+    val cameraController: CameraXController = CameraXController(appContext)
 
     private val liveHttpClient: OkHttpClient by lazy {
         OpenAiCompatibleLiveProvider.defaultClient()

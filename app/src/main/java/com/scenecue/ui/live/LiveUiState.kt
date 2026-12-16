@@ -4,10 +4,12 @@ import com.scenecue.data.live.LiveSettings
 import com.scenecue.domain.dialogue.DialogueTurn
 import com.scenecue.domain.engine.DirectorState
 import com.scenecue.domain.live.LiveFrame
+import com.scenecue.domain.model.CoverageReport
 import com.scenecue.domain.model.Project
 import com.scenecue.domain.interaction.InputInteraction
 import com.scenecue.domain.perception.LocalFrameMetrics
 import com.scenecue.domain.model.Shot
+import com.scenecue.domain.model.Take
 
 data class ShotItem(
     val sceneId: String,
@@ -40,7 +42,16 @@ data class LiveUiState(
     val dialogueError: String? = null,
     val speechInputAvailable: Boolean = false,
     val interaction: InputInteraction = InputInteraction(),
-    val voiceRecognitionText: String? = null
+    val voiceRecognitionText: String? = null,
+    val cameraReady: Boolean = false,
+    val audioPermissionGranted: Boolean = false,
+    val captureRecording: Boolean = false,
+    val recordingStartedAtMs: Long? = null,
+    val reviewTake: Take? = null,
+    val reviewVideoPath: String? = null,
+    val takes: List<Take> = emptyList(),
+    val coverage: CoverageReport? = null,
+    val captureError: String? = null
 )
 
 fun Project.toShotItems(): List<ShotItem> =

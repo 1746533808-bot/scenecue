@@ -1,6 +1,6 @@
-# SceneCue（G0 + G1 Live AI + G1.1 相机主界面 + G1.2 场景理解 + G1.3 对话/TTS + 底部双入口交互原型）
+# SceneCue（G0 + G1 Live AI + G1.1 相机主界面 + G1.2 场景理解 + G1.3 对话/双入口 + G1.4 真实拍摄闭环）
 
-通用 AI 影像导演的 Android 产品工程。当前已完成 G0 工程基线、G1 Live AI 导演的 Phase 1–4、G1.1 相机主界面、G1.2 多模态场景理解与本地快速感知、G1.3 对话内核/TTS，以及底部双入口交互原型：**打开应用直接进入相机为主的 Live 工作台（视频模拟占位）→ 底部统一交互栏（左侧文字输入 / 右侧语音交流，各 50% 宽度）→ 文字与语音共用同一对话上下文，输入交互状态与观察/对话/导演工作模式相互独立**。语音通道当前为可交互前端原型（6 状态状态机、动态音频波形、模拟说话/识别/打断流程），真实 ASR 待接入；G1.4 的 CameraX 实时取景/录制、Shot/Take/Coverage 联动、AR 机位与拍摄保存尚未接入。
+通用 AI 影像导演的 Android 产品工程。当前已完成 G0 工程基线、G1 Live AI 导演的 Phase 1–4、G1.1 相机主界面、G1.2 多模态场景理解与本地快速感知、G1.3 对话内核/TTS/底部双入口交互原型，以及 G1.4 真实拍摄闭环：**CameraX 真实取景 → 本地快速感知 + 低频 VLM → 用户快门录制（含音频）→ Take 审核/重拍/拒绝 → Coverage 覆盖统计 → 3/3 必需镜头完成项目 → 重启恢复项目进度**。语音通道仍为可交互前端原型（真实 ASR 待接入）；AR 空间机位与空间探针尚未接入。
 
 ## 当前已完成
 
@@ -46,6 +46,14 @@
   - “计划/详情”底部抽屉收纳：模板计划、镜头列表切换、完整 Shot 约束（类型/机位/主体/要求/时长范围/构图约束）、模拟开关、结果来源与帧对齐、完整分析卡片/建议/置信度/异常、重新规划任务
   - 结果来源按实际 Provider 标注；预览帧与分析帧分离标注；近似框只叠加在分析对应帧
   - 拍摄按钮明确提示“G1.4 接入”；AI 不会自动拍摄；离开/退出时停止抽帧、取消在途请求、关闭输入会话并停止 Live 会话
+- **G1.4 真实拍摄闭环**：
+  - `platform/camera/CameraXController`：CameraX `PreviewView` 真实取景 + `ImageAnalysis` 每 1 秒生成 JPEG 进入现有 `LiveFrameSource`/`LiveAnalysisCoordinator` 流水线（复用本地感知与 VLM 分析）+ `VideoCapture` 录制（MP4，支持麦克风权限时 `withAudioEnabled()`，拒绝音频权限则降级为无声视频）。
+  - 权限：manifest 增加 `CAMERA` / `RECORD_AUDIO`；Compose 运行时请求 `CAMERA + RECORD_AUDIO`。相机权限拒绝时自动回退到合成视频模拟（文字输入/对话不受影响）；相机就绪后自动切换为真实相机分析帧。
+  - 拍摄：快门按钮由用户触发，`POSITIONING/READY_TO_CAPTURE → (TargetReached) → CAPTURING`；录制中显示 `REC 00:xx` 与“停止”；停止后 `VideoCapture` 完成，生成 `Take` 写入 `JsonProjectStore`（`projects/{projectId}/media/{takeId}.mp4` + `takes/{takeId}.json`，含 `cameraMode=CAMERA_2D`、`hasAudio`、起止单调时钟、时长）→ `REVIEWING`。
+  - Take 审核：`TakeReviewPanel` 内嵌 `VideoView` 循环预览 + 时长/音频标记；“接受” → `TakeAccepted`（ACCEPTED，更新覆盖，进入下一必需镜头或 `PROJECT_REVIEW`）；“重拍” → `RetakeRequested`（NEEDS_RETAKE）；“拒绝” → `TakeRejected`（REJECTED）。
+  - Coverage：`CoverageCalculator` 计算 `ShotProgress/CoverageReport` 并绑定到 `DirectorEngine`；`ShotSelectorCard` 显示状态（未开始/拍摄中/待审核/已覆盖/需重拍/已跳过）；“计划/详情”增加覆盖状态卡；`PROJECT_REVIEW` 显示必需覆盖 `3/3` 与“完成项目”，`FinishProject` → `COMPLETED`。
+  - 像素/状态机：`PhaseReducer` 的 `NextShotResolved` 会清空上一镜头 Live 分析与上下文；`DirectorEngine.bindCoverage` 支持 `FinishProject` 的覆盖校验。
+  - 持久化恢复：`ProjectStore.loadLatestProject()`（新增）读取最近项目快照；启动时恢复项目、Takes、Overrides、覆盖报告并定位到首个缺失必需镜头，自动重新进入 POSITIONING 与分析。
 - 测试素材：`app/src/main/assets/live_demo/demo_stage.mp4`（合成视频，见 `docs/TEST_ASSETS.md`）
 
 ## 模块边界
@@ -94,8 +102,9 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 
 - 真实 API 冒烟已完成：`deepseek-flash` @ `api.deepseek.com`，合成测试帧返回 `SUCCESS`（约 9 秒，完整解析为 LiveAnalysis）；详见 `docs/G1_ACCEPTANCE.md`。`deepseek-flash` 会消耗推理 token，请求 `max_tokens` 已设为 8192；G1.2 已在真机 UI 上验证真实 API 返回的场景理解（来源标注 `真实 API · deepseek-flash`，合成画面识别完整），验证后已清除测试 Key 并恢复离线模拟。
 - 真机实测已完成（PLV110 / Android 16 / 无线 ADB）：旧版 Live 链路见 `docs/G1_ACCEPTANCE.md` 第 4 节；G1.1 相机主界面见第 5 节；G1.2 本地感知与真实 API 场景观察见第 6 节。
-- 当前仍为视频模拟输入，尚无真实 CameraX 取景/录制（G1.4）；手机无系统语音识别服务，语音渠道目前是可交互前端原型（状态机/波形/模拟说话/打断/TTS），真实 ASR 尚未接入（`SpeechInput` 接口与本地 VAD 契约已预留，后续接云端 ASR 或离线 ASR 时替换模拟说话入口即可）；文字渠道已可真实生成计划与对话。
-- 后续阶段：G1.3 接 ASR（云端/离线可选），G1.4 Shot/Take/Coverage + CameraX 拍摄闭环；之后再进入 P0 AR 真机证据复核、AR 录制 + 音频合流、空间探针与空间机位。
+- G1.4 已接入真实 CameraX 取景与 2D 拍摄闭环；AR 机位、空间探针、姿态 sidecar、3D 模式（ARCore）尚未接入。相机未授权时仍可用合成视频模拟 + 文字输入进行演示。
+- 手机无系统语音识别服务，语音渠道目前是可交互前端原型（状态机/波形/模拟说话/打断/TTS），真实 ASR 尚未接入（`SpeechInput` 接口与本地 VAD 契约已预留，后续接云端 ASR 或离线 ASR 时替换模拟说话入口即可）；文字渠道已可真实生成计划与对话。
+- 后续阶段：G1.3 接 ASR（云端/离线可选）、P0 AR 真机证据复核、AR 录制 + 音频合流、空间探针与空间机位。
 
 ## 文档
 
@@ -108,10 +117,10 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 
 ## 验证记录（2026-12-16）
 
-- `:app:testDebugUnitTest`：101 个测试，0 failed / 1 skipped（跳过的是默认门禁的 `RealApiSmokeTest`）
-  - 常规 100 个全部通过：原 G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 5 / PhaseReducer 14 / ProjectPlanService 3）+ G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）+ G1.2 本地感知 6 个（LocalFrameAnalyzer 6）+ G1.3 对话 9 个（DialogueIntentRouter 3 / MockDialogueProvider 3 / OpenAiCompatibleDialogueProvider 3）+ 底部双入口交互状态机 8 个（InputInteractionReducer 8）
+- `:app:testDebugUnitTest`：103 个测试，0 failed / 1 skipped（跳过的是默认门禁的 `RealApiSmokeTest`）
+  - 常规 102 个全部通过：原 G0 37 个（Schema 5 / Coverage 10 / JsonProjectStore 7 / PhaseReducer 14 / ProjectPlanService 3）+ G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）+ G1.2 本地感知 6 个（LocalFrameAnalyzer 6）+ G1.3 对话 9 个（DialogueIntentRouter 3 / MockDialogueProvider 3 / OpenAiCompatibleDialogueProvider 3）+ 底部双入口交互状态机 8 个（InputInteractionReducer 8）+ G1.4 存储 2 个（loadLatestProject 2）
   - 真实 API 冒烟（`SCENECUE_RUN_REAL_API_SMOKE=1` 单独执行）：通过，`deepseek-flash` @ `api.deepseek.com`，约 8988 ms，返回并解析为 `analysisStatus=PARTIAL`、`goalMatch=PARTIAL`、`decision=RETRY`；脱敏记录见 `app/build/reports/live_api_smoke.txt`
 - `:app:assembleDebug`：成功
 - APK：`app/build/outputs/apk/debug/app-debug.apk`（约 10.2 MB，含合成测试视频）
-- 真机/UI：PLV110（Android 16）无线调试实测通过（旧版 Live 链路见 `docs/G1_ACCEPTANCE.md` 第 4 节；G1.1 相机主界面与用户控制三态见第 5 节；G1.2 本地感知行、场景观察摘要与真实 API 场景理解 UI 见第 6 节；G1.3 对话内核与 TTS 见第 7 节；底部双入口交互原型、6 状态切换、共享上下文、动态波形、模拟语音说话/打断、键盘 Insets 与截图见第 9 节）
+- 真机/UI：PLV110（Android 16）无线调试实测通过（旧版 Live 链路见 `docs/G1_ACCEPTANCE.md` 第 4 节；G1.1 相机主界面与用户控制三态见第 5 节；G1.2 本地感知行、场景观察摘要与真实 API 场景理解 UI 见第 6 节；G1.3 对话内核与 TTS 见第 7 节；底部双入口交互原型见第 9 节；G1.4 CameraX 取景/录制、Take 审核、覆盖 3/3、完成项目、重启恢复与截图 `08_project_review.png`/`09_project_completed.png` 见第 10 节）
 - 说明：项目按用户要求位于 `C:\Users\FISHROSE\Desktop\硅\SceneCue`；`scripts/run-gradle.bat` / `scripts/run-gradle.ps1` 通过 `subst` 临时映射 ASCII 盘符规避 Windows 中文路径下 Gradle 测试 worker 的类路径编码问题（直接在该中文路径下运行 `gradlew.bat :app:testDebugUnitTest` 仍会失败）

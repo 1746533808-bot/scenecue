@@ -19,6 +19,7 @@
 | G1.2 多模态 API + 场景理解 | 已完成（真机） | 本地快速感知（亮度/对比度/清晰度/帧间变化/稳定性）进入 HUD 与 Provider 上下文；观察模式展示场景观察摘要；真机 UI 验证真实 `deepseek-flash` 场景理解；记录见第 6 节 |
 | G1.3 对话内核 + TTS（无 ASR 依赖方案） | 已完成（真机文字兜底 + TTS） | 对话上下文、意图路由、Mock/真实对话 Provider、对话气泡、系统 TTS 播报；本机无系统 ASR，使用文字对话兜底并预留 `SpeechInput`；记录见第 7 节 |
 | 底部双入口交互原型（文字/语音） | 已完成（状态机单测 + 真机 UI + 截图） | 统一底部栏 50/50 双入口；`InputInteractionState` 六状态独立状态机；文字/语音共享上下文；平滑展开动画；键盘 Insets；动态波形与原型模拟语音/打断；截图见 `docs/screenshots/`，记录见第 9 节 |
+| G1.4 CameraX 拍摄 + Take/Coverage 闭环 | 已完成（真机） | CameraX 真实取景/1fps 分析帧 + 录制（含音频）；快门起停；Take 审核接受/重拍/拒绝；覆盖 3/3 与完成项目；重启恢复项目；记录见第 10 节 |
 
 ## 2. 真实 API 冒烟记录
 
@@ -44,10 +45,10 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 
 ## 3. 单测与构建
 
-- 常规全量测试：`101 tests, 0 failed, 1 skipped`
-  - 100 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
+- 常规全量测试：`103 tests, 0 failed, 1 skipped`
+  - 102 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
   - 额外在 `SCENECUE_RUN_REAL_API_SMOKE=1` 下单独执行 `RealApiSmokeTest`：通过（`1 test completed, 0 failed`）
-  - 分布：G0 37 个；G1/G1.1 40 个；G1.2 本地感知 6 个；G1.3 对话 9 个；底部双入口交互状态机 8 个（InputInteractionReducer 8）；可选真实 API 冒烟 1 个
+  - 分布：G0 37 个（含 G1.4 新增 loadLatestProject 2 个）；G1/G1.1 40 个；G1.2 本地感知 6 个；G1.3 对话 9 个；底部双入口交互状态机 8 个（InputInteractionReducer 8）；可选真实 API 冒烟 1 个
 - 构建：`:app:testDebugUnitTest :app:assembleDebug` 成功；Debug APK：`app/build/outputs/apk/debug/app-debug.apk`
 - 路径说明：项目位于中文路径 `硅\SceneCue`，使用 `scripts/run-gradle.bat`（`subst` 临时 ASCII 盘符）执行 Gradle；直接在该路径跑单测仍会触发 Gradle/Windows argfile 编码问题。
 
@@ -233,3 +234,36 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 
 - 真实 ASR：语音渠道当前为原型模拟（语音状态机、波形、打断/播报链路已就绪）；SpeechInput 预留，后续接云端/离线 ASR 时替换“模拟说话（原型）”入口，计划本地 VAD 仅在检测到语音片段时上传。
 - G1.4 Shot/Take/Coverage + CameraX 拍摄闭环。
+## 10. G1.4 CameraX 真实拍摄 + Take/Coverage 闭环记录（2026-12-16）
+
+### 实现摘要
+
+- CameraX（1.3.4）接入：platform/camera/CameraXController
+  - PreviewView 真实相机预览（后置摄像头，FILL_CENTER），替换授权时的合成视频模拟；相机权限拒绝时自动保留视频模拟作为降级路径，文字输入/对话不受影响。
+  - ImageAnalysis（STRATEGY_KEEP_ONLY_LATEST）每 1 秒把最新帧转换为 NV21 → JPEG LiveFrame，交给现有 LiveFrameSource/LiveAnalysisCoordinator 流水线（复用本地感知、Mock/真实 VLM 与对话上下文）。
+  - VideoCapture<Recorder>（Quality.HD，降级 SD）录制 MP4 到 pp/files/projects/{projectId}/media/{takeId}.mp4；有 RECORD_AUDIO 权限时 withAudioEnabled()，拒绝音频权限则无声降级；录制回调等待 VideoRecordEvent.Finalize。
+  - manifest 声明 CAMERA 与 RECORD_AUDIO；Compose 启动时通过 RequestMultiplePermissions 一次性申请，权限结果同步到 ViewModel。
+- 拍摄流程与状态机：
+  - 用户点击“拍摄”：POSITIONING → TargetReached(camera-2d) → READY_TO_CAPTURE → StartCapture → CAPTURING；录制中按钮变为停止、顶部显示 REC 00:xx。
+  - 再点“停止”：等待编码完成并生成 Take（cameraMode=CAMERA_2D、hasAudio、起止单调时钟、durationMs、assetUri），保存 Take JSON 后 CaptureCompleted → REVIEWING。
+  - TakeReviewPanel：内嵌 VideoView 循环预览 + 时长/音频标记；“接受” → TakeAccepted（ACCEPTED）→ 更新覆盖 → 进入下一必需镜头或 AllRequiredShotsDone → PROJECT_REVIEW；“重拍” → RetakeRequested（NEEDS_RETAKE）；“拒绝” → TakeRejected（REJECTED）。
+  - DirectorEngine.bindCoverage() 将 CoverageCalculator 结果注入 reducer 上下文，FinishProject 校验 missingRequiredShotIds；NextShotResolved 清空上一镜头 Live 分析与模式并重新进入 POSITIONING。
+- 覆盖与持久化：
+  - “计划/详情”新增“覆盖状态”卡；镜头列表 chip 显示状态（未开始/拍摄中/待审核/已覆盖/需重拍/已跳过）；
+  - ProjectStore.loadLatestProject() 扫描项目目录并选择最新 plan.v{n}.json（按 Project.updatedAt 优先、文件修改时间次之）；启动时恢复 Project/Takes/Overrides/Coverage，并自动定位到首个缺失必需镜头开始分析；
+  - PROJECT_REVIEW 顶部面板显示“必需镜头覆盖 3/3”与“完成项目”；COMPLETED 显示“项目已完成”。
+
+### 真机验证（PLV110 / Android 16 / 无线 ADB）
+
+1. 安装新 APK（versionName  .3-g1.4）并通过系统权限弹窗允许相机与麦克风：logcat 出现 SceneCueCamera: camera ready，预览为真实相机（非合成视频）；权限弹窗中拒绝/未授权场景回退视频模拟路径保留。
+2. 真实录制：点击拍摄 → 顶部显示 ● REC 00:03；3 秒后点击停止 → Take 审核面板显示 Take 审核 9.8s · 含音频，内嵌 VideoView 可循环播放，文件写入 projects/{projectId}/media/take-*.mp4 与 	akes/take-*.json。
+3. 点击“接受”：Take 标记 ACCEPTED，SCENE 01 · SHOT 01（舞台全景）覆盖完成，自动进入 SCENE 01 · SHOT 02（主唱中景）并重新开始新镜头分析（旧分析清空）。
+4. 重复“拍摄 → 停止 → 接受”完成主唱中景（SHOT 02）与主唱特写（SHOT 03）：进入 PROJECT_REVIEW，面板显示 必需镜头覆盖 3/3 · 可选 0/1 与“完成项目”按钮（截图 docs/screenshots/08_project_review.png）；点击后显示 项目已完成（截图  9_project_completed.png）。
+5. 重启恢复：在已接受 1 个 Take 后 force-stop 并重启应用，自动恢复项目、Takes 与覆盖状态，直接定位到缺失的 SCENE 01 · SHOT 02 并恢复分析；相机自动重新 ready。
+6. 运行期间 logcat 无 FATAL/AndroidRuntime 崩溃。
+
+### 尚未接入
+
+- ARCore 3D 机位、空间探针、位姿 sidecar（G1.4 目前为 2D CameraX 模式）。
+- 真实 ASR（语音渠道仍为原型模拟）。
+- 项目/场景管理多项目列表（当前仅恢复最近项目；旧项目保留在 files/projects 下）。

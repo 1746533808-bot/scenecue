@@ -37,6 +37,24 @@ class JsonProjectStore(rootDir: File) : ProjectStore {
         }
     }
 
+    override suspend fun loadLatestProject(): Project? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (!projectsRoot.isDirectory) return@withLock null
+            val candidates = projectsRoot.listFiles { file -> file.isDirectory }?.mapNotNull { dir ->
+                val latestSnapshot = dir.listFiles { file ->
+                    file.isFile && PLAN_FILE_PATTERN.matches(file.name)
+                }?.maxByOrNull { versionOf(it.name) } ?: return@mapNotNull null
+                latestSnapshot to runCatching { decodeProject(latestSnapshot) }.getOrNull()
+            } ?: return@withLock null
+            candidates
+                .filter { it.second != null }
+                .maxByOrNull { (file, project) ->
+                    maxOf(project?.updatedAt ?: 0L, file.lastModified())
+                }
+                ?.second
+        }
+    }
+
     override suspend fun save(plan: Project) {
         saveSnapshot(plan)
     }
