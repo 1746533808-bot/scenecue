@@ -108,11 +108,16 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 
 ## 文档
 
-- [G1 Live AI 复用与接口设计](docs/SceneCue_G1_LiveAI_复用与接口设计.md)
+- [技术交接文档 v0.3-g1.4](docs/SceneCue_TECH_HANDOFF_v0.3-g1.4.md)
+- [路线图与 G1.4 真机验收复核方案](docs/SceneCue_ROADMAP_AND_G1.4_REVIEW_PLAN.md)
 - [G1 收口验收记录](docs/G1_ACCEPTANCE.md)
+- [G1 Live AI 复用与接口设计](docs/SceneCue_G1_LiveAI_复用与接口设计.md)
 - [G0 工程启动规范](docs/SceneCue_G0_工程启动规范.md)
 - [Data Schema v1](docs/SceneCue_Data_Schema_v1.md)
 - [总体方案 v3](docs/SceneCue_通用AI影像导演_总体方案_v3.md)
+- [实时 AI 导演技术与建设方案 v2](docs/SceneCue_实时AI导演_技术与建设方案_v2.md)
+- [AI 摄影导演软件设计方案 修订版](docs/SceneCue_AI摄影导演_软件设计方案_修订版(1).md)
+- [赛题三对齐与 30 天行动计划](docs/SceneCue_赛题三对齐与30天行动计划.md)
 - [测试素材说明](docs/TEST_ASSETS.md)
 
 ## 验证记录（2026-12-16）
