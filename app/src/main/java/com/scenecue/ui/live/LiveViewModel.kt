@@ -14,6 +14,10 @@ import com.scenecue.domain.dialogue.DialogueRole
 import com.scenecue.domain.dialogue.DialogueTurn
 import com.scenecue.domain.engine.DirectingMode
 import com.scenecue.domain.engine.DirectorState
+import com.scenecue.domain.interaction.InputChannel
+import com.scenecue.domain.interaction.InputInteractionEvent
+import com.scenecue.domain.interaction.InputInteractionReducer
+import com.scenecue.domain.interaction.InputInteractionState
 import com.scenecue.domain.live.AnalysisStatus
 import com.scenecue.domain.live.LiveAnalysisCoordinator
 import com.scenecue.domain.live.LiveFrame
@@ -23,9 +27,6 @@ import com.scenecue.domain.model.CreativeIntent
 import com.scenecue.domain.model.DirectorPhase
 import com.scenecue.domain.model.Project
 import com.scenecue.domain.perception.LocalFrameMetrics
-import com.scenecue.domain.voice.VoiceSessionEvent
-import com.scenecue.domain.voice.VoiceSessionReducer
-import com.scenecue.domain.voice.VoiceSessionState
 import com.scenecue.platform.media.JpegFrameMetricsExtractor
 import com.scenecue.platform.media.VideoFileFrameSource
 import com.scenecue.platform.media.VideoSource
@@ -73,9 +74,10 @@ class LiveViewModel(
     private val metricsExtractor = JpegFrameMetricsExtractor()
     private val dialogueHistory = mutableListOf<DialogueTurn>()
     private var dialogueJob: Job? = null
+    private var voiceTimerJob: Job? = null
     private var voiceTimeoutJob: Job? = null
     private var playbackToken = 0L
-    private var voiceSessionAutoStartedByDirector = false
+    private var voiceAutoStartedByDirector = false
     private var lastSpokenAdvice: String? = null
     private var lastSpokenAtMs = 0L
 
@@ -101,8 +103,8 @@ class LiveViewModel(
     fun generatePlan() {
         if (_ui.value.generatingPlan) return
         val text = _ui.value.taskText.trim().ifBlank { "拍一段 30 秒校园演出短片" }
-        if (_ui.value.voiceSession != VoiceSessionState.OFF) {
-            stopVoiceSession()
+        if (_ui.value.interaction.state != InputInteractionState.COLLAPSED) {
+            collapseInput()
         }
         closeSession()
         frameCache.clear()
@@ -158,45 +160,80 @@ class LiveViewModel(
         }
     }
 
-    fun toggleVoiceSession() {
-        if (_ui.value.voiceSession == VoiceSessionState.OFF) {
-            startVoiceSession()
-        } else {
-            stopVoiceSession()
-        }
-    }
-
-    fun startVoiceSession() {
-        if (_ui.value.voiceSession != VoiceSessionState.OFF) return
+    fun openTextInput() {
+        val current = _ui.value.interaction
+        val switchingFromOtherChannel = current.channel == InputChannel.VOICE
+        playbackToken += 1
+        cancelVoiceSimulation()
+        cancelDialogueWork()
+        container.voiceOutput.stop()
         val settings = settingsStore.load()
         _ui.update {
             it.copy(
+                interaction = InputInteractionReducer.reduce(
+                    it.interaction,
+                    InputInteractionEvent.OPEN_TEXT
+                ),
                 dialogueError = null,
+                dialogueSending = false,
                 dialogueProviderIsMock = settings.isMockEffective,
                 speechInputAvailable = container.speechInput.isAvailable,
-                voiceSession = VoiceSessionReducer.reduce(it.voiceSession, VoiceSessionEvent.START)
+                voiceRecognitionText = null
             )
+        }
+        if (switchingFromOtherChannel) {
+            voiceAutoStartedByDirector = false
         }
         if (!engine.state.value.directorModeEnabled) {
             engine.enterDialogueMode()
         }
-        voiceSessionAutoStartedByDirector = false
     }
 
-    fun stopVoiceSession() {
-        if (_ui.value.voiceSession == VoiceSessionState.OFF) return
+    fun openVoiceInput() {
+        val current = _ui.value.interaction
+        val switchingFromOtherChannel = current.channel == InputChannel.TEXT
         playbackToken += 1
-        voiceTimeoutJob?.cancel()
-        voiceTimeoutJob = null
-        dialogueJob?.cancel()
-        dialogueJob = null
+        cancelVoiceSimulation()
+        cancelDialogueWork()
         container.voiceOutput.stop()
-        voiceSessionAutoStartedByDirector = false
+        val settings = settingsStore.load()
         _ui.update {
             it.copy(
-                voiceSession = VoiceSessionReducer.reduce(it.voiceSession, VoiceSessionEvent.STOP),
+                interaction = InputInteractionReducer.reduce(
+                    it.interaction,
+                    InputInteractionEvent.OPEN_VOICE
+                ),
+                dialogueError = null,
                 dialogueSending = false,
-                dialogueError = null
+                dialogueProviderIsMock = settings.isMockEffective,
+                speechInputAvailable = container.speechInput.isAvailable,
+                voiceRecognitionText = null
+            )
+        }
+        if (switchingFromOtherChannel) {
+            voiceAutoStartedByDirector = false
+        }
+        if (!engine.state.value.directorModeEnabled) {
+            engine.enterDialogueMode()
+        }
+    }
+
+    fun collapseInput() {
+        if (_ui.value.interaction.state == InputInteractionState.COLLAPSED) return
+        playbackToken += 1
+        cancelVoiceSimulation()
+        cancelDialogueWork()
+        container.voiceOutput.stop()
+        voiceAutoStartedByDirector = false
+        _ui.update {
+            it.copy(
+                interaction = InputInteractionReducer.reduce(
+                    it.interaction,
+                    InputInteractionEvent.COLLAPSE
+                ),
+                dialogueSending = false,
+                dialogueError = null,
+                voiceRecognitionText = null
             )
         }
         val director = engine.state.value
@@ -212,21 +249,24 @@ class LiveViewModel(
             if (!director.directorModeEnabled) return
             lastSpokenAdvice = null
             lastSpokenAtMs = 0L
-            if (_ui.value.voiceSession == VoiceSessionState.OFF &&
+            if (_ui.value.interaction.state == InputInteractionState.COLLAPSED &&
                 (director.phase == DirectorPhase.POSITIONING ||
                     director.phase == DirectorPhase.READY_TO_CAPTURE)
             ) {
-                startVoiceSession()
-                if (_ui.value.voiceSession != VoiceSessionState.OFF) {
-                    voiceSessionAutoStartedByDirector = true
+                openVoiceInput()
+                if (_ui.value.interaction.channel == InputChannel.VOICE) {
+                    voiceAutoStartedByDirector = true
                 }
             }
         } else {
             if (director.directorModeEnabled) return
             lastSpokenAdvice = null
-            if (voiceSessionAutoStartedByDirector) {
-                stopVoiceSession()
-            } else if (_ui.value.voiceSession != VoiceSessionState.OFF &&
+            if (voiceAutoStartedByDirector) {
+                voiceAutoStartedByDirector = false
+                if (_ui.value.interaction.channel == InputChannel.VOICE) {
+                    collapseInput()
+                }
+            } else if (_ui.value.interaction.state != InputInteractionState.COLLAPSED &&
                 director.directingMode != DirectingMode.DIALOGUE
             ) {
                 engine.enterDialogueMode()
@@ -241,45 +281,184 @@ class LiveViewModel(
     fun submitDialogue() {
         val text = _ui.value.dialogueInput.trim()
         if (text.isEmpty()) return
-        if (_ui.value.voiceSession == VoiceSessionState.OFF) return
+        val interaction = _ui.value.interaction
+        if (interaction.channel != InputChannel.TEXT) return
+        if (interaction.state != InputInteractionState.TEXT_EXPANDED &&
+            interaction.state != InputInteractionState.AI_RESPONDING
+        ) {
+            return
+        }
         val historySnapshot = dialogueHistory.toList()
-        if (_ui.value.voiceSession == VoiceSessionState.ANSWERING) {
+        if (interaction.state == InputInteractionState.AI_RESPONDING) {
             playbackToken += 1
-            voiceTimeoutJob?.cancel()
-            voiceTimeoutJob = null
-            dialogueJob?.cancel()
-            dialogueJob = null
+            cancelDialogueWork()
             container.voiceOutput.stop()
         }
         _ui.update {
             it.copy(
+                interaction = InputInteractionReducer.reduce(
+                    it.interaction,
+                    InputInteractionEvent.TEXT_SUBMITTED
+                ),
                 dialogueInput = "",
                 dialogueSending = true,
-                dialogueError = null,
-                voiceSession = VoiceSessionReducer.reduce(
-                    it.voiceSession,
-                    VoiceSessionEvent.SPEECH_ENDED
-                )
+                dialogueError = null
             )
         }
         appendDialogueTurn(DialogueRole.USER, text)
         dialogueJob = viewModelScope.launch {
             try {
                 val result = processDialogue(text, historySnapshot)
-                if (_ui.value.voiceSession == VoiceSessionState.OFF) return@launch
+                val now = _ui.value.interaction
+                if (now.channel != InputChannel.TEXT ||
+                    now.state != InputInteractionState.AI_RESPONDING
+                ) {
+                    return@launch
+                }
                 appendDialogueTurn(DialogueRole.DIRECTOR, result.reply)
                 _ui.update { it.copy(dialogueSending = false, dialogueError = result.error) }
                 speakReply(result.reply)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (_ui.value.voiceSession == VoiceSessionState.OFF) return@launch
+                val now = _ui.value.interaction
+                if (now.channel != InputChannel.TEXT ||
+                    now.state != InputInteractionState.AI_RESPONDING
+                ) {
+                    return@launch
+                }
                 val message = "对话失败：${e.message ?: e::class.java.simpleName}"
                 appendDialogueTurn(DialogueRole.DIRECTOR, message)
                 _ui.update { it.copy(dialogueSending = false, dialogueError = message) }
-                completeAnswering()
+                finishResponse()
             }
         }
+    }
+
+    /** Prototype-only simulated voice turn (used until a real ASR backend is wired). */
+    fun startSimulatedVoiceTurn() {
+        val interaction = _ui.value.interaction
+        if (interaction.channel != InputChannel.VOICE) return
+        val allowed = interaction.state == InputInteractionState.VOICE_EXPANDED ||
+            interaction.state == InputInteractionState.VOICE_LISTENING ||
+            interaction.state == InputInteractionState.AI_RESPONDING
+        if (!allowed) return
+        playbackToken += 1
+        cancelVoiceSimulation()
+        cancelDialogueWork()
+        container.voiceOutput.stop()
+        _ui.update {
+            it.copy(
+                interaction = InputInteractionReducer.reduce(
+                    it.interaction,
+                    InputInteractionEvent.VOICE_SPEECH_START
+                ),
+                dialogueError = null,
+                dialogueSending = false,
+                voiceRecognitionText = null
+            )
+        }
+        voiceTimerJob = viewModelScope.launch {
+            delay(VOICE_PROTOTYPE_LISTEN_MS)
+            beginVoiceProcessing()
+        }
+    }
+
+    fun finishVoiceListening() {
+        val interaction = _ui.value.interaction
+        if (interaction.channel != InputChannel.VOICE ||
+            interaction.state != InputInteractionState.VOICE_LISTENING
+        ) {
+            return
+        }
+        voiceTimerJob?.cancel()
+        voiceTimerJob = null
+        beginVoiceProcessing()
+    }
+
+    private fun beginVoiceProcessing() {
+        val interaction = _ui.value.interaction
+        if (interaction.channel != InputChannel.VOICE ||
+            interaction.state != InputInteractionState.VOICE_LISTENING
+        ) {
+            return
+        }
+        _ui.update {
+            it.copy(
+                interaction = InputInteractionReducer.reduce(
+                    it.interaction,
+                    InputInteractionEvent.VOICE_SPEECH_END
+                ),
+                dialogueSending = true,
+                dialogueError = null
+            )
+        }
+        dialogueJob?.cancel()
+        dialogueJob = viewModelScope.launch {
+            try {
+                delay(VOICE_PROTOTYPE_PROCESS_MS)
+                val now = _ui.value.interaction
+                if (now.channel != InputChannel.VOICE ||
+                    now.state != InputInteractionState.VOICE_PROCESSING
+                ) {
+                    return@launch
+                }
+                val utterance = if (_ui.value.project == null) {
+                    "拍一段 30 秒校园演出短片"
+                } else {
+                    "现在画面怎么样"
+                }
+                _ui.update {
+                    it.copy(
+                        voiceRecognitionText = utterance,
+                        interaction = InputInteractionReducer.reduce(
+                            it.interaction,
+                            InputInteractionEvent.VOICE_RECOGNIZED
+                        )
+                    )
+                }
+                val historySnapshot = dialogueHistory.toList()
+                appendDialogueTurn(DialogueRole.USER, "（语音）$utterance")
+                val result = processDialogue(utterance, historySnapshot)
+                val after = _ui.value.interaction
+                if (after.channel != InputChannel.VOICE ||
+                    after.state != InputInteractionState.AI_RESPONDING
+                ) {
+                    return@launch
+                }
+                appendDialogueTurn(DialogueRole.DIRECTOR, result.reply)
+                _ui.update { it.copy(dialogueSending = false, dialogueError = result.error) }
+                speakReply(result.reply)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val now = _ui.value.interaction
+                if (now.channel != InputChannel.VOICE) return@launch
+                val message = "对话失败：${e.message ?: e::class.java.simpleName}"
+                _ui.update {
+                    it.copy(
+                        dialogueSending = false,
+                        dialogueError = message,
+                        interaction = InputInteractionReducer.reduce(
+                            it.interaction,
+                            InputInteractionEvent.RESPONSE_FINISHED
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun cancelVoiceSimulation() {
+        voiceTimerJob?.cancel()
+        voiceTimerJob = null
+    }
+
+    private fun cancelDialogueWork() {
+        dialogueJob?.cancel()
+        dialogueJob = null
+        voiceTimeoutJob?.cancel()
+        voiceTimeoutJob = null
     }
 
     private fun speakReply(text: String) {
@@ -296,26 +475,26 @@ class LiveViewModel(
 
     private fun onPlaybackFinished(token: Long) {
         if (token != playbackToken) return
-        if (_ui.value.voiceSession != VoiceSessionState.ANSWERING) return
+        if (_ui.value.interaction.state != InputInteractionState.AI_RESPONDING) return
         voiceTimeoutJob?.cancel()
         voiceTimeoutJob = null
         _ui.update {
             it.copy(
-                voiceSession = VoiceSessionReducer.reduce(
-                    it.voiceSession,
-                    VoiceSessionEvent.PLAYBACK_FINISHED
+                interaction = InputInteractionReducer.reduce(
+                    it.interaction,
+                    InputInteractionEvent.RESPONSE_FINISHED
                 )
             )
         }
     }
 
-    private fun completeAnswering() {
-        if (_ui.value.voiceSession != VoiceSessionState.ANSWERING) return
+    private fun finishResponse() {
+        if (_ui.value.interaction.state != InputInteractionState.AI_RESPONDING) return
         _ui.update {
             it.copy(
-                voiceSession = VoiceSessionReducer.reduce(
-                    it.voiceSession,
-                    VoiceSessionEvent.PLAYBACK_FINISHED
+                interaction = InputInteractionReducer.reduce(
+                    it.interaction,
+                    InputInteractionEvent.RESPONSE_FINISHED
                 )
             )
         }
@@ -324,8 +503,13 @@ class LiveViewModel(
     private fun maybeProactiveAdvice(director: DirectorState) {
         if (!director.directorModeEnabled) return
         if (director.liveStatus != LiveStatus.READY) return
-        val session = _ui.value.voiceSession
-        if (session != VoiceSessionState.WAITING && session != VoiceSessionState.LISTENING) return
+        val interaction = _ui.value.interaction
+        if (interaction.channel != InputChannel.VOICE) return
+        if (interaction.state != InputInteractionState.VOICE_EXPANDED &&
+            interaction.state != InputInteractionState.VOICE_LISTENING
+        ) {
+            return
+        }
         if (_ui.value.dialogueSending) return
         val analysis = director.liveAnalysis ?: return
         if (analysis.analysisStatus == AnalysisStatus.UNABLE ||
@@ -349,9 +533,9 @@ class LiveViewModel(
         appendDialogueTurn(DialogueRole.DIRECTOR, spokenText)
         _ui.update {
             it.copy(
-                voiceSession = VoiceSessionReducer.reduce(
-                    it.voiceSession,
-                    VoiceSessionEvent.SPEECH_ENDED
+                interaction = InputInteractionReducer.reduce(
+                    it.interaction,
+                    InputInteractionEvent.AI_RESPONSE_STARTED
                 )
             )
         }
@@ -433,7 +617,7 @@ class LiveViewModel(
             )
         }
         startAnalysis()
-        if (_ui.value.voiceSession != VoiceSessionState.OFF &&
+        if (_ui.value.interaction.state != InputInteractionState.COLLAPSED &&
             !engine.state.value.directorModeEnabled
         ) {
             engine.enterDialogueMode()
@@ -556,8 +740,8 @@ class LiveViewModel(
     }
 
     fun stopAnalysis() {
-        if (_ui.value.voiceSession != VoiceSessionState.OFF) {
-            stopVoiceSession()
+        if (_ui.value.interaction.state != InputInteractionState.COLLAPSED) {
+            collapseInput()
         }
         closeSession()
         engine.stopLive()
@@ -572,8 +756,8 @@ class LiveViewModel(
     /** Called when leaving the Live screen so video simulation and in-flight requests stop. */
     fun leaveLive() {
         val hadActiveSession = _ui.value.liveRunning || coordinator != null || frameJob != null
-        if (_ui.value.voiceSession != VoiceSessionState.OFF) {
-            stopVoiceSession()
+        if (_ui.value.interaction.state != InputInteractionState.COLLAPSED) {
+            collapseInput()
         }
         closeSession()
         engine.stopLive()
@@ -718,13 +902,14 @@ class LiveViewModel(
     }
 
     override fun onCleared() {
-        if (_ui.value.voiceSession != VoiceSessionState.OFF) {
-            stopVoiceSession()
+        if (_ui.value.interaction.state != InputInteractionState.COLLAPSED) {
+            collapseInput()
         }
         closeSession()
         engine.stopLive()
         playbackToken += 1
-        voiceTimeoutJob?.cancel()
+        cancelVoiceSimulation()
+        cancelDialogueWork()
         container.voiceOutput.stop()
         super.onCleared()
     }
@@ -751,5 +936,7 @@ class LiveViewModel(
         private const val FRAME_CACHE_LIMIT = 30
         private const val MAX_DIALOGUE_TURNS = 60
         private const val PROACTIVE_ADVICE_MIN_INTERVAL_MS = 15_000L
+        private const val VOICE_PROTOTYPE_LISTEN_MS = 1_200L
+        private const val VOICE_PROTOTYPE_PROCESS_MS = 600L
     }
 }

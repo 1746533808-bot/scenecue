@@ -18,6 +18,7 @@
 | G1.1 相机主界面 + 三态模式 | 已完成（真机） | 应用直接进入相机为主的 Live 工作台；`DirectingMode` 区分观察中/对话中/导演模式；按住说话与拍摄为明确占位；计划/详情收进底部抽屉；记录见第 5 节 |
 | G1.2 多模态 API + 场景理解 | 已完成（真机） | 本地快速感知（亮度/对比度/清晰度/帧间变化/稳定性）进入 HUD 与 Provider 上下文；观察模式展示场景观察摘要；真机 UI 验证真实 `deepseek-flash` 场景理解；记录见第 6 节 |
 | G1.3 对话内核 + TTS（无 ASR 依赖方案） | 已完成（真机文字兜底 + TTS） | 对话上下文、意图路由、Mock/真实对话 Provider、对话气泡、系统 TTS 播报；本机无系统 ASR，使用文字对话兜底并预留 `SpeechInput`；记录见第 7 节 |
+| 底部双入口交互原型（文字/语音） | 已完成（状态机单测 + 真机 UI + 截图） | 统一底部栏 50/50 双入口；`InputInteractionState` 六状态独立状态机；文字/语音共享上下文；平滑展开动画；键盘 Insets；动态波形与原型模拟语音/打断；截图见 `docs/screenshots/`，记录见第 9 节 |
 
 ## 2. 真实 API 冒烟记录
 
@@ -43,10 +44,10 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 
 ## 3. 单测与构建
 
-- 常规全量测试：`98 tests, 0 failed, 1 skipped`
-  - 97 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
+- 常规全量测试：`101 tests, 0 failed, 1 skipped`
+  - 100 个常规单测全部通过；`RealApiSmokeTest` 默认按环境变量门禁跳过
   - 额外在 `SCENECUE_RUN_REAL_API_SMOKE=1` 下单独执行 `RealApiSmokeTest`：通过（`1 test completed, 0 failed`）
-  - 分布：G0 37 个；G1/G1.1 40 个；G1.2 本地感知 6 个；G1.3 对话 9 个；语音会话状态机 5 个（VoiceSessionReducer 5）；可选真实 API 冒烟 1 个
+  - 分布：G0 37 个；G1/G1.1 40 个；G1.2 本地感知 6 个；G1.3 对话 9 个；底部双入口交互状态机 8 个（InputInteractionReducer 8）；可选真实 API 冒烟 1 个
 - 构建：`:app:testDebugUnitTest :app:assembleDebug` 成功；Debug APK：`app/build/outputs/apk/debug/app-debug.apk`
 - 路径说明：项目位于中文路径 `硅\SceneCue`，使用 `scripts/run-gradle.bat`（`subst` 临时 ASCII 盘符）执行 Gradle；直接在该路径跑单测仍会触发 Gradle/Windows argfile 编码问题。
 
@@ -193,3 +194,42 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 
 - 本机无系统 ASR；移除文字输入后，新项目创建需在 ASR 接入后通过语音目标完成。SpeechInput 接口已预留；建议下一步接云端 ASR（/audio/transcriptions 类接口）或离线 ASR，并加入本地 VAD：只在会话开启且检测到语音片段时上传，麦克风状态保持清晰可见。
 - G1.4（Shot/Take/Coverage + CameraX 拍摄闭环）尚未开始。
+## 9. 底部双入口交互原型记录（2026-12-16）
+
+### 实现摘要
+
+- 状态管理（独立于 DirectingMode 工作模式）：domain/interaction/InputInteraction.kt
+  - InputInteractionState：COLLAPSED / TEXT_EXPANDED / VOICE_EXPANDED / VOICE_LISTENING / VOICE_PROCESSING / AI_RESPONDING；InputChannel：NONE / TEXT / VOICE。
+  - InputInteractionReducer 纯函数，单测 8 个覆盖：展开/收起、文字提交→回答→回文字、语音聆听→处理→回答→等待下一句、打断、渠道切换保留、错误渠道事件忽略。
+- 底部统一交互栏：
+  - COLLAPSED：左右“文字输入 / 语音交流”等宽 50%、同高 56dp、同视觉权重；上方为拍摄占位按钮。
+  - TEXT_EXPANDED：多行输入框（2–4 行）、发送按钮、“语音交流”切换入口与“收起”；Crossfade(tween 220ms) + animateContentSize 平滑展开/收起；Activity 设置 djustResize + HUD imePadding，键盘弹出时顶部 HUD 仍可见。
+  - VOICE_EXPANDED / VOICE_LISTENING / VOICE_PROCESSING / AI_RESPONDING：麦克风状态、AudioWaveform 动态音频波形（聆听/回答无限动画、空闲静态）、识别状态/识别结果、回答文本、“文字/关闭”入口；点击“关闭”停止采集/播报并回 COLLAPSED。
+  - 原型语音（未接真实 ASR）：VOICE_EXPANDED 显示“模拟说话（原型）”；点击后进入 VOICE_LISTENING（1.2s 或“说完了”）→ VOICE_PROCESSING（0.6s 识别）→ AI_RESPONDING（调用现有 Mock/真实对话 Provider + TTS）→ 自动回 VOICE_EXPANDED；AI_RESPONDING 提供“打断并再说（原型）”，取消 TTS 与在途任务并重新聆听。
+  - 共享上下文：文字与语音共用 dialogueHistory/dialogueTurns；切换输入渠道或收起不清空历史；无项目时文字输入或语音原型发送拍摄目标均可生成计划。
+  - 工作模式独立：打开任一输入渠道进入 DIALOGUE（若未开启导演模式）；启用导演模式时工作模式为 DIRECTING，若输入栏 COLLAPSED 则自动展开语音渠道（可手动关闭）；导演模式仅对语音渠道空闲且出现新的有效建议做一次短 TTS 播报（15s 节流、去重、低置信度跳过）。
+- 对话输出保持精简：Mock 回复短句；真实对话 prompt 要求一句≤25 字并对返回截断第一句≤60 字；主动播报“模拟建议：微调构图”（真机 TTS 日志 len=9 result=0）。
+
+### 真机验证（PLV110 / Android 16 / 无线 ADB）与截图
+
+截图保存在 docs/screenshots/：
+
+-  1_collapsed.png：底部“文字输入 | 语音交流”双入口收拢态。
+-  2_text_expanded.png：文字输入展开（多行输入框 + 发送 + 语音交流/收起；键盘弹出且顶部 HUD 仍可见）。
+-  3_text_responding.png：文字发送后生成计划、AI 短回复（TTS len=15 result=0）。
+-  4_voice_expanded.png：语音展开（麦克风已开启、波形、上一句上下文保留、模拟说话入口）。
+-  5_voice_listening.png：模拟说话后的 VOICE_LISTENING（动态波形/正在聆听）。
+-  7_voice_responding.png：VOICE_PROCESSING → AI_RESPONDING（AI 正在回答 + TTS 短句）。
+
+交互验证：
+
+1. 启动应用直接进入相机主界面，底部双入口各 50% 宽度、同高；点击“文字输入”展开面板，键盘弹出时顶部 HUD 仍可见（修复前 adjustPan 会移出屏幕，已改为 adjustResize + imePadding）。
+2. 文字发送英文拍摄目标后生成模板计划并开始视频模拟，AI 回复面板显示短句，TTS 播报成功；随后在文字面板点“语音交流”，语音面板显示上一句上下文，验证共享上下文未清空。
+3. 语音原型点击“模拟说话（原型）”→ 聆听状态（动态波形）→ 自动/手动“说完了”→ 处理中 → AI 正在回答（短句+TTS）→ 自动回到“语音已开启 · 等待下一句”；回答中触发“打断并再说（原型）”会立即停播并重新聆听（TTS 两次 len=7 result=0）。
+4. 点击“关闭”/返回收拢为双入口，停止采集/播报；日志无 FATAL/AndroidRuntime 崩溃。
+5. 单测：InputInteractionReducerTest 8 个状态切换测试全部通过；全量 101 tests, 0 failed / 1 skipped；:app:assembleDebug 成功。
+
+### 尚未接入
+
+- 真实 ASR：语音渠道当前为原型模拟（语音状态机、波形、打断/播报链路已就绪）；SpeechInput 预留，后续接云端/离线 ASR 时替换“模拟说话（原型）”入口，计划本地 VAD 仅在检测到语音片段时上传。
+- G1.4 Shot/Take/Coverage + CameraX 拍摄闭环。

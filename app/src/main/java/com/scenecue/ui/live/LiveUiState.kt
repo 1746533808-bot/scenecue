@@ -5,8 +5,8 @@ import com.scenecue.domain.dialogue.DialogueTurn
 import com.scenecue.domain.engine.DirectorState
 import com.scenecue.domain.live.LiveFrame
 import com.scenecue.domain.model.Project
+import com.scenecue.domain.interaction.InputInteraction
 import com.scenecue.domain.perception.LocalFrameMetrics
-import com.scenecue.domain.voice.VoiceSessionState
 import com.scenecue.domain.model.Shot
 
 data class ShotItem(
@@ -39,7 +39,8 @@ data class LiveUiState(
     val dialogueProviderIsMock: Boolean = true,
     val dialogueError: String? = null,
     val speechInputAvailable: Boolean = false,
-    val voiceSession: VoiceSessionState = VoiceSessionState.OFF
+    val interaction: InputInteraction = InputInteraction(),
+    val voiceRecognitionText: String? = null
 )
 
 fun Project.toShotItems(): List<ShotItem> =
