@@ -11,10 +11,10 @@
 | 任务文本 / goal / 完整 Shot 约束进入请求上下文与 Provider prompt | 已完成 | `LiveShotContext` 增加 `projectTitle/projectBrief/projectGoal/projectStyle/targetDurationSec/sceneTitle/sceneDescription/shotPurpose/actionDescription/targetSubjectNames/framing/durationRange/acceptanceNotes`；`LiveViewModel.buildLiveContext` 从真实 Project/Scene/Shot 填充；`OpenAiCompatibleLiveProvider.buildUserPrompt` 输出这些字段；`OpenAiCompatibleLiveProviderTest.promptContainsTaskGoalAndFullShotConstraints` 覆盖 |
 | 用测试 Key 跑真实 API 冒烟 | 已完成 | `RealApiSmokeTest` 使用环境变量 `DEEPSEEK_API_KEY` 直连 `https://api.deepseek.com`，模型 `deepseek-flash`，结果见第 2 节 |
 | 结果来源标注 | 已完成 | `DirectorState` 记录 `liveRequestProviderId / liveAnalysisProviderId / liveResultContext`；`PhaseReducer` 只在成功时更新结果来源与结果帧，失败/分析中保留上一有效来源；UI 徽标、横幅、错误提示均按实际产出结果的 Provider 标注；`LiveProviderLabelsTest` 与 `LiveDirectorTest.resultSourceAndResultContextTrackActualProviderAndFrame` 覆盖 |
-| 预览帧与分析帧对齐 | 已完成（代码/单测层面） |  `LiveViewModel` 维护有界帧缓存，`liveResultContext.frameId` 绑定分析结果对应帧；近似框只叠加在匹配的分析帧上；帧不一致时在“分析状态”显示分析帧缩略图/帧号差异提示；`LiveDirectorTest` 覆盖结果帧上下文在分析中/失败/停止/切镜头时的变化 |
-| 返回时停止模拟与分析 | 已完成（代码层面） | `LiveScreen` 顶栏返回与系统 `BackHandler` 统一调用 `LiveViewModel.leaveLive()`：取消抽帧任务、关闭 Coordinator（取消在途请求）、`engine.stopLive()`；`onCleared` 同样停止 |
+| 预览帧与分析帧对齐 | 已完成（单测 + 真机） | `LiveViewModel` 维护有界帧缓存，`liveResultContext.frameId` 绑定分析结果对应帧；近似框只叠加在匹配的分析帧上；帧不一致时在“分析状态”显示分析帧缩略图/帧号差异提示；`LiveDirectorTest` 覆盖结果帧上下文变化，真机观察到“分析对应帧与当前预览一致”及切换镜头后“近似框不叠加在非分析帧上” |
+| 返回时停止模拟与分析 | 已完成（真机） | `LiveScreen` 顶栏返回与系统 `BackHandler` 统一调用 `LiveViewModel.leaveLive()`：取消抽帧任务、关闭 Coordinator（取消在途请求）、`engine.stopLive()`；真机模拟运行中返回后重新进入显示“已停止模拟（离开 Live 页面）” |
 | 重跑测试并提交 Git | 已完成 | 见第 3 节与 Git 提交历史 |
-| 真机实测（抽帧/UI/切镜头/断网/返回） | **阻塞** | 当前 `adb devices` 无设备、`emulator -list-avds` 无 AVD；无法执行真机/模拟器实测，见第 4 节 |
+| 真机实测（抽帧/UI/切镜头/断网/返回） | 已完成（PLV110 / Android 16） | 无线调试真机实测记录见第 4 节 |
 
 ## 2. 真实 API 冒烟记录
 
@@ -47,17 +47,25 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
 - 构建：`:app:testDebugUnitTest :app:assembleDebug` 成功；Debug APK：`app/build/outputs/apk/debug/app-debug.apk`
 - 路径说明：项目位于中文路径 `硅\SceneCue`，使用 `scripts/run-gradle.bat`（`subst` 临时 ASCII 盘符）执行 Gradle；直接在该路径跑单测仍会触发 Gradle/Windows argfile 编码问题。
 
-## 4. 真机 / UI 实测（待设备接入后完成）
+## 4. 真机 / UI 实测记录
 
-当前环境：
-- `adb devices`：空（无连接设备）
-- `emulator -list-avds`：空（无可用 AVD）
+设备：PLV110，Android 16（SDK 36），无线调试（adb over Wi-Fi），包名 `com.scenecue`，debug APK。
 
-因此以下项目尚未获得真机/模拟器证据，不能判定通过：
-1. 合成视频在真机上的 1 秒抽帧与预览显示；
-2. 切换镜头后旧结果作废、新上下文请求与预览/分析帧标注；
-3. 断网 / 错误 Key / 错误模型 / 超时场景的 UI 状态与上一有效结果保留；
-4. 点击返回与系统返回键后抽帧、在途请求、UI 状态停止；
-5. 长按/后台/旋转等生命周期场景（可选）。
+2026-12-16 真机操作与观察：
 
-代码与单测层已覆盖：单请求/节流/取消/超时（Coordinator 8）、MockWebServer 请求与 401/429/5xx/超时/非法响应（Provider 8）、结果来源与结果帧上下文（LiveDirector 10）、返回停止实现见 `LiveViewModel.leaveLive()` 与 `LiveScreen` 的 `BackHandler`。
+1. **安装启动**：APK 安装成功并启动；首页点击“开始 Live 导演（G1）”正常进入 Live 页面。
+2. **生成计划**：默认任务点击“生成计划”，显示模板计划“校园舞台短片”、`planVersion 1 · 阶段 POSITIONING · 模式 CAMERA_2D`、镜头列表（必需：舞台全景 / 主唱中景 / 主唱特写）。
+3. **视频抽帧与预览**：点击“开始模拟分析”后状态显示“运行中”，预览帧随时间推进（观察到 `当前预览帧 00:05 · frameId 5 · 近似框来自该帧的分析结果`）；logcat 无 FATAL/AndroidRuntime 崩溃，`VideoFileFrameSource` 真机抽帧可用。
+4. **离线模拟结果**：约 4 秒后显示“离线模拟结果（非真实 API）”徽标、`展示结果来源：离线模拟（Mock，非真实 API）`以及完整场景描述/主体/空间关系/当前画面分析等卡片；顶栏 Provider 为 `离线模拟（Mock）`。
+5. **帧对齐**：分析区显示 `分析对应帧：frameId 10 · 00:10（与当前预览一致）`，近似框与分析帧一致；切换镜头后分析清空，旧预览帧显示“近似框不叠加在非分析帧上”。
+6. **切换镜头**：点击“必需 · 主唱中景”芯片后，当前镜头变为 `主唱中景`（MEDIUM），分析状态回到“待分析”，旧分析被清空；重新开始模拟后生成对应主唱中景的新离线模拟结果。
+7. **结果来源标注**：模拟结束后在设置中把 Provider 切到真实 API（`真实 API · deepseek-flash`，测试用无效本地地址），顶栏变为真实 API，但页面保留的上一离线结果仍明确标注 `展示结果来源：离线模拟（Mock，非真实 API）`，未发生来源漂移。
+8. **错误场景**：设置无效 Base URL `http://127.0.0.1:9`、无效 Key 并关闭离线模拟后开始模拟，分析状态显示 `分析错误：NETWORK` 与 `CLEARTEXT communication to 127.0.0.1 not permitted by network security policy`；视频模拟继续运行，应用未崩溃。401/429/5xx/超时/非法响应由 MockWebServer 单测覆盖（未在真机逐项重放）。
+9. **返回停止**：模拟运行中点击顶栏“返回”回到首页；再次进入 Live 页面看到 `已停止模拟（离开 Live 页面）`，视频模拟为停止状态（按钮为“开始模拟分析”），确认离开页面停止抽帧/分析。
+10. **自然结束**：20 秒合成视频播放完后显示 `视频模拟播放结束（可点击开始重新播放）`。
+11. **清理**：验证后通过设置清除测试 Key、恢复默认 Base URL 与离线模拟，应用数据保持干净；测试 Key/图片未写入日志或仓库。
+
+未在真机验证的项目：
+- 真实 API 真机 UI 端到端（真机未输入真实 Key；真实 API 已由 JVM `RealApiSmokeTest` 与 MockWebServer 单测覆盖）；
+- 401/429/5xx/超时的真机逐项 UI 展示（逻辑由单测覆盖）；
+- 横竖屏旋转/后台/进程重建等生命周期场景（G1 可选）。

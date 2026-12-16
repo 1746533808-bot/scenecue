@@ -76,9 +76,9 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 ## 已知边界与未完成项
 
 - 真实 API 冒烟已完成：`deepseek-flash` @ `api.deepseek.com`，合成测试帧返回 `SUCCESS`（约 9 秒，完整解析为 LiveAnalysis）；详见 `docs/G1_ACCEPTANCE.md`。`deepseek-flash` 会消耗推理 token，请求 `max_tokens` 已设为 8192。
-- 当前 `adb devices` 没有连接设备，且没有可用 AVD；真机/模拟器上的抽帧、UI、切镜头、断网错误、返回停止实测尚未完成，不能判定 G1 最终通过。`VideoFileFrameSource` 需要在 Android 设备/模拟器上验证 MediaMetadataRetriever 行为。
+- 真机实测已完成（PLV110 / Android 16 / 无线 ADB）：安装启动、视频抽帧预览、离线模拟结果、帧对齐提示、切镜头清空旧结果、结果来源不随设置漂移、错误场景（NETWORK/CLEARTEXT）显示且模拟继续运行、返回停止、20 秒自然结束均通过；详见 `docs/G1_ACCEPTANCE.md` 第 4 节。真机未输入真实 Key（真实 API 由 JVM 冒烟与 MockWebServer 单测覆盖）。
 - G1 只做视频模拟，没有实时 CameraX、AR 机位、空间闭环、拍摄保存和覆盖流程。
-- 后续阶段（按计划暂缓，不在本轮继续加）：真机/UI 验收、P0 AR 真机证据复核、AR 录制 + 音频合流、空间探针、CameraX 2D 录制、G1 空间机位与覆盖闭环。
+- 后续阶段（按计划暂缓，不在本轮继续加）：P0 AR 真机证据复核、AR 录制 + 音频合流、空间探针、CameraX 2D 录制、G1 空间机位与覆盖闭环。
 
 ## 文档
 
@@ -96,5 +96,5 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
   - 真实 API 冒烟（`SCENECUE_RUN_REAL_API_SMOKE=1` 单独执行）：通过，`deepseek-flash` @ `api.deepseek.com`，约 8988 ms，返回并解析为 `analysisStatus=PARTIAL`、`goalMatch=PARTIAL`、`decision=RETRY`；脱敏记录见 `app/build/reports/live_api_smoke.txt`
 - `:app:assembleDebug`：成功
 - APK：`app/build/outputs/apk/debug/app-debug.apk`（约 10.2 MB，含合成测试视频）
-- 真机/模拟器：`adb devices` 无设备、`emulator -list-avds` 无可用 AVD；真机/UI 实测待设备接入，详见 `docs/G1_ACCEPTANCE.md`
+- 真机/UI：PLV110（Android 16）无线调试实测通过（抽帧预览、离线结果标注、帧对齐、切镜头、来源标注不漂移、NETWORK 错误展示、返回停止、自然结束），详见 `docs/G1_ACCEPTANCE.md` 第 4 节
 - 说明：项目按用户要求位于 `C:\Users\FISHROSE\Desktop\硅\SceneCue`；`scripts/run-gradle.bat` / `scripts/run-gradle.ps1` 通过 `subst` 临时映射 ASCII 盘符规避 Windows 中文路径下 Gradle 测试 worker 的类路径编码问题（直接在该中文路径下运行 `gradlew.bat :app:testDebugUnitTest` 仍会失败）
