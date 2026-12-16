@@ -291,3 +291,22 @@ $env:SCENECUE_RUN_REAL_API_SMOKE = "1"
   - 横屏下打开文字输入面板：面板与发送按钮均位于屏幕可见范围内，无崩溃。
   - 旋转回竖屏 `user_rotation 0`：日志 `SceneCueCamera: target rotation updated to 0`，布局恢复竖屏完整 HUD。
 - 说明：横屏旋转时录制中的视频方向由 CameraX `VideoCapture.targetRotation` 同步；旋转过程中的录制已做基础验证（无崩溃/继续录制），长时间横竖屏混录尚未作为专项证据。
+
+## 12. 按用户需求生成拍摄计划（LLM）与窗外场景提示修复
+
+### 问题定位
+- 旧 `TemplateProjectPlanService` 对所有任务硬编码“校园舞台短片/主唱/舞台镜头”，且启动时自动恢复最近旧项目，导致用户进入 App 始终看到舞台模板。
+- 旧规划逻辑按关键词在“舞台模板/通用模板”间分流，并不能真正理解用户需求。
+- 真实 API 视觉 prompt 未说明“窗框/玻璃可能是刻意构图”，且缺少“不要每帧重复相同建议”的约束，隔窗拍操场时模型持续提示移开遮挡物。
+
+### 修复
+- 新增 `SceneCuePlanService`（`data/plan`）：当真实 API 已配置且非模拟时，调用已配置的 OpenAI-compatible `/chat/completions` 模型，将用户自然语言任务交给 LLM 生成符合 Schema 的 `Project/Scene/Shot(s)` JSON；解析时严格校验并重建 ID，对未知枚举/非法引用做安全降级；解析失败、HTTP 错误或离线模拟时回退到中性模板并在 UI 标注“模板兜底计划（非 AI）”。
+- `TemplateProjectPlanService` 移除关键词舞台分支，仅作为确定性兜底：按任务文本生成 1 Scene + 3 必需 + 1 可选 Shot（全景/中景/特写/环境细节），不虚构“主唱”或舞台。
+- `LiveViewModel` 记录 `PlanSource` 并在计划/详情与生成状态文案中区分“AI 生成计划（按你的需求分析）”与“模板兜底计划（非 AI）”；空任务默认文本改为中性“记录当前场景”，移除校园演出默认值。
+- `OpenAiCompatibleLiveProvider` 的视觉分析 prompt 新增：隔窗/玻璃/门框/栏杆属于场景结构时不要自动判定为遮挡物（除非确实挡住目标），若当前构图合理则 `KEEP_FRAMING`，避免逐帧重复相同建议。
+- “计划/详情”内保留“清除当前项目，开始新拍摄”，可删除旧项目（保留 API 设置）并回到全新相机界面。
+
+### 验证
+- 单测：`SceneCuePlanServiceTest` 4 项（模型计划解析/按需求文案与主体映射、非法 JSON 回退、401 回退且不泄露 Key、Mock 模式不发请求）+ `ProjectPlanServiceTest` 新增兜底不推断舞台/主唱测试；全量 `111 tests, 0 failed / 2 skipped`（跳过的是 opt-in 真实 API 冒烟测试）。
+- 真实 API 冒烟（`SCENECUE_RUN_REAL_API_SMOKE=1`，JVM，任务“在窗边拍操场上的学生活动，窗框作为前景构图，不要当作遮挡物”）：`source=AI_GENERATED`，生成主体“操场上的学生群像 / 窗框与窗台”，镜头包含“窗边取景的操场全景 / 学生活动中景 / 窗边学生特写 / 环境细节（可选）”，要求包含“以窗框为前景框架构图，不将窗框判作遮挡物”。
+- 真机（PLV110 / Android 16，真实 `deepseek-flash`）：在文字输入发送英文任务 `shoot playground through window keep window frame in frame` 后，计划生成为“隔窗全景：窗框框住整个操场”，UI 显示真实 API 且开始分析当前画面；验证后已清除测试项目并保留 API Key，App 留在全新“准备拍摄”界面。

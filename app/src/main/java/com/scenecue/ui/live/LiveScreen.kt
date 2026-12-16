@@ -1554,7 +1554,8 @@ private fun DetailsSheet(
                             projectBrief = project.brief,
                             planVersion = project.planVersion,
                             phase = uiState.director.phase,
-                            runtimeMode = uiState.director.runtimeMode.name
+                            runtimeMode = uiState.director.runtimeMode.name,
+                            sourceLabel = uiState.planSourceLabel ?: "拍摄计划"
                         )
                         OutlinedButton(
                             onClick = { showClearConfirm = true },
@@ -1657,7 +1658,11 @@ private fun TaskCard(
                     Text(if (uiState.generatingPlan) "生成中…" else "生成计划")
                 }
                 Text(
-                    text = "模板计划（离线规则生成，非 LLM）",
+                    text = if (uiState.settings.isMockEffective) {
+                        "离线模拟：将生成模板兜底计划（非 LLM）"
+                    } else {
+                        "AI 将按你的需求分析并生成计划"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -1679,7 +1684,8 @@ private fun PlanCard(
     projectBrief: String,
     planVersion: Int,
     phase: DirectorPhase,
-    runtimeMode: String
+    runtimeMode: String,
+    sourceLabel: String
 ) {
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -1696,7 +1702,7 @@ private fun PlanCard(
                 modifier = Modifier.align(Alignment.Start)
             ) {
                 Text(
-                    text = "模板计划",
+                    text = sourceLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)

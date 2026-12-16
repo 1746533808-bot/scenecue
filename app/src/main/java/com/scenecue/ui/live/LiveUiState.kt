@@ -53,7 +53,8 @@ data class LiveUiState(
     val coverage: CoverageReport? = null,
     val captureError: String? = null,
     val apiTesting: Boolean = false,
-    val apiTestMessage: String? = null
+    val apiTestMessage: String? = null,
+    val planSourceLabel: String? = null
 )
 
 fun Project.toShotItems(): List<ShotItem> =

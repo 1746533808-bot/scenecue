@@ -10,13 +10,13 @@ import com.scenecue.data.live.OpenAiCompatibleLiveProvider
 import com.scenecue.data.live.PrefsLiveSettingsStore
 import com.scenecue.data.local.JsonProjectStore
 import com.scenecue.data.local.ProjectStore
+import com.scenecue.data.plan.SceneCuePlanService
 import com.scenecue.domain.dialogue.DialogueProvider
 import com.scenecue.domain.engine.DirectorEngine
 import com.scenecue.domain.live.LiveAnalysisCoordinator
 import com.scenecue.domain.live.LiveAnalysisProvider
 import com.scenecue.domain.live.LiveAnalysisSink
 import com.scenecue.domain.plan.ProjectPlanService
-import com.scenecue.domain.plan.TemplateProjectPlanService
 import com.scenecue.domain.voice.SpeechInput
 import com.scenecue.domain.voice.UnavailableSpeechInput
 import com.scenecue.domain.voice.VoiceOutput
@@ -32,16 +32,16 @@ import okhttp3.OkHttpClient
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
     val projectStore: ProjectStore = JsonProjectStore(appContext.filesDir)
-    val projectPlanService: ProjectPlanService = TemplateProjectPlanService()
     val liveSettingsStore: LiveSettingsStore = PrefsLiveSettingsStore(appContext)
+    private val liveHttpClient: OkHttpClient = OpenAiCompatibleLiveProvider.defaultClient()
+    val projectPlanService: ProjectPlanService = SceneCuePlanService(
+        settingsStore = liveSettingsStore,
+        client = liveHttpClient
+    )
     val directorEngine: DirectorEngine = DirectorEngine()
     val voiceOutput: VoiceOutput = AndroidTtsVoiceOutput(appContext)
     val speechInput: SpeechInput = UnavailableSpeechInput
     val cameraController: CameraXController = CameraXController(appContext)
-
-    private val liveHttpClient: OkHttpClient by lazy {
-        OpenAiCompatibleLiveProvider.defaultClient()
-    }
 
     fun createLiveProvider(settings: LiveSettings): LiveAnalysisProvider =
         if (settings.isMockEffective) {

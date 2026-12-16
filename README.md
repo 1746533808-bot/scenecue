@@ -111,7 +111,7 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 - 真机实测已完成（PLV110 / Android 16 / 无线 ADB）：旧版 Live 链路见 `docs/G1_ACCEPTANCE.md` 第 4 节；G1.1 相机主界面见第 5 节；G1.2 本地感知与真实 API 场景观察见第 6 节。
 - G1.4 已接入真实 CameraX 取景与 2D 拍摄闭环；AR 机位、空间探针、姿态 sidecar、3D 模式（ARCore）尚未接入。相机未授权时仍可用合成视频模拟 + 文字输入进行演示。
 - 手机无系统语音识别服务，语音渠道目前是可交互前端原型（状态机/波形/模拟说话/打断/TTS），真实 ASR 尚未接入（`SpeechInput` 接口与本地 VAD 契约已预留，后续接云端 ASR 或离线 ASR 时替换模拟说话入口即可）；文字渠道已可真实生成计划与对话。
-- 模板计划按任务文本区分：含“舞台/演出/主唱/校园歌手/演唱会”等关键词走舞台模板，其他任务（如“在窗边拍操场”）生成通用场景计划（不含假“主唱”主体，Shot 要求携带任务文本）；“计划/详情”内新增“清除当前项目，开始新拍摄”（删除旧项目但保留 API 设置）；真实 API prompt 增加窗框/玻璃/栏杆作为环境结构时不要机械判定为遮挡物、不要重复相同建议的规则。
+- 拍摄计划已改为由真实模型按用户自然语言需求生成（`SceneCuePlanService` 复用已配置的 OpenAI-compatible Chat API）：模型自行分析主体、场景、镜头数量/景别/角度/构图/时长/要求，不再用关键词分流模板；默认 1 Scene · 3 必需 + 1 可选 Shot，并尽量遵循用户明确指定的数量/时长。真实请求失败、离线模拟或未配置 Key 时回退到中性模板（仅按任务文本生成全景/中景/特写/环境细节，不虚构舞台/主唱），并在 UI 明确标注“模板兜底计划（非 AI）”。已用真实 API 验证“在窗边拍操场、窗框作为前景”生成定制计划（“隔窗全景：窗框框住整个操场”等镜头），详见 `docs/G1_ACCEPTANCE.md`；“计划/详情”内保留“清除当前项目，开始新拍摄”（删除旧项目但保留 API 设置）；真实 API prompt 增加窗框/玻璃/栏杆作为环境结构时不要机械判定为遮挡物、不要重复相同建议的规则。
 - 后续阶段：G1.3 接 ASR（云端/离线可选）、P0 AR 真机证据复核、AR 录制 + 音频合流、空间探针与空间机位。
 
 ## 文档
@@ -130,8 +130,8 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 
 ## 验证记录（2026-12-16）
 
-- `:app:testDebugUnitTest`：105 个测试，0 failed / 1 skipped（跳过的是默认门禁的 `RealApiSmokeTest`）
-  - 常规 104 个全部通过：基础/存储 41 个（Schema 5 / Coverage 10 / JsonProjectStore 8 / PhaseReducer 14 / ProjectPlanService 4）+ G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）+ G1.2 本地感知 6 个（LocalFrameAnalyzer 6）+ G1.3 对话 9 个（DialogueIntentRouter 3 / MockDialogueProvider 3 / OpenAiCompatibleDialogueProvider 3）+ 底部双入口交互状态机 8 个（InputInteractionReducer 8）
+- `:app:testDebugUnitTest`：111 个测试，0 failed / 2 skipped（跳过的是默认门禁的 `RealApiSmokeTest` 与 `RealPlanSmokeTest`）
+  - 常规 109 个全部通过：基础/存储 42 个（Schema 5 / Coverage 10 / JsonProjectStore 8 / PhaseReducer 14 / ProjectPlanService 5）+ G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）+ G1.2 本地感知 6 个（LocalFrameAnalyzer 6）+ G1.3 对话 9 个（DialogueIntentRouter 3 / MockDialogueProvider 3 / OpenAiCompatibleDialogueProvider 3）+ 底部双入口交互状态机 8 个（InputInteractionReducer 8）+ AI 计划生成 4 个（SceneCuePlanService 4）
   - 真实 API 冒烟（`SCENECUE_RUN_REAL_API_SMOKE=1` 单独执行）：通过，`deepseek-flash` @ `api.deepseek.com`，约 8988 ms，返回并解析为 `analysisStatus=PARTIAL`、`goalMatch=PARTIAL`、`decision=RETRY`；脱敏记录见 `app/build/reports/live_api_smoke.txt`
 - `:app:assembleDebug`：成功
 - APK：`app/build/outputs/apk/debug/app-debug.apk`（约 10.2 MB，含合成测试视频）

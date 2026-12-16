@@ -68,6 +68,15 @@ class ProjectPlanServiceTest {
     }
 
     @Test
+    fun fallbackNeverInfersStageOrSingerFromKeywords() = runBlocking {
+        val project = service.createPlan(CreativeIntent(text = "校园演出短片"))
+
+        assertTrue(project.subjects.isEmpty())
+        assertTrue(project.scenes.flatMap { it.shots }.none { it.title.contains("主唱") })
+        assertEquals("校园演出短片", project.brief)
+    }
+
+    @Test
     fun revisePlanIncrementsPlanVersion() = runBlocking {
         val original = service.createPlan(CreativeIntent(text = "初版"))
         val revised = service.revisePlan(original, "把重点放在主唱特写")

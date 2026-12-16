@@ -40,6 +40,7 @@ import com.scenecue.domain.model.ShotOverride
 import com.scenecue.domain.model.Take
 import com.scenecue.domain.model.TakeStatus
 import com.scenecue.domain.perception.LocalFrameMetrics
+import com.scenecue.domain.plan.PlanSource
 import com.scenecue.platform.media.JpegFrameMetricsExtractor
 import com.scenecue.platform.media.VideoFileFrameSource
 import com.scenecue.platform.media.VideoSource
@@ -171,6 +172,7 @@ class LiveViewModel(
                     taskText = project.brief,
                     takes = takes,
                     coverage = coverage,
+                    planSourceLabel = "已恢复计划",
                     statusMessage = "已恢复上次项目（必需覆盖 ${coverage.requiredCovered}/${coverage.requiredTotal}）"
                 )
             }
@@ -206,7 +208,7 @@ class LiveViewModel(
 
     fun generatePlan() {
         if (_ui.value.generatingPlan) return
-        val text = _ui.value.taskText.trim().ifBlank { "拍一段 30 秒校园演出短片" }
+        val text = _ui.value.taskText.trim().ifBlank { "拍一段 30 秒记录当前场景的短片" }
         if (_ui.value.interaction.state != InputInteractionState.COLLAPSED) {
             collapseInput()
         }
@@ -233,13 +235,16 @@ class LiveViewModel(
                     captureRecording = false,
                     recordingStartedAtMs = null,
                     captureError = null,
-                    statusMessage = "正在生成模板计划…"
+                    planSourceLabel = null,
+                    statusMessage = "正在按你的需求分析并生成拍摄计划…"
                 )
             }
             try {
-                val project = planService.createPlan(
+                val outcome = planService.createPlanOutcome(
                     CreativeIntent(text = text, targetDurationSec = 30)
                 )
+                val project = outcome.project
+                val isAiPlan = outcome.source == PlanSource.AI_GENERATED
                 withContext(Dispatchers.IO) { store.saveSnapshot(project) }
                 engine.bindPlan(project)
                 engine.bindCoverage(null)
@@ -256,7 +261,12 @@ class LiveViewModel(
                         liveRunning = false,
                         takes = emptyList(),
                         coverage = null,
-                        statusMessage = "已生成模板计划（1 Scene · 3 必需 + 1 可选 Shot），并进入 2D Live 指导",
+                        planSourceLabel = if (isAiPlan) "AI 生成计划（按你的需求分析）" else "模板兜底计划（非 AI）",
+                        statusMessage = if (isAiPlan) {
+                            "AI 已按你的需求生成计划（${items.size} 个镜头），并开始分析当前画面"
+                        } else {
+                            "${outcome.notice ?: "已生成模板兜底计划"}（${items.size} 个镜头），并开始分析"
+                        },
                         errorMessage = null
                     )
                 }
@@ -709,9 +719,11 @@ class LiveViewModel(
         frameCache.clear()
         metricsExtractor.reset()
         overrides = emptyList()
-        val project = planService.createPlan(
+        val outcome = planService.createPlanOutcome(
             CreativeIntent(text = text, targetDurationSec = 30)
         )
+        val project = outcome.project
+        val isAiPlan = outcome.source == PlanSource.AI_GENERATED
         withContext(Dispatchers.IO) { store.saveSnapshot(project) }
         engine.bindPlan(project)
         engine.bindCoverage(null)
@@ -736,7 +748,12 @@ class LiveViewModel(
                 captureRecording = false,
                 recordingStartedAtMs = null,
                 captureError = null,
-                statusMessage = "已生成模板计划（1 Scene · 3 必需 + 1 可选 Shot），并进入 2D Live 指导",
+                planSourceLabel = if (isAiPlan) "AI 生成计划（按你的需求分析）" else "模板兜底计划（非 AI）",
+                statusMessage = if (isAiPlan) {
+                    "AI 已按你的需求生成计划（${items.size} 个镜头），并开始分析当前画面"
+                } else {
+                    "${outcome.notice ?: "已生成模板兜底计划"}（${items.size} 个镜头），并开始分析"
+                },
                 errorMessage = null
             )
         }
@@ -747,7 +764,8 @@ class LiveViewModel(
             engine.enterDialogueMode()
         }
         val firstShot = items.firstOrNull()?.shot?.title ?: "第一个镜头"
-        return DialogueReply("计划已生成，当前「$firstShot」。")
+        val sourceHint = if (isAiPlan) "" else "（模板兜底）"
+        return DialogueReply("计划已生成$sourceHint，当前「$firstShot」。")
     }
 
     private fun switchShotByDialogue(offset: Int): DialogueReply {
@@ -1220,7 +1238,8 @@ class LiveViewModel(
                 dialogueSending = false,
                 dialogueError = null,
                 voiceRecognitionText = null,
-                statusMessage = "已清除当前项目，请在下方输入新的拍摄目标",
+                planSourceLabel = null,
+                statusMessage = "已清除当前项目，请输入新的拍摄目标",
                 errorMessage = null
             )
         }
