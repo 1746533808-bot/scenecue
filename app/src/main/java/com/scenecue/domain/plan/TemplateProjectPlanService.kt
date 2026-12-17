@@ -30,6 +30,88 @@ class TemplateProjectPlanService(
         val sceneId = newId("scene")
         val duration = intent.targetDurationSec ?: 30
         val contextRequirement = "按用户拍摄任务取景：${taskText.take(60)}"
+        val shots = if (intent.projectType == "SINGLE_SHOT") {
+            listOf(
+                shot(
+                    projectId = projectId,
+                    sceneId = sceneId,
+                    order = 1,
+                    title = "主镜头",
+                    required = true,
+                    priority = 0.9f,
+                    type = ShotType.MEDIUM,
+                    angle = ShotAngle.EYE_LEVEL,
+                    minDurationMs = 2_000,
+                    maxDurationMs = 6_000,
+                    framing = FramingSpec(
+                        subjectFrameRatioMin = 0.2f,
+                        subjectFrameRatioMax = 0.7f,
+                        ruleOfThirds = true
+                    ),
+                    requirements = listOf(contextRequirement)
+                )
+            )
+        } else {
+            listOf(
+                shot(
+                    projectId = projectId,
+                    sceneId = sceneId,
+                    order = 1,
+                    title = "全景",
+                    required = true,
+                    priority = 0.8f,
+                    type = ShotType.WIDE,
+                    angle = ShotAngle.EYE_LEVEL,
+                    minDurationMs = 3_000,
+                    maxDurationMs = 6_000,
+                    requirements = listOf(contextRequirement, "交代环境与主体位置")
+                ),
+                shot(
+                    projectId = projectId,
+                    sceneId = sceneId,
+                    order = 2,
+                    title = "中景",
+                    required = true,
+                    priority = 0.9f,
+                    type = ShotType.MEDIUM,
+                    angle = ShotAngle.EYE_LEVEL,
+                    minDurationMs = 3_000,
+                    maxDurationMs = 5_000,
+                    framing = FramingSpec(
+                        subjectFrameRatioMin = 0.2f,
+                        subjectFrameRatioMax = 0.5f,
+                        ruleOfThirds = true
+                    ),
+                    requirements = listOf(contextRequirement, "主体清晰、构图平衡")
+                ),
+                shot(
+                    projectId = projectId,
+                    sceneId = sceneId,
+                    order = 3,
+                    title = "特写",
+                    required = true,
+                    priority = 0.7f,
+                    type = ShotType.CLOSE_UP,
+                    angle = ShotAngle.EYE_LEVEL,
+                    minDurationMs = 2_000,
+                    maxDurationMs = 4_000,
+                    requirements = listOf(contextRequirement, "突出主要细节、对焦清晰")
+                ),
+                shot(
+                    projectId = projectId,
+                    sceneId = sceneId,
+                    order = 4,
+                    title = "环境细节 B-roll",
+                    required = false,
+                    priority = 0.4f,
+                    type = ShotType.DETAIL,
+                    angle = ShotAngle.EYE_LEVEL,
+                    minDurationMs = 1_500,
+                    maxDurationMs = 3_000,
+                    requirements = listOf("补充环境/氛围细节")
+                )
+            )
+        }
 
         return Project(
             id = projectId,
@@ -47,65 +129,7 @@ class TemplateProjectPlanService(
                     title = "当前拍摄场景",
                     narrativeRole = "现场记录",
                     description = taskText,
-                    shots = listOf(
-                        shot(
-                            projectId = projectId,
-                            sceneId = sceneId,
-                            order = 1,
-                            title = "全景",
-                            required = true,
-                            priority = 0.8f,
-                            type = ShotType.WIDE,
-                            angle = ShotAngle.EYE_LEVEL,
-                            minDurationMs = 3_000,
-                            maxDurationMs = 6_000,
-                            requirements = listOf(contextRequirement, "交代环境与主体位置")
-                        ),
-                        shot(
-                            projectId = projectId,
-                            sceneId = sceneId,
-                            order = 2,
-                            title = "中景",
-                            required = true,
-                            priority = 0.9f,
-                            type = ShotType.MEDIUM,
-                            angle = ShotAngle.EYE_LEVEL,
-                            minDurationMs = 3_000,
-                            maxDurationMs = 5_000,
-                            framing = FramingSpec(
-                                subjectFrameRatioMin = 0.2f,
-                                subjectFrameRatioMax = 0.5f,
-                                ruleOfThirds = true
-                            ),
-                            requirements = listOf(contextRequirement, "主体清晰、构图平衡")
-                        ),
-                        shot(
-                            projectId = projectId,
-                            sceneId = sceneId,
-                            order = 3,
-                            title = "特写",
-                            required = true,
-                            priority = 0.7f,
-                            type = ShotType.CLOSE_UP,
-                            angle = ShotAngle.EYE_LEVEL,
-                            minDurationMs = 2_000,
-                            maxDurationMs = 4_000,
-                            requirements = listOf(contextRequirement, "突出主要细节、对焦清晰")
-                        ),
-                        shot(
-                            projectId = projectId,
-                            sceneId = sceneId,
-                            order = 4,
-                            title = "环境细节 B-roll",
-                            required = false,
-                            priority = 0.4f,
-                            type = ShotType.DETAIL,
-                            angle = ShotAngle.EYE_LEVEL,
-                            minDurationMs = 1_500,
-                            maxDurationMs = 3_000,
-                            requirements = listOf("补充环境/氛围细节")
-                        )
-                    )
+                    shots = shots
                 )
             ),
             planVersion = 1,

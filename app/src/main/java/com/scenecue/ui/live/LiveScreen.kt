@@ -68,6 +68,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -125,11 +126,16 @@ import com.scenecue.domain.live.providerResultSourceLabel
 import com.scenecue.domain.model.CoverageReport
 import com.scenecue.domain.model.CoverageStatus
 import com.scenecue.domain.model.DirectorPhase
+import com.scenecue.domain.model.Project
+import com.scenecue.domain.model.ProjectSummary
+import com.scenecue.domain.model.Shot
 import com.scenecue.domain.model.ShotMediaType
 import com.scenecue.domain.model.Take
 import com.scenecue.platform.camera.CameraCaptureMode
 import com.scenecue.platform.camera.CameraControlState
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -430,7 +436,24 @@ fun LiveScreen(viewModel: LiveViewModel) {
                     showDetails = false
                     viewModel.clearProject()
                 },
-                onExport = viewModel::exportAcceptedTakes
+                onExport = viewModel::exportAcceptedTakes,
+                onAddReference = viewModel::addReferenceImage,
+                onRemoveReference = viewModel::removeReferenceImage,
+                onSingleShotModeChange = viewModel::onSingleShotModeChange,
+                onRefreshProjects = viewModel::refreshProjects,
+                onOpenProject = { projectId ->
+                    showDetails = false
+                    viewModel.openProject(projectId)
+                },
+                onRenameProject = viewModel::renameProject,
+                onDeleteProject = { projectId ->
+                    if (uiState.project?.id == projectId) showDetails = false
+                    viewModel.deleteProject(projectId)
+                },
+                onAddShot = viewModel::addShotToPlan,
+                onUpdateShot = viewModel::updateShotInPlan,
+                onDeleteShot = viewModel::deleteShotFromPlan,
+                onMoveShot = viewModel::moveShotInPlan
             )
         }
 
@@ -2536,9 +2559,21 @@ private fun DetailsSheet(
     onSwitchShot: (String) -> Unit,
     onToggleSimulation: () -> Unit,
     onClearProject: () -> Unit,
-    onExport: () -> Unit
+    onExport: () -> Unit,
+    onAddReference: (String) -> Unit,
+    onRemoveReference: (String) -> Unit,
+    onSingleShotModeChange: (Boolean) -> Unit,
+    onRefreshProjects: () -> Unit,
+    onOpenProject: (String) -> Unit,
+    onRenameProject: (String, String) -> Unit,
+    onDeleteProject: (String) -> Unit,
+    onAddShot: () -> Unit,
+    onUpdateShot: (String, String, String?, List<String>, Boolean) -> Unit,
+    onDeleteShot: (String) -> Unit,
+    onMoveShot: (String, Int) -> Unit
 ) {
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showProjects by remember { mutableStateOf(false) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -2592,6 +2627,19 @@ private fun DetailsSheet(
                             sourceLabel = uiState.planSourceLabel ?: "拍摄计划"
                         )
                         OutlinedButton(
+                            onClick = { showProjects = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("项目列表 / 切换项目")
+                        }
+                        PlanEditorCard(
+                            project = project,
+                            onAddShot = onAddShot,
+                            onUpdateShot = onUpdateShot,
+                            onDeleteShot = onDeleteShot,
+                            onMoveShot = onMoveShot
+                        )
+                        OutlinedButton(
                             onClick = onExport,
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -2639,7 +2687,10 @@ private fun DetailsSheet(
                     TaskCard(
                         uiState = uiState,
                         onTaskChange = onTaskChange,
-                        onGenerate = onGenerate
+                        onGenerate = onGenerate,
+                        onAddReference = onAddReference,
+                        onRemoveReference = onRemoveReference,
+                        onSingleShotModeChange = onSingleShotModeChange
                     )
                     Spacer(Modifier.height(16.dp))
                 }
@@ -2664,14 +2715,42 @@ private fun DetailsSheet(
             }
         )
     }
+    if (showProjects) {
+        ProjectListDialog(
+            projects = uiState.projects,
+            currentProjectId = uiState.project?.id,
+            onDismiss = { showProjects = false },
+            onRefresh = onRefreshProjects,
+            onOpen = onOpenProject,
+            onRename = onRenameProject,
+            onDelete = onDeleteProject
+        )
+    }
 }
 
 @Composable
 private fun TaskCard(
     uiState: LiveUiState,
     onTaskChange: (String) -> Unit,
-    onGenerate: () -> Unit
+    onGenerate: () -> Unit,
+    onAddReference: (String) -> Unit,
+    onRemoveReference: (String) -> Unit,
+    onSingleShotModeChange: (Boolean) -> Unit
 ) {
+    val context = LocalContext.current
+    val referencePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            onAddReference(uri.toString())
+        }
+    }
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -2693,6 +2772,55 @@ private fun TaskCard(
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 2
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(onClick = { referencePicker.launch(arrayOf("image/*")) }) {
+                    Text("添加参考图")
+                }
+                Text(
+                    text = if (uiState.referenceImages.isEmpty()) {
+                        "未添加参考图"
+                    } else {
+                        "已选 ${uiState.referenceImages.size} 张参考图"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            uiState.referenceImages.forEach { uri ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = uri.substringAfterLast('/').take(32).ifBlank { uri.take(32) },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { onRemoveReference(uri) }) {
+                        Text("移除", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Switch(
+                    checked = uiState.singleShotMode,
+                    onCheckedChange = onSingleShotModeChange
+                )
+                Text(
+                    text = "单镜头直拍（只生成 1 个镜头）",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -2724,6 +2852,294 @@ private fun TaskCard(
         }
     }
 }
+
+@Composable
+private fun PlanEditorCard(
+    project: Project,
+    onAddShot: () -> Unit,
+    onUpdateShot: (String, String, String?, List<String>, Boolean) -> Unit,
+    onDeleteShot: (String) -> Unit,
+    onMoveShot: (String, Int) -> Unit
+) {
+    var editingShot by remember { mutableStateOf<Shot?>(null) }
+    val totalShots = project.scenes.sumOf { it.shots.size }
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "镜头清单编辑",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "增删改/调序会自动递增 planVersion；旧 Take 仍保留但不再自动匹配新镜头。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            project.scenes.sortedBy { it.order }.forEach { scene ->
+                if (project.scenes.size > 1) {
+                    Text(
+                        text = "场景 ${scene.order} · ${scene.title}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                val shots = scene.shots.sortedBy { it.order }
+                shots.forEachIndexed { index, shot ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${shot.order}. ${shot.title}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${shot.shotType.name} · ${shot.angle.name} · ${if (shot.required) "必需" else "可选"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        TextButton(
+                            onClick = { editingShot = shot },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) { Text("改", style = MaterialTheme.typography.labelMedium) }
+                        TextButton(
+                            onClick = { onMoveShot(shot.id, -1) },
+                            enabled = index > 0,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) { Text("↑", style = MaterialTheme.typography.labelMedium) }
+                        TextButton(
+                            onClick = { onMoveShot(shot.id, 1) },
+                            enabled = index < shots.lastIndex,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) { Text("↓", style = MaterialTheme.typography.labelMedium) }
+                        TextButton(
+                            onClick = { onDeleteShot(shot.id) },
+                            enabled = totalShots > 1,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                        ) { Text("删", style = MaterialTheme.typography.labelMedium) }
+                    }
+                }
+            }
+            OutlinedButton(
+                onClick = onAddShot,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("＋ 添加镜头")
+            }
+        }
+    }
+    editingShot?.let { shot ->
+        ShotEditorDialog(
+            shot = shot,
+            onDismiss = { editingShot = null },
+            onSave = { title, purpose, requirements, required ->
+                editingShot = null
+                onUpdateShot(shot.id, title, purpose, requirements, required)
+            }
+        )
+    }
+}
+
+@Composable
+private fun ShotEditorDialog(
+    shot: Shot,
+    onDismiss: () -> Unit,
+    onSave: (String, String?, List<String>, Boolean) -> Unit
+) {
+    var title by remember(shot.id) { mutableStateOf(shot.title) }
+    var purpose by remember(shot.id) { mutableStateOf(shot.purpose.orEmpty()) }
+    var requirementsText by remember(shot.id) { mutableStateOf(shot.requirements.joinToString("\n")) }
+    var required by remember(shot.id) { mutableStateOf(shot.required) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("编辑镜头") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("镜头标题") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = purpose,
+                    onValueChange = { purpose = it },
+                    label = { Text("镜头目的（可空）") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = requirementsText,
+                    onValueChange = { requirementsText = it },
+                    label = { Text("拍摄要求（每行一条）") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Switch(checked = required, onCheckedChange = { required = it })
+                    Spacer(Modifier.width(8.dp))
+                    Text("必需镜头")
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onSave(
+                        title,
+                        purpose.trim().takeIf { it.isNotEmpty() },
+                        requirementsText.lines().map { it.trim() }.filter { it.isNotEmpty() },
+                        required
+                    )
+                }
+            ) { Text("保存") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun ProjectListDialog(
+    projects: List<ProjectSummary>,
+    currentProjectId: String?,
+    onDismiss: () -> Unit,
+    onRefresh: () -> Unit,
+    onOpen: (String) -> Unit,
+    onRename: (String, String) -> Unit,
+    onDelete: (String) -> Unit
+) {
+    var renameTarget by remember { mutableStateOf<ProjectSummary?>(null) }
+    var renameText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<ProjectSummary?>(null) }
+    LaunchedEffect(Unit) { onRefresh() }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("项目列表") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (projects.isEmpty()) {
+                    Text(
+                        text = "暂无已保存项目",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+                projects.forEach { project ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = project.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "v${project.planVersion} · 必需 ${project.requiredShotCount}/${project.shotCount} · " +
+                                    formatProjectTime(project.updatedAt) +
+                                    if (project.id == currentProjectId) " · 当前" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (project.id != currentProjectId) {
+                                    TextButton(onClick = { onOpen(project.id) }) { Text("切换") }
+                                }
+                                TextButton(
+                                    onClick = {
+                                        renameTarget = project
+                                        renameText = project.title
+                                    }
+                                ) { Text("重命名") }
+                                TextButton(onClick = { deleteTarget = project }) { Text("删除") }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
+    renameTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("重命名项目") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text("项目名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val text = renameText.trim()
+                        renameTarget = null
+                        if (text.isNotEmpty()) onRename(target.id, text)
+                    }
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+            }
+        )
+    }
+    deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除项目？") },
+            text = { Text("将删除「${target.title}」的计划、Take 与素材文件，无法恢复。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        deleteTarget = null
+                        onDelete(target.id)
+                    }
+                ) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+            }
+        )
+    }
+}
+
+private fun formatProjectTime(timestampMs: Long): String =
+    SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(timestampMs))
 
 @Composable
 private fun PlanCard(

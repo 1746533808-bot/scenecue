@@ -6,6 +6,7 @@ import com.scenecue.domain.engine.DirectorState
 import com.scenecue.domain.live.LiveFrame
 import com.scenecue.domain.model.CoverageReport
 import com.scenecue.domain.model.Project
+import com.scenecue.domain.model.ProjectSummary
 import com.scenecue.domain.interaction.InputInteraction
 import com.scenecue.domain.perception.LocalFrameMetrics
 import com.scenecue.domain.composition.CompositionResult
@@ -64,7 +65,10 @@ data class LiveUiState(
     val subjects2D: List<ObservedSubject2D> = emptyList(),
     val composition: CompositionResult? = null,
     val imuAttitude: ImuAttitude? = null,
-    val selectedSubjectId: String? = null
+    val selectedSubjectId: String? = null,
+    val projects: List<ProjectSummary> = emptyList(),
+    val referenceImages: List<String> = emptyList(),
+    val singleShotMode: Boolean = false
 )
 
 fun Project.toShotItems(): List<ShotItem> =

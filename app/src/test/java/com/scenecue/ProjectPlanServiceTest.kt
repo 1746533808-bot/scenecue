@@ -68,6 +68,21 @@ class ProjectPlanServiceTest {
     }
 
     @Test
+    fun singleShotModeProducesOnlyOneRequiredShot() = runBlocking {
+        val project = service.createPlan(
+            CreativeIntent(
+                text = "拍一张桌上的咖啡",
+                projectType = "SINGLE_SHOT",
+                targetDurationSec = 10
+            )
+        )
+        val shots = project.scenes.single().shots
+        assertEquals(1, shots.size)
+        assertTrue(shots.single().required)
+        assertEquals(com.scenecue.domain.model.ShotType.MEDIUM, shots.single().shotType)
+    }
+
+    @Test
     fun fallbackNeverInfersStageOrSingerFromKeywords() = runBlocking {
         val project = service.createPlan(CreativeIntent(text = "校园演出短片"))
 

@@ -50,6 +50,23 @@
 - 新增 `domain/composition/CompositionEvaluator`：基于 `ObservedSubject2D` + `ImuAttitude` 的纯 Kotlin 2D 构图规则（主体比例、头顶空间、居中/三分、水平倾斜），已单测；供 2D 回退与 AR 到位后细调使用。
 - 新增 `domain/export/ProjectExportManifest` + `platform/export/ProjectExporter`：已接受 Take 导出到 `exports/<projectId>-<timestamp>/`（`media/` + `manifest.json` + `manifest.md`）并通过 MediaStore 写入系统相册（Android 10+）；`计划/详情` 增加“导出已接受素材（相册 + 素材包）”按钮与结果提示。
 
+### 1.7 计划编辑与多项目管理（本轮完成）
+- 新增 `domain/plan/PlanEditor` 纯 Kotlin 编辑内核：项目元信息更新、镜头编辑（标题/目的/要求/必需）、添加镜头（插入到当前镜头后）、删除镜头（保留至少 1 个镜头）、上下移动镜头、项目重命名；除重命名外所有镜头编辑都会递增 `planVersion` 并刷新 `updatedAt`，镜头顺序自动重排。
+- `ProjectStore` 新增 `listProjects()`，`JsonProjectStore` 读取每个项目最新 `plan.vN.json`，按 `updatedAt` 倒序返回；新增 `ProjectSummary`（标题/简介/版本/状态/更新时间/镜头数/必需镜头数）。
+- `LiveViewModel` 新增：
+  - 镜头编辑 `updateShotInPlan / addShotToPlan / deleteShotFromPlan / moveShotInPlan`：保存新快照、重新绑定 DirectorEngine/Coverage、重启 Live 分析并刷新项目列表；
+  - `openProject(projectId)`：切换项目（重置会话/缓存/主体选择，载入目标项目/Takes/Overrides，绑定并启动分析）；
+  - `renameProject`、`deleteProject`（当前项目删除时清空并回到新拍摄界面）；
+  - `refreshProjects`、`addReferenceImage/removeReferenceImage`、`onSingleShotModeChange`；
+  - 生成计划时把参考图 URI 列表与 `SINGLE_SHOT`（单镜头直拍）传给 `CreativeIntent`；LLM prompt 增加“只规划 1 个 Shot”，模板兜底也支持单镜头。
+- `计划/详情` UI 新增：
+  - “项目列表 / 切换项目”按钮 → 项目列表对话框（显示版本、必需/总镜头数、更新时间、当前标记；支持切换、重命名、删除）；
+  - “镜头清单编辑”卡片：逐镜头显示标题、景别/角度/必需属性，支持改（弹窗编辑标题/目的/要求/必需）、上移/下移、删除、添加镜头；
+  - 任务卡片新增参考图选择（系统文件选择器，持久化 URI 权限；可移除/显示数量）与“单镜头直拍”开关。
+- 单测：`PlanEditorTest` 4 项、`JsonProjectStoreTest.listProjects` 1 项、`ProjectPlanServiceTest.singleShotMode` 1 项；全量 **129 tests, 0 failed / 2 skipped**。
+- 真机（PLV110）：打开项目列表可见 3 个项目并成功切换项目；在旧项目上执行“添加镜头”后 `planVersion 1 → 2`、必需镜头 `3/4 → 4/5`、新镜头出现在列表中；随后切换回用户项目 `操场全景建立镜头`，CameraX/分析链路正常、无 FATAL。
+- 说明：参考图当前仅选择并传入计划 prompt（作为 URI 列表），尚未把参考图内容送入 VLM/LLM 多模态输入；标记为后续增强。
+
 ### 1.6 2D 感知与构图提示接入 CameraX 主拍摄链路（本轮完成）
 - `CameraXController` 的分析帧间隔从 1000ms 调整为 300ms，本地感知约 3.3fps 运行；`LiveAnalysisCoordinator` 仍保持 1s 请求节流，不增加 VLM 调用成本。
 - `LiveViewModel` 持有 `MlKitSubjectDetector` 与 `ImuSensorController`，在每帧回调中异步启动 ML Kit Pose 检测（单飞行，失败/无人物不影响 VLM 与相机）；`ObservedSubject2D` + `ImuAttitude` 输入 `CompositionEvaluator`，结果写入 `LiveUiState.subjects2D/composition/imuAttitude/selectedSubjectId`。
@@ -64,12 +81,12 @@
 - 跟踪：`tracking=TRACKING/NONE`；内参 `fx=438.7 fy=439.0 cx=319.7 cy=240.2`；640×480 YUV420 相机帧可转 JPEG。
 - 深度：`depth16=160x90 format=48` 有数据，重采样后 640×480；rawConfidence 160×90 → 640×480 Y8。
 - 24 秒观测数据包：`frames=47, depth=39, keyframes=41, truncated=false`，adb pull 112 文件约 34.5MB；验证 `tracking=TRACKING` 39 帧、深度值约 3501mm、置信度最大 93、keyframe `FF D8 FF E0` 合法 JPEG。
-- 单测：**123 tests, 0 failed / 2 skipped**（121 常规 + 2 opt-in skipped）。
+- 单测：**129 tests, 0 failed / 2 skipped**（127 常规 + 2 opt-in skipped）。
 
 ## 2. 第一部分尚未完成项（下一步）
 
 1. **2D 构图真机人物入镜确认**：主链路已接入，但当前真机镜头无人物，`CompositionHintChip` 的实际人物框/构图提示显示还需用人物入镜复测一次。
-2. **计划编辑与多项目管理**：参考图输入、单镜头直拍、镜头增删改/调序与 `planVersion` 递增、多项目列表/切换/重命名/删除未实现。
+2. **计划编辑与多项目管理增强**：镜头编辑/增删/调序、单镜头直拍、参考图选择、多项目列表/切换/重命名/删除已实现；参考图内容尚未进入多模态模型输入（当前仅 URI 传入 prompt）。
 3. **3 分钟连续稳定性与录像并发复核**：CameraX + 真实 DeepSeek 连续运行 ≥3 分钟、超时/降频保护未做；本轮只做了 ARCore 5 秒录制与观测验证。
 4. **真实 ASR**：`SpeechInput` 仍为 `UnavailableSpeechInput`；当前 PLV110 无系统 RecognitionService，需接云端/离线 ASR + VAD。
 5. **SpatialGuidanceState 端到端注入**：契约与 `NoOpSpatialEngine` 已挂载，但 HUD 尚未消费 `guidanceState`，`SCOUTING → POSITIONING(AR_3D) → READY_TO_CAPTURE` 空间状态流转未接。

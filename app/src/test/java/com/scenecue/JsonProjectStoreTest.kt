@@ -123,6 +123,27 @@ class JsonProjectStoreTest {
     }
 
     @Test
+    fun listProjectsReturnsEachProjectSortedByUpdatedAt() = runBlocking {
+        val store = newStore()
+        val first = TestFixtures.project().copy(
+            id = "project-older",
+            title = "旧项目",
+            updatedAt = 100L
+        )
+        val second = TestFixtures.project().copy(
+            id = "project-newer",
+            title = "新项目",
+            updatedAt = 200L
+        )
+        store.saveSnapshot(first)
+        store.saveSnapshot(second)
+
+        val all = store.listProjects()
+        assertEquals(listOf("project-newer", "project-older"), all.map { it.id })
+        assertEquals("新项目", all.first().title)
+    }
+
+    @Test
     fun corruptedSnapshotFailsLoudly() {
         val root = tempFolder.newFolder()
         val store = JsonProjectStore(root)

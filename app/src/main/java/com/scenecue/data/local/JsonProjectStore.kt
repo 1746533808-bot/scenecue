@@ -46,6 +46,18 @@ class JsonProjectStore(rootDir: File) : ProjectStore {
         }
     }
 
+    override suspend fun listProjects(): List<Project> = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            if (!projectsRoot.isDirectory) return@withLock emptyList()
+            projectsRoot.listFiles { file -> file.isDirectory }?.mapNotNull { dir ->
+                val latestSnapshot = dir.listFiles { file ->
+                    file.isFile && PLAN_FILE_PATTERN.matches(file.name)
+                }?.maxByOrNull { versionOf(it.name) } ?: return@mapNotNull null
+                runCatching { decodeProject(latestSnapshot) }.getOrNull()
+            }?.sortedByDescending { maxOf(it.updatedAt, 0L) } ?: emptyList()
+        }
+    }
+
     override suspend fun loadLatestProject(): Project? = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (!projectsRoot.isDirectory) return@withLock null

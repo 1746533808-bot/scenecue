@@ -319,6 +319,9 @@ class SceneCuePlanService(
         appendLine("用户拍摄需求（task/brief）：${intent.text.trim()}")
         appendLine("目标时长（秒）：${intent.targetDurationSec ?: 30}")
         intent.projectType?.takeIf { it.isNotBlank() }?.let { appendLine("项目类型：$it") }
+        if (intent.projectType == "SINGLE_SHOT") {
+            appendLine("用户要求单镜头直拍：只规划 1 个 Shot（required=true），不要生成其他镜头。")
+        }
         if (intent.references.isNotEmpty()) {
             appendLine("参考素材说明：${intent.references.joinToString("；")}")
         }

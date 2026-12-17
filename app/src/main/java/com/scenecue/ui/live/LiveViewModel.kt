@@ -35,12 +35,14 @@ import com.scenecue.domain.model.CoverageReport
 import com.scenecue.domain.model.CreativeIntent
 import com.scenecue.domain.model.DirectorPhase
 import com.scenecue.domain.model.Project
+import com.scenecue.domain.model.toSummary
 import com.scenecue.domain.model.ShotMediaType
 import com.scenecue.domain.model.ShotOverride
 import com.scenecue.domain.model.Take
 import com.scenecue.domain.model.TakeStatus
 import com.scenecue.domain.composition.CompositionEvaluator
 import com.scenecue.domain.perception.LocalFrameMetrics
+import com.scenecue.domain.plan.PlanEditor
 import com.scenecue.domain.plan.PlanSource
 import com.scenecue.platform.perception.MlKitSubjectDetector
 import com.scenecue.platform.sensor.ImuSensorController
@@ -133,6 +135,246 @@ class LiveViewModel(
         }
         viewModelScope.launch {
             restoreLatestProjectIfAny()
+            refreshProjectsInternal()
+        }
+    }
+
+    fun refreshProjects() {
+        viewModelScope.launch { refreshProjectsInternal() }
+    }
+
+    private suspend fun refreshProjectsInternal() {
+        val list = runCatching {
+            withContext(Dispatchers.IO) { store.listProjects() }
+        }.getOrDefault(emptyList()).map { it.toSummary() }
+        _ui.update { it.copy(projects = list) }
+    }
+
+    fun onSingleShotModeChange(enabled: Boolean) {
+        _ui.update { it.copy(singleShotMode = enabled) }
+    }
+
+    fun addReferenceImage(uri: String) {
+        if (uri.isBlank()) return
+        _ui.update {
+            if (uri in it.referenceImages) it
+            else it.copy(referenceImages = it.referenceImages + uri)
+        }
+    }
+
+    fun removeReferenceImage(uri: String) {
+        _ui.update { it.copy(referenceImages = it.referenceImages - uri) }
+    }
+
+    fun updateShotInPlan(
+        shotId: String,
+        title: String,
+        purpose: String?,
+        requirements: List<String>,
+        required: Boolean
+    ) {
+        applyProjectEdit { project ->
+            PlanEditor.updateShot(project, shotId, title, purpose, requirements, required)
+        }
+    }
+
+    fun addShotToPlan() {
+        val current = _ui.value
+        val project = current.project ?: return
+        val sceneId = engine.state.value.sceneId ?: project.scenes.firstOrNull()?.id
+        val afterShotId = engine.state.value.shotId
+        applyProjectEdit { PlanEditor.addShot(it, sceneId, afterShotId) }
+    }
+
+    fun deleteShotFromPlan(shotId: String) {
+        applyProjectEdit { PlanEditor.deleteShot(it, shotId) }
+    }
+
+    fun moveShotInPlan(shotId: String, delta: Int) {
+        applyProjectEdit { PlanEditor.moveShot(it, shotId, delta) }
+    }
+
+    private fun applyProjectEdit(transform: (Project) -> Project) {
+        val current = _ui.value.project ?: return
+        val updated = transform(current)
+        if (updated == current) return
+        viewModelScope.launch {
+            applyEditedProject(updated, "已更新计划（planVersion=${updated.planVersion}）")
+        }
+    }
+
+    private suspend fun applyEditedProject(updated: Project, message: String) {
+        try {
+            if (_ui.value.captureRecording) {
+                container.cameraController.stopRecording()
+            }
+            closeSession()
+            withContext(Dispatchers.IO) { store.saveSnapshot(updated) }
+            val takes = _ui.value.takes
+            val coverage = computeCoverage(updated, takes)
+            engine.bindPlan(updated)
+            engine.bindCoverage(coverage)
+            engine.startLive()
+            val items = updated.toShotItems()
+            val missing = coverage.missingRequiredShotIds.firstOrNull()
+            if (missing != null && engine.state.value.shotId != missing) {
+                engine.switchLiveShot(missing)
+            }
+            val currentShot = items.firstOrNull { it.shot.id == engine.state.value.shotId }
+                ?: items.firstOrNull()
+            _ui.update {
+                it.copy(
+                    project = updated,
+                    shots = items,
+                    currentShot = currentShot,
+                    takes = takes,
+                    coverage = coverage,
+                    taskText = updated.brief,
+                    planSourceLabel = "已编辑计划",
+                    reviewTake = null,
+                    reviewVideoPath = null,
+                    captureRecording = false,
+                    recordingStartedAtMs = null,
+                    captureError = null,
+                    previewFrame = null,
+                    localMetrics = null,
+                    liveRunning = false,
+                    errorMessage = null,
+                    statusMessage = message
+                )
+            }
+            startAnalysis()
+            refreshProjectsInternal()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            _ui.update {
+                it.copy(errorMessage = "更新计划失败：${e.message ?: e::class.java.simpleName}")
+            }
+        }
+    }
+
+    fun openProject(projectId: String) {
+        if (_ui.value.project?.id == projectId) return
+        viewModelScope.launch {
+            try {
+                if (_ui.value.captureRecording) {
+                    container.cameraController.stopRecording()
+                }
+                if (_ui.value.interaction.state != InputInteractionState.COLLAPSED) {
+                    collapseInput()
+                }
+                playbackToken += 1
+                cancelVoiceSimulation()
+                cancelDialogueWork()
+                container.voiceOutput.stop()
+                closeSession()
+                frameCache.clear()
+                dialogueHistory.clear()
+                metricsExtractor.reset()
+                selectedSubjectId = null
+                val project = withContext(Dispatchers.IO) { store.load(projectId) }
+                    ?: run {
+                        _ui.update { it.copy(errorMessage = "项目不存在：$projectId") }
+                        return@launch
+                    }
+                val takes = withContext(Dispatchers.IO) { store.loadTakes(projectId) }
+                overrides = withContext(Dispatchers.IO) { store.loadShotOverrides(projectId) }
+                val touched = PlanEditor.touch(project)
+                withContext(Dispatchers.IO) { store.saveSnapshot(touched) }
+                val coverage = computeCoverage(touched, takes)
+                engine.reset()
+                engine.bindPlan(touched)
+                engine.bindCoverage(coverage)
+                engine.startLive()
+                val items = touched.toShotItems()
+                val missing = coverage.missingRequiredShotIds.firstOrNull()
+                if (missing != null && engine.state.value.shotId != missing) {
+                    engine.switchLiveShot(missing)
+                }
+                val currentShot = items.firstOrNull { it.shot.id == engine.state.value.shotId }
+                    ?: items.firstOrNull()
+                _ui.update {
+                    it.copy(
+                        project = touched,
+                        shots = items,
+                        currentShot = currentShot,
+                        taskText = touched.brief,
+                        takes = takes,
+                        coverage = coverage,
+                        planSourceLabel = "已切换项目",
+                        liveRunning = false,
+                        previewFrame = null,
+                        localMetrics = null,
+                        reviewTake = null,
+                        reviewVideoPath = null,
+                        captureRecording = false,
+                        recordingStartedAtMs = null,
+                        captureError = null,
+                        exportMessage = null,
+                        subjects2D = emptyList(),
+                        composition = null,
+                        selectedSubjectId = null,
+                        errorMessage = null,
+                        statusMessage = "已切换到「${touched.title}」"
+                    )
+                }
+                startAnalysis()
+                refreshProjectsInternal()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(errorMessage = "切换项目失败：${e.message ?: e::class.java.simpleName}")
+                }
+            }
+        }
+    }
+
+    fun renameProject(projectId: String, newTitle: String) {
+        val title = newTitle.trim()
+        if (title.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val loaded = withContext(Dispatchers.IO) { store.load(projectId) } ?: return@launch
+                val renamed = PlanEditor.renameProject(loaded, title)
+                if (renamed == loaded) return@launch
+                withContext(Dispatchers.IO) { store.saveSnapshot(renamed) }
+                if (_ui.value.project?.id == projectId) {
+                    _ui.update {
+                        it.copy(
+                            project = renamed,
+                            statusMessage = "已重命名为「${renamed.title}」"
+                        )
+                    }
+                }
+                refreshProjectsInternal()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(errorMessage = "重命名失败：${e.message ?: e::class.java.simpleName}")
+                }
+            }
+        }
+    }
+
+    fun deleteProject(projectId: String) {
+        viewModelScope.launch {
+            if (_ui.value.project?.id == projectId) {
+                clearProject()
+                delay(200L)
+                refreshProjectsInternal()
+                return@launch
+            }
+            runCatching {
+                withContext(Dispatchers.IO) { store.deleteProject(projectId) }
+            }.onFailure { error ->
+                _ui.update {
+                    it.copy(errorMessage = "删除项目失败：${error.message ?: error::class.java.simpleName}")
+                }
+            }
+            refreshProjectsInternal()
         }
     }
 
@@ -363,7 +605,12 @@ class LiveViewModel(
             try {
                 val outcome = withContext(Dispatchers.IO) {
                     planService.createPlanOutcome(
-                        CreativeIntent(text = text, targetDurationSec = 30)
+                        CreativeIntent(
+                            text = text,
+                            projectType = if (_ui.value.singleShotMode) "SINGLE_SHOT" else null,
+                            targetDurationSec = 30,
+                            references = _ui.value.referenceImages
+                        )
                     )
                 }
                 val project = outcome.project
