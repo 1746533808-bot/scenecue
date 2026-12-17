@@ -105,7 +105,9 @@
 - **ARCore 真机数据填充与验证**：
   - `ArCoreObservationMapper` 采集 RGB 图像 timestamp、cropRect 归一化、`arcore-cpu-640x480-raw` lensProfileId；采集 depth/confidence 各自 `Image.timestamp`；计算深度有效像素比例、置信度均值/高置信比例（>=128）；输出 `DepthAlignmentMetadata` 与 `SpatialObservationQuality`；
   - 探针报告新增 `metadata=` 行：真机实测（新开会话并缓慢移动相机）`rgbTs=depthTs=confTs`、`deltaMs=0.00`、`depthToRgbAligned=true`、`timestampsAligned=true`、`valid=1.00`，置信度随指向纹理/光线变化从 `confMean=0.01` 上升到 `confMean=0.35 / confHigh=0.31`；`calib=arcore-pinhole-cv-v1`。
-  - **真实异常样本**：另一次长时间会话中观测到 RGB 时间戳持续前进而 depth/confidence 时间戳停滞（`deltaMs` 累积到约 79s），新字段正确标记 `timestampsAligned=false`；重新开启会话并移动相机后恢复 `deltaMs=0.00`，验证了“会话/帧质量必须单独评估、不能仅凭 AR_DEPTH 能力直接规划”；暗场帧也可出现 `valid=0.00 confMean=0.00`，同样被 quality 捕获；
+  - **真实异常样本**：另一次长时间会话中观测到 RGB 时间戳持续前进而 depth/confidence 时间戳停滞（`deltaMs` 累积到约 79s），新字段正确标记 `timestampsAligned=false`；重新开启会话并移动相机后恢复 `deltaMs=0.00`，验证了“会话/帧质量必须单独评估、不能仅凭 AR_DEPTH 能力直接规划”；暗场帧也可出现 `valid=0.00 confMean=0.00`，同样被 quality 捕获；后续平面测试会话中还出现一次 `deltaMs=199.99ms / timestampsAligned=false`，同样被逐帧质量记录捕获；
+- **ARCore 平面检测真机验证**：
+  - 在纹理明显的地面/桌面场景缓慢横扫后，新会话报告 `planes=total=2 tracking=2`，离线数据包 `frames.jsonl` 的 `planes` 字段同步输出 2 个平面且生成 depth 文件（110.bin 等）；确认平面输出链路可用。
   - 离线观测包 `frames.jsonl` 已写入 `sessionState/calibration/rgb/depthAlignment/quality`，并保持 depth/confidence/keyframe 文件导出；`ObservationDumpRecorder` 使用不可变副本读取。
 - **参考图多模态输入**：
   - 新增 `platform/media/ReferenceImageLoader`：通过 ContentResolver 读取用户选择的参考图，最长边缩放到 768px、JPEG 75 重编码（失败返回 null）；
@@ -121,9 +123,8 @@
 3. **真实 ASR**：`SpeechInput` 仍为 `UnavailableSpeechInput`；当前 PLV110 无系统 RecognitionService，需接云端/离线 ASR + VAD。
 4. **真实 SpatialEngine 与 VirtualPreviewPacket 联调**：第一部分契约（含元数据/不可变封装/质量分层）、NoOp 注入、AR_3D 状态流转与 HUD 消费已就绪；等待第二部分 `:spatial-core` 算法与 `:spatial-viz` 渲染输出后替换 NoOp 并联调 `applySemanticRanking`。
 5. **BackendProvider 与密钥安全**：当前仍为 debug 直连 API Key，正式交付前替换为后端短期凭证并移除 release 直连路径。
-6. **AR 平面列表验证**：当前测试场景 `planes total=0`，需在纹理/地面更明显的场景验证平面输出进入 `planes` 与离线数据包。
-7. **`:spatial-core` 模块抽离**：契约目前位于 `:app` 纯 Kotlin 包，后续按 M0 抽独立模块。
-8. **AR 视频录制音频权限/异常边界**：已验证视频+音频 mux 成功；需补测拒绝音频权限、短录制（<1s）、mux 失败回退视频-only 的边界场景。
+6. **`:spatial-core` 模块抽离**：契约目前位于 `:app` 纯 Kotlin 包，后续按 M0 抽独立模块。
+7. **AR 视频录制音频权限/异常边界**：已验证视频+音频 mux 成功；需补测拒绝音频权限、短录制（<1s）、mux 失败回退视频-only 的边界场景。
 
 ## 3. 复现命令
 
