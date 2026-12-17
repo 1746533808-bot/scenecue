@@ -125,6 +125,26 @@ class LiveViewModel(
         }
     }
 
+    fun exportAcceptedTakes() {
+        val project = _ui.value.project ?: return
+        val takes = _ui.value.takes
+        viewModelScope.launch {
+            _ui.update { it.copy(exportMessage = "正在导出已接受素材…") }
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    container.projectExporter.export(project, takes)
+                }
+                _ui.update { it.copy(exportMessage = result.summary()) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(exportMessage = "导出失败：${e.message ?: e::class.java.simpleName}")
+                }
+            }
+        }
+    }
+
     fun setCaptureMode(mode: CameraCaptureMode) {
         val current = _ui.value
         if (current.captureRecording || current.cameraControls.photoCapturing) return

@@ -21,6 +21,9 @@ import com.scenecue.domain.voice.SpeechInput
 import com.scenecue.domain.voice.UnavailableSpeechInput
 import com.scenecue.domain.voice.VoiceOutput
 import com.scenecue.platform.camera.CameraXController
+import com.scenecue.platform.export.ProjectExporter
+import com.scenecue.spatial.contract.NoOpSpatialEngine
+import com.scenecue.spatial.contract.SpatialEngine
 import com.scenecue.platform.voice.AndroidTtsVoiceOutput
 import kotlinx.coroutines.CoroutineScope
 import okhttp3.OkHttpClient
@@ -42,6 +45,8 @@ class AppContainer(context: Context) {
     val voiceOutput: VoiceOutput = AndroidTtsVoiceOutput(appContext)
     val speechInput: SpeechInput = UnavailableSpeechInput
     val cameraController: CameraXController = CameraXController(appContext)
+    val spatialEngine: SpatialEngine = NoOpSpatialEngine()
+    val projectExporter: ProjectExporter = ProjectExporter(appContext)
 
     fun createLiveProvider(settings: LiveSettings): LiveAnalysisProvider =
         if (settings.isMockEffective) {

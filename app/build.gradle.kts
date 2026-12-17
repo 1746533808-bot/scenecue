@@ -68,6 +68,10 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 
+    val arCoreVersion = "1.45.0"
+    implementation("com.google.ar:core:$arCoreVersion")
+    implementation("com.google.mlkit:pose-detection:18.0.0-beta5")
+
     val cameraXVersion = "1.3.4"
     implementation("androidx.camera:camera-core:$cameraXVersion")
     implementation("androidx.camera:camera-camera2:$cameraXVersion")

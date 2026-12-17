@@ -56,7 +56,8 @@ data class LiveUiState(
     val apiTesting: Boolean = false,
     val apiTestMessage: String? = null,
     val planSourceLabel: String? = null,
-    val cameraControls: CameraControlState = CameraControlState()
+    val cameraControls: CameraControlState = CameraControlState(),
+    val exportMessage: String? = null
 )
 
 fun Project.toShotItems(): List<ShotItem> =

@@ -131,8 +131,9 @@ Debug APK 输出：`app/build/outputs/apk/debug/app-debug.apk`
 
 ## 验证记录（2026-12-16）
 
-- `:app:testDebugUnitTest`：111 个测试，0 failed / 2 skipped（跳过的是默认门禁的 `RealApiSmokeTest` 与 `RealPlanSmokeTest`）
-  - 常规 109 个全部通过：基础/存储 42 个（Schema 5 / Coverage 10 / JsonProjectStore 8 / PhaseReducer 14 / ProjectPlanService 5）+ G1/G1.1 40 个（LiveAnalysis 9 / Coordinator 8 / LiveDirector 12 / OpenAiProvider 8 / ProviderLabels 3）+ G1.2 本地感知 6 个（LocalFrameAnalyzer 6）+ G1.3 对话 9 个（DialogueIntentRouter 3 / MockDialogueProvider 3 / OpenAiCompatibleDialogueProvider 3）+ 底部双入口交互状态机 8 个（InputInteractionReducer 8）+ AI 计划生成 4 个（SceneCuePlanService 4）
+- `:app:testDebugUnitTest`：123 个测试，0 failed / 2 skipped（跳过的是默认门禁的 `RealApiSmokeTest` 与 `RealPlanSmokeTest`）
+  - 常规 121 个全部通过：在原有 109 个基础上新增 ARCore 坐标/深度重采样 3 个、契约/NoOp/离线观测包 2 个、2D 构图规则 4 个、素材导出清单 1 个、2D 主体跟踪 2 个
+- 第一部分（平台适配、数据采集与产品闭环）进展与真机验证详见 `docs/SceneCue_PART1_PROGRESS.md`：已引入 ARCore 1.45.0 依赖与 optional 元数据、`ArCoreCapabilityProbe`/`ArCoreSessionController`/`ArCoreObservationMapper`/`ObservationDumpRecorder`/`ImuSensorController`/`MlKitSubjectDetector`，并在 PLV110 上验证 `AR_DEPTH`、真实位姿/内参/深度/置信度/JPEG 关键帧、离线观测数据包与 ARCore 内置视频 + 音频 mux 录制（5.183s，含视频+音频）；契约与 `NoOpSpatialEngine` 已挂载，`计划/详情` 已加入已接受素材导出入口。
   - 真实 API 冒烟（`SCENECUE_RUN_REAL_API_SMOKE=1` 单独执行）：通过，`deepseek-flash` @ `api.deepseek.com`，约 8988 ms，返回并解析为 `analysisStatus=PARTIAL`、`goalMatch=PARTIAL`、`decision=RETRY`；脱敏记录见 `app/build/reports/live_api_smoke.txt`
 - `:app:assembleDebug`：成功
 - APK：`app/build/outputs/apk/debug/app-debug.apk`（约 10.2 MB，含合成测试视频）

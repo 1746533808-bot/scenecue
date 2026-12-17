@@ -1,6 +1,7 @@
 package com.scenecue.ui.live
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.BitmapFactory
@@ -108,6 +109,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scenecue.BuildConfig
+import com.scenecue.ar.ArProbeActivity
 import com.scenecue.domain.dialogue.DialogueRole
 import com.scenecue.domain.engine.DirectingMode
 import com.scenecue.domain.engine.DirectorState
@@ -425,7 +427,8 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 onClearProject = {
                     showDetails = false
                     viewModel.clearProject()
-                }
+                },
+                onExport = viewModel::exportAcceptedTakes
             )
         }
 
@@ -439,7 +442,11 @@ fun LiveScreen(viewModel: LiveViewModel) {
             onDismiss = viewModel::closeSettings,
             onSave = viewModel::saveSettings,
             onTest = viewModel::testApiConnection,
-            onClearKey = viewModel::clearApiKey
+            onClearKey = viewModel::clearApiKey,
+            onOpenArProbe = {
+                viewModel.closeSettings()
+                context.startActivity(Intent(context, ArProbeActivity::class.java))
+            }
         )
     }
 }
@@ -2477,7 +2484,8 @@ private fun DetailsSheet(
     onGenerate: () -> Unit,
     onSwitchShot: (String) -> Unit,
     onToggleSimulation: () -> Unit,
-    onClearProject: () -> Unit
+    onClearProject: () -> Unit,
+    onExport: () -> Unit
 ) {
     var showClearConfirm by remember { mutableStateOf(false) }
     Box(
@@ -2532,6 +2540,19 @@ private fun DetailsSheet(
                             runtimeMode = uiState.director.runtimeMode.name,
                             sourceLabel = uiState.planSourceLabel ?: "拍摄计划"
                         )
+                        OutlinedButton(
+                            onClick = onExport,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("导出已接受素材（相册 + 素材包）")
+                        }
+                        uiState.exportMessage?.let { message ->
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         OutlinedButton(
                             onClick = { showClearConfirm = true },
                             modifier = Modifier.fillMaxWidth()

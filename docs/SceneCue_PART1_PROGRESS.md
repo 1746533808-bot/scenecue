@@ -1,0 +1,83 @@
+# SceneCue 第一部分（平台适配、数据采集与产品闭环）实现进度
+
+**日期：** 2026-12-17  
+**依据：** `SceneCue_模块拆分与工作要求说明书.md` 第 2、4 节  
+**设备：** OPPO PLV110 / Android 16 (SDK 36) / 无线 ADB `10.21.173.128:36883`
+
+## 1. 已完成
+
+### 1.1 两部分契约（M0）
+- 新增 `com.scenecue.spatial.contract` 包（`app/src/main/java/com/scenecue/spatial/contract/SpatialContract.kt`），落地文档第 4 节全部类型：
+  `SpatialTier / SpatialCapabilities / DepthBuffer / DetectedPlane / ImuAttitude / NormalizedBox / ObservedSubject2D / SpatialObservationFrame / ShotSpatialGoal / GuidancePhase / NavigationCommand / CandidateSummary / SpatialGuidanceState / VirtualPreviewPacket / RenderedCandidate / SpatialEngine`。
+- 新增 `NoOpSpatialEngine` 并挂入 `AppContainer.spatialEngine`；ARCore 不可用/第二部分未接入时保持 2D 闭环可独立运行。
+- 契约暂放在 `:app` 的纯 Kotlin 包内（无 Android import），后续 M0 抽离 `:spatial-core` 模块时可直接迁移。
+- 说明：`cameraPose` 明确为 `T_WC`，相机轴为 CV 右手系（+X右、+Y下、+Z前），世界系为右手系、米制、+Y向上；`DetectedPlane.centerPose` 保留 ARCore 世界轴（不套用相机轴变换）。
+
+### 1.2 ARCore 能力探测与会话适配
+- 新增 `platform/ar/ArCoreCapabilityProbe`：无崩溃检查 ARCore 可用性，安装后在短生命周期 Session 内检测 Depth API，输出 `SpatialCapabilities`（UNSUPPORTED / AR_6DOF / AR_DEPTH）。
+- 新增 `platform/ar/ArCoreSessionController`：Session 创建/配置/暂停/关闭、平面发现（HORIZONTAL_AND_VERTICAL）、Depth（AUTOMATIC/RAW_DEPTH_ONLY/DISABLED 自动降级）、CameraConfig 摘要与支持列表。
+- 新增 `platform/ar/ArCoreObservationMapper` + `spatial/ar/ArCoreCoordinateMath`：
+  - ARCore 相机轴 → 契约 CV 相机轴（`R_W_CV = R_W_AR * diag(1,-1,-1)`，四元数换算可单测）；
+  - 平面/跟踪状态/内参映射；
+  - YUV_420_888 相机图像 → JPEG（640×480，约 30KB）；
+  - Depth16 + rawConfidence 读取并最近邻重采样到相机内参尺寸（640×480，mm，0 无效）；
+  - 关键帧 RGB、Depth、Confidence 时间戳统一使用 ARCore Frame timestamp。
+- `AndroidManifest` 已加 ARCore 1.45.0 依赖与 `optional` 元数据、`camera.ar` optional feature。
+- **真机问题与修复：** 手机预装 `com.google.ar.core` 为 `versionCode=0` 占位包，而 SDK 1.45 要求最低 `241930000`，`checkAvailability` 返回 `UNKNOWN_ERROR`。探针改为在 `UNKNOWN_ERROR` 时调用 `requestInstall`，拉起 OPPO 软件商店并更新到 **1.57.262640093**；更新后 `availability=SUPPORTED_INSTALLED`。
+
+### 1.3 标准化观测数据与离线回放数据包
+- 新增 `platform/ar/ObservationDumpRecorder`：按 `SpatialObservationFrame` 自动导出离线数据包：
+  ```
+  observation_dumps/session-YYYYMMDD-HHmmss/
+    session.json       能力/设备/相机配置/坐标系说明/计数/截断标记
+    frames.jsonl       每帧 tracking、cameraPose、intrinsics、depth 引用、planes、imu、subjects2D、keyframe 引用
+    depth/<id>.bin     640×480 uint16 little-endian mm，0 无效
+    confidence/<id>.bin 640×480 Y8 置信度
+    keyframes/<id>.jpg 640×480 JPEG
+  ```
+- 自动截断保护：最多 1200 帧 / 45 个 depth 帧 / 45 个 keyframe，避免调试录制撑爆存储。
+- 新增 `platform/sensor/ImuSensorController`（`TYPE_ROTATION_VECTOR` → roll/pitch/yaw 度），失败不阻塞观测流。
+- 新增 `platform/perception/MlKitSubjectDetector` + `domain/perception/Subject2DTracker`：ML Kit Pose Detection（离线内置模型）输出人体框，IoU 跟踪稳定 subjectId；已在 AR 观测回调中异步检测并写入 `subjects2D`（不阻塞 GL/观测采样）。
+
+### 1.4 AR 录像并发方案（P0 关键风险）
+- 实机验证选定路线：**ARCore 内置 Recording API 录视频 MP4 + 音频专用 MediaRecorder 录 AAC + MediaExtractor/MediaMuxer 合成**，不并发打开 CameraX。
+- 新增 `platform/ar/ArCoreRecordingController`：开始/停止、音轨录制、mux、MediaMetadataRetriever 校验；音频权限缺失或 mux 失败自动回退视频-only。
+- 真机 5 秒测试结果：`success=true, muxed=true, hasVideo=true, hasAudio=true, durationMs=5183, bytes=522351`，输出 `/storage/emulated/0/Android/data/com.scenecue/files/ar_record_test.mp4`。
+- 探针 Activity 提供 `AR录5s`、`并发相机` 测试按钮与报告字段；并发 Camera2 `openCamera` 在 ARCore 活动时可打开（`OPENED concurrently while ARCore active`），但未采用该路线。
+- 相机互斥：AR 探针为独立 Activity，打开时主界面生命周期停止，CameraX 自动释放相机；返回后实测 MainActivity 相机预览与 `23mm · 1x` 控件正常恢复，无崩溃。
+
+### 1.5 2D 规则与产品导出（阶段起步）
+- 新增 `domain/composition/CompositionEvaluator`：基于 `ObservedSubject2D` + `ImuAttitude` 的纯 Kotlin 2D 构图规则（主体比例、头顶空间、居中/三分、水平倾斜），已单测；供 2D 回退与 AR 到位后细调使用。
+- 新增 `domain/export/ProjectExportManifest` + `platform/export/ProjectExporter`：已接受 Take 导出到 `exports/<projectId>-<timestamp>/`（`media/` + `manifest.json` + `manifest.md`）并通过 MediaStore 写入系统相册（Android 10+）；`计划/详情` 增加“导出已接受素材（相册 + 素材包）”按钮与结果提示。
+
+### 1.6 真机验证记录
+- 能力：`arcoreAvailability=SUPPORTED_INSTALLED`、`spatialTier=AR_DEPTH`、`depthMode=AUTOMATIC`、`configSupported=true`、`imuSensorAvailable=true`、`subjectDetector=mlkit-pose`。
+- 相机配置：`640x480 / 1280x720 / 1920x1080 @30fps` 后置可选；当前模式 `image=640x480, texture=1920x1080`；`depthSensor=DO_NOT_USE`（运动视差深度）。
+- 跟踪：`tracking=TRACKING/NONE`；内参 `fx=438.7 fy=439.0 cx=319.7 cy=240.2`；640×480 YUV420 相机帧可转 JPEG。
+- 深度：`depth16=160x90 format=48` 有数据，重采样后 640×480；rawConfidence 160×90 → 640×480 Y8。
+- 24 秒观测数据包：`frames=47, depth=39, keyframes=41, truncated=false`，adb pull 112 文件约 34.5MB；验证 `tracking=TRACKING` 39 帧、深度值约 3501mm、置信度最大 93、keyframe `FF D8 FF E0` 合法 JPEG。
+- 单测：**123 tests, 0 failed / 2 skipped**（121 常规 + 2 opt-in skipped）。
+
+## 2. 第一部分尚未完成项（下一步）
+
+1. **2D 感知接入主拍摄链路**：`MlKitSubjectDetector` / `CompositionEvaluator` 目前只接入 AR 观测探针与单测，尚未接入 CameraX 主循环 HUD；点击取景器指认主体（`isUserSelected`）尚未实现；实时 2D 构图提示 UI 未接。
+2. **计划编辑与多项目管理**：参考图输入、单镜头直拍、镜头增删改/调序与 `planVersion` 递增、多项目列表/切换/重命名/删除未实现。
+3. **3 分钟连续稳定性与录像并发复核**：CameraX + 真实 DeepSeek 连续运行 ≥3 分钟、超时/降频保护未做；本轮只做了 ARCore 5 秒录制与观测验证。
+4. **真实 ASR**：`SpeechInput` 仍为 `UnavailableSpeechInput`；当前 PLV110 无系统 RecognitionService，需接云端/离线 ASR + VAD。
+5. **SpatialGuidanceState 端到端注入**：契约与 `NoOpSpatialEngine` 已挂载，但 HUD 尚未消费 `guidanceState`，`SCOUTING → POSITIONING(AR_3D) → READY_TO_CAPTURE` 空间状态流转未接。
+6. **导出的真机验收**：`ProjectExporter` 已编译与单测 manifest，但尚未在真机上用已接受 Take 实际执行“相册 + 素材包”导出验证。
+7. **`VirtualPreviewPacket` VLM 候选排序**：等待第二部分 `:spatial-core`/渲染输出，接口已预留。
+8. **BackendProvider 与密钥安全**：当前仍为 debug 直连 API Key，正式交付前替换。
+9. **AR 平面列表验证**：当前测试场景 `planes total=0`，需在纹理/地面更明显的场景验证平面输出进入 `planes` 与离线数据包。
+10. **`:spatial-core` 模块抽离**：契约目前位于 `:app` 纯 Kotlin 包，后续按 M0 抽独立模块。
+
+## 3. 复现命令
+
+```powershell
+$env:JAVA_HOME = "C:\Program Files\Microsoft\jdk-17.0.15.6-hotspot"
+$env:ANDROID_HOME = "C:\Users\FISHROSE\AppData\Local\Android\Sdk"
+.\scripts\run-gradle.bat :app:testDebugUnitTest :app:assembleDebug
+```
+
+应用内入口：`API 设置` → `打开 ARCore 空间能力探针（G2-A）`。  
+报告：`files/ar_probe_report.txt`；离线观测包：`/storage/emulated/0/Android/data/com.scenecue/files/observation_dumps/`；AR 录制测试：`/storage/emulated/0/Android/data/com.scenecue/files/ar_record_test.mp4`。

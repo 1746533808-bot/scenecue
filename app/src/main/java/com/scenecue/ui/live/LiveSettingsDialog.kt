@@ -34,7 +34,8 @@ fun LiveSettingsDialog(
     onDismiss: () -> Unit,
     onSave: (baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) -> Unit,
     onTest: (baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) -> Unit,
-    onClearKey: () -> Unit
+    onClearKey: () -> Unit,
+    onOpenArProbe: (() -> Unit)? = null
 ) {
     var baseUrl by remember { mutableStateOf(settings.baseUrl) }
     var model by remember { mutableStateOf(settings.model) }
@@ -108,6 +109,19 @@ fun LiveSettingsDialog(
                     TextButton(onClick = onClearKey) {
                         Text("清除已保存的 Key")
                     }
+                }
+                onOpenArProbe?.let { openProbe ->
+                    OutlinedButton(
+                        onClick = openProbe,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("打开 ARCore 空间能力探针（G2-A）")
+                    }
+                    Text(
+                        text = "检测本机 ARCore 可用性、Depth API、真实位姿/内参与相机配置；报告保存在应用私有目录 ar_probe_report.txt。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         },
