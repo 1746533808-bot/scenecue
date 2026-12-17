@@ -22,6 +22,7 @@ import com.scenecue.domain.voice.UnavailableSpeechInput
 import com.scenecue.domain.voice.VoiceOutput
 import com.scenecue.platform.camera.CameraXController
 import com.scenecue.platform.export.ProjectExporter
+import com.scenecue.platform.media.ReferenceImageLoader
 import com.scenecue.spatial.contract.NoOpSpatialEngine
 import com.scenecue.spatial.contract.SpatialEngine
 import com.scenecue.platform.voice.AndroidTtsVoiceOutput
@@ -37,9 +38,11 @@ class AppContainer(context: Context) {
     val projectStore: ProjectStore = JsonProjectStore(appContext.filesDir)
     val liveSettingsStore: LiveSettingsStore = PrefsLiveSettingsStore(appContext)
     private val liveHttpClient: OkHttpClient = OpenAiCompatibleLiveProvider.defaultClient()
+    private val referenceImageLoader: ReferenceImageLoader = ReferenceImageLoader(appContext)
     val projectPlanService: ProjectPlanService = SceneCuePlanService(
         settingsStore = liveSettingsStore,
-        client = liveHttpClient
+        client = liveHttpClient,
+        referenceImageLoader = referenceImageLoader::load
     )
     val directorEngine: DirectorEngine = DirectorEngine()
     val voiceOutput: VoiceOutput = AndroidTtsVoiceOutput(appContext)

@@ -5,6 +5,7 @@ import com.scenecue.domain.model.Pose
 import com.scenecue.domain.model.ShotAngle
 import com.scenecue.domain.model.ShotType
 import com.scenecue.domain.model.TrackingStatus
+import java.util.Collections
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,20 +18,108 @@ enum class SpatialTier {
     AR_DEPTH     // 模式 C：AR 位姿 + Depth API
 }
 
+/**
+ * Device/platform capability only. This does not mean the current session or frame has
+ * usable depth; runtime session state is [SpatialSessionState] and per-frame data quality is
+ * [SpatialObservationQuality].
+ */
 data class SpatialCapabilities(
     val tier: SpatialTier,
     val arCoreInstalled: Boolean,
     val depthSupported: Boolean,
     val concurrentVideoSupported: Boolean,
-    val reason: String? = null
+    val reason: String? = null,
+    val calibrationVersion: String = CalibrationMetadata.DEFAULT_VERSION
 )
 
-/** 深度图缓冲（已与相机内参/旋转对齐，单位：毫米，0 表示无效） */
-data class DepthBuffer(
+enum class SpatialSessionState {
+    INACTIVE,
+    INITIALIZING,
+    RUNNING,
+    PAUSED,
+    DEGRADED,
+    ERROR
+}
+
+/**
+ * Immutable depth buffer. Constructor defensively copies both arrays; callers can only read
+ * via copies or per-pixel accessors. Units are millimetres, 0 means invalid.
+ */
+class DepthBuffer(
     val width: Int,
     val height: Int,
-    val depthMm: ShortArray,
-    val confidence: ByteArray? = null // 0..255，可选
+    depthMm: ShortArray,
+    confidence: ByteArray? = null
+) {
+    private val depthData: ShortArray = depthMm.copyOf()
+    private val confidenceData: ByteArray? = confidence?.copyOf()
+
+    val depthCount: Int get() = depthData.size
+    val hasConfidence: Boolean get() = confidenceData != null
+
+    fun depthAt(index: Int): Short = depthData[index]
+    fun confidenceAt(index: Int): Int? = confidenceData?.get(index)?.toInt()?.and(0xFF)
+    fun copyDepthMm(): ShortArray = depthData.copyOf()
+    fun copyConfidence(): ByteArray? = confidenceData?.copyOf()
+}
+
+/** RGB frame geometry/registration metadata. */
+data class RgbFrameMetadata(
+    val width: Int,
+    val height: Int,
+    val rotationDegrees: Int = 0,
+    val cropLeft: Float = 0f,
+    val cropTop: Float = 0f,
+    val cropRight: Float = 1f,
+    val cropBottom: Float = 1f,
+    val lensProfileId: String,
+    val timestampNs: Long
+)
+
+/** How depth/confidence were registered to the RGB/intrinsics frame. */
+data class DepthAlignmentMetadata(
+    val mode: String,
+    val sourceWidth: Int,
+    val sourceHeight: Int,
+    val targetWidth: Int,
+    val targetHeight: Int,
+    val timestampNs: Long?,
+    val confidenceTimestampNs: Long? = null,
+    val alignedToRgb: Boolean,
+    val timestampDeltaFromRgbMs: Float? = null
+)
+
+/** Coordinate system, camera axes, distortion and calibration version of an observation. */
+data class CalibrationMetadata(
+    val coordinateSystem: String = COORDINATE_SYSTEM,
+    val cameraAxes: String = CAMERA_AXES,
+    val calibrationVersion: String = DEFAULT_VERSION,
+    val distortionModel: String = DISTORTION_MODEL,
+    val distortionCoefficients: List<Float> = emptyList()
+) {
+    companion object {
+        const val COORDINATE_SYSTEM = "WORLD_RIGHT_HANDED_METERS_Y_UP"
+        const val CAMERA_AXES = "CV_X_RIGHT_Y_DOWN_Z_FORWARD"
+        const val DEFAULT_VERSION = "arcore-pinhole-cv-v1"
+        const val DISTORTION_MODEL = "ARCORE_PINHOLE_DISTORTION_CORRECTED"
+    }
+}
+
+/**
+ * Per-frame data quality, separate from device capability and session state.
+ * Part 2 should check these before claiming deterministic navigation.
+ */
+data class SpatialObservationQuality(
+    val tracking: TrackingStatus,
+    val sessionState: SpatialSessionState,
+    val rgbAvailable: Boolean,
+    val depthAvailable: Boolean,
+    val depthValidRatio: Float,
+    val depthConfidenceMean: Float,
+    val depthConfidenceHighRatio: Float,
+    val rgbDepthTimestampDeltaMs: Float?,
+    val timestampsAligned: Boolean,
+    val depthToRgbAligned: Boolean
 )
 
 enum class PlaneOrientation { HORIZONTAL_UPWARD, HORIZONTAL_DOWNWARD, VERTICAL }
@@ -65,19 +154,37 @@ data class ObservedSubject2D(
     val isUserSelected: Boolean = false
 )
 
-/** 第一部分采集并规范化后送入第二部分的单帧空间观测 */
-data class SpatialObservationFrame(
+/**
+ * Immutable normalized observation emitted by Part 1.
+ * Arrays and lists are defensively copied/unmodifiable; keyframe bytes are only exposed as
+ * copies. cameraPose is T_WC in a right-handed metric Y-up world with CV camera axes.
+ */
+class SpatialObservationFrame(
     val frameId: Long,
     val timestampNs: Long,
     val tracking: TrackingStatus,
-    val cameraPose: Pose,               // T_WC：右手系、米制、+Y 向上，CV 相机轴（+X右、+Y下、+Z前）
-    val intrinsics: CameraIntrinsics,   // 与当前图像尺寸匹配的真实内参
-    val depth: DepthBuffer? = null,     // 关键帧按需附带
-    val planes: List<DetectedPlane> = emptyList(),
+    val cameraPose: Pose,
+    val intrinsics: CameraIntrinsics,
+    depth: DepthBuffer? = null,
+    planes: List<DetectedPlane> = emptyList(),
     val imu: ImuAttitude? = null,
-    val subjects2D: List<ObservedSubject2D> = emptyList(),
-    val keyframeRgbJpeg: ByteArray? = null // 仅少量关键帧附带，供纹理投影/调试
-)
+    subjects2D: List<ObservedSubject2D> = emptyList(),
+    keyframeRgbJpeg: ByteArray? = null,
+    val rgb: RgbFrameMetadata? = null,
+    val depthAlignment: DepthAlignmentMetadata? = null,
+    val calibration: CalibrationMetadata = CalibrationMetadata(),
+    val sessionState: SpatialSessionState = SpatialSessionState.INACTIVE,
+    val quality: SpatialObservationQuality? = null
+) {
+    val depth: DepthBuffer? = depth
+    val planes: List<DetectedPlane> = Collections.unmodifiableList(planes.toList())
+    val subjects2D: List<ObservedSubject2D> = Collections.unmodifiableList(subjects2D.toList())
+    private val keyframeBytes: ByteArray? = keyframeRgbJpeg?.copyOf()
+
+    val keyframeRgbJpeg: ByteArray? get() = keyframeBytes?.copyOf()
+    val hasKeyframe: Boolean get() = keyframeBytes != null && keyframeBytes.isNotEmpty()
+    val keyframeByteCount: Int get() = keyframeBytes?.size ?: 0
+}
 
 /** 当前镜头的空间规划目标 */
 data class ShotSpatialGoal(

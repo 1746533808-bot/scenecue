@@ -176,6 +176,51 @@ class SceneCuePlanServiceTest {
     }
 
     @Test
+    fun referenceImagesAreSentAsMultimodalContent() = runBlocking {
+        val planJson = """
+            {
+              "title": "参考图拍摄",
+              "goal": "参考图片构图拍一张",
+              "targetDurationSec": 15,
+              "subjects": [],
+              "scenes": [{
+                "title": "场景",
+                "description": "参考图场景",
+                "shots": [{
+                  "title": "主镜头",
+                  "purpose": "参考构图",
+                  "required": true,
+                  "shotType": "MEDIUM",
+                  "angle": "EYE_LEVEL",
+                  "requirements": ["参考图片构图"]
+                }]
+              }]
+            }
+        """.trimIndent()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(envelope(planJson)))
+        val service = SceneCuePlanService(
+            settingsStore = settings,
+            fallback = TemplateProjectPlanService(now = { 1_000L }),
+            referenceImageLoader = { uri ->
+                if (uri == "content://reference/1") byteArrayOf(1, 2, 3) else null
+            },
+            now = { 2_000L }
+        )
+        val outcome = service.createPlanOutcome(
+            CreativeIntent(
+                text = "参考这张图拍",
+                targetDurationSec = 15,
+                references = listOf("content://reference/1")
+            )
+        )
+        assertEquals(PlanSource.AI_GENERATED, outcome.source)
+        val body = server.takeRequest().body.readUtf8()
+        assertTrue(body.contains("\"type\":\"image_url\""))
+        assertTrue(body.contains("data:image/jpeg;base64,AQID"))
+        assertTrue(body.contains("已附上 1 张参考图"))
+    }
+
+    @Test
     fun invalidModelJsonFallsBackToNeutralTemplate() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(200).setBody(envelope("这不是 JSON")))
 

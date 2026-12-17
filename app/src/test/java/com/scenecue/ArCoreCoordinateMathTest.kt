@@ -6,11 +6,18 @@ import com.scenecue.domain.model.TrackingStatus
 import com.scenecue.platform.ar.ObservationDumpMetadata
 import com.scenecue.platform.ar.ObservationDumpRecorder
 import com.scenecue.spatial.ar.ArCoreCoordinateMath
+import com.scenecue.spatial.contract.CalibrationMetadata
+import com.scenecue.spatial.contract.DepthAlignmentMetadata
 import com.scenecue.spatial.contract.DepthBuffer
 import com.scenecue.spatial.contract.GuidancePhase
 import com.scenecue.spatial.contract.NoOpSpatialEngine
+import com.scenecue.spatial.contract.ObservedSubject2D
+import com.scenecue.spatial.contract.NormalizedBox
+import com.scenecue.spatial.contract.RgbFrameMetadata
 import com.scenecue.spatial.contract.SpatialCapabilities
 import com.scenecue.spatial.contract.SpatialObservationFrame
+import com.scenecue.spatial.contract.SpatialObservationQuality
+import com.scenecue.spatial.contract.SpatialSessionState
 import com.scenecue.spatial.contract.SpatialTier
 import java.io.File
 import java.nio.ByteBuffer
@@ -155,6 +162,12 @@ class SpatialContractAndDumpTest {
             assertTrue(lines[0].contains("\"tracking\":\"TRACKING\""))
             assertTrue(lines[0].contains("\"depth\":{\"width\":2"))
             assertTrue(lines[0].contains("\"keyframeFile\":\"keyframes/42.jpg\""))
+            assertTrue(lines[0].contains("\"sessionState\":\"RUNNING\""))
+            assertTrue(lines[0].contains("\"lensProfileId\":\"test-lens\""))
+            assertTrue(lines[0].contains("\"depthAlignment\":{"))
+            assertTrue(lines[0].contains("\"calibrationVersion\":\"arcore-pinhole-cv-v1\""))
+            assertTrue(lines[0].contains("\"quality\":{"))
+            assertTrue(lines[0].contains("\"timestampsAligned\":true"))
 
             val depthBytes = File(recorder.directory, "depth/42.bin").readBytes()
             val shorts = ByteBuffer.wrap(depthBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
@@ -172,6 +185,93 @@ class SpatialContractAndDumpTest {
         }
     }
 
+    @Test
+    fun depthBufferAndObservationFrameAreDefensivelyImmutable() {
+        val sourceDepth = shortArrayOf(1000, 0, 0, 2000)
+        val sourceConf = byteArrayOf(10, 0, 0, 90)
+        val depth = DepthBuffer(2, 2, sourceDepth, sourceConf)
+        sourceDepth[0] = 77
+        sourceConf[0] = 5
+        assertEquals(1000.toShort(), depth.depthAt(0))
+        assertEquals(10, depth.confidenceAt(0))
+        val exported = depth.copyDepthMm()
+        exported[1] = 123
+        assertEquals(0.toShort(), depth.depthAt(1))
+        val exportedConf = depth.copyConfidence()
+        exportedConf?.set(1, 99)
+        assertEquals(0, depth.confidenceAt(1))
+
+        val sourceKeyframe = byteArrayOf(1, 2, 3)
+        val sourceSubjects = mutableListOf(
+            ObservedSubject2D("s1", "person", NormalizedBox(0.1f, 0.1f, 0.5f, 0.8f), 0.9f)
+        )
+        val frame = SpatialObservationFrame(
+            frameId = 7L,
+            timestampNs = 123456789L,
+            tracking = TrackingStatus.TRACKING,
+            cameraPose = Pose(1f, 2f, 3f, 0f, 0f, 0f, 1f),
+            intrinsics = DomainCameraIntrinsics(400f, 400f, 320f, 240f, 640, 480),
+            depth = depth,
+            planes = emptyList(),
+            subjects2D = sourceSubjects,
+            keyframeRgbJpeg = sourceKeyframe,
+            rgb = RgbFrameMetadata(
+                width = 640,
+                height = 480,
+                lensProfileId = "test-lens",
+                timestampNs = 111L
+            ),
+            depthAlignment = DepthAlignmentMetadata(
+                mode = "RESAMPLED_NEAREST_TO_RGB",
+                sourceWidth = 2,
+                sourceHeight = 2,
+                targetWidth = 640,
+                targetHeight = 480,
+                timestampNs = 112L,
+                confidenceTimestampNs = 113L,
+                alignedToRgb = true,
+                timestampDeltaFromRgbMs = 1f
+            ),
+            calibration = CalibrationMetadata(),
+            sessionState = SpatialSessionState.RUNNING,
+            quality = SpatialObservationQuality(
+                tracking = TrackingStatus.TRACKING,
+                sessionState = SpatialSessionState.RUNNING,
+                rgbAvailable = true,
+                depthAvailable = true,
+                depthValidRatio = 0.5f,
+                depthConfidenceMean = 0.4f,
+                depthConfidenceHighRatio = 0.25f,
+                rgbDepthTimestampDeltaMs = 1f,
+                timestampsAligned = true,
+                depthToRgbAligned = true
+            )
+        )
+        sourceKeyframe[0] = 9
+        sourceSubjects.clear()
+        val firstRead = frame.keyframeRgbJpeg
+        assertEquals(1.toByte(), firstRead?.get(0))
+        firstRead?.set(1, 55)
+        assertEquals(2.toByte(), frame.keyframeRgbJpeg?.get(1))
+        assertEquals(1, frame.subjects2D.size)
+        assertTrue(frame.planes.isEmpty())
+        assertEquals("test-lens", frame.rgb?.lensProfileId)
+        assertEquals(SpatialSessionState.RUNNING, frame.sessionState)
+        assertEquals(true, frame.quality?.timestampsAligned)
+        assertEquals("RESAMPLED_NEAREST_TO_RGB", frame.depthAlignment?.mode)
+
+        // Unmodifiable list guard
+        var listRejected = false
+        try {
+            @Suppress("UNCHECKED_CAST")
+            (frame.subjects2D as MutableList<ObservedSubject2D>).clear()
+        } catch (_: UnsupportedOperationException) {
+            listRejected = true
+        }
+        assertTrue(listRejected)
+        assertEquals(1, frame.subjects2D.size)
+    }
+
     private fun fakeObservation(
         frameId: Long,
         tracking: TrackingStatus,
@@ -187,6 +287,32 @@ class SpatialContractAndDumpTest {
         planes = emptyList(),
         imu = null,
         subjects2D = emptyList(),
-        keyframeRgbJpeg = keyframe
+        keyframeRgbJpeg = keyframe,
+        rgb = RgbFrameMetadata(640, 480, lensProfileId = "test-lens", timestampNs = 111L),
+        depthAlignment = DepthAlignmentMetadata(
+            mode = "RESAMPLED_NEAREST_TO_RGB",
+            sourceWidth = 2,
+            sourceHeight = 2,
+            targetWidth = 640,
+            targetHeight = 480,
+            timestampNs = 112L,
+            confidenceTimestampNs = 113L,
+            alignedToRgb = true,
+            timestampDeltaFromRgbMs = 1f
+        ),
+        calibration = CalibrationMetadata(),
+        sessionState = SpatialSessionState.RUNNING,
+        quality = SpatialObservationQuality(
+            tracking = tracking,
+            sessionState = SpatialSessionState.RUNNING,
+            rgbAvailable = true,
+            depthAvailable = depth != null,
+            depthValidRatio = 0.5f,
+            depthConfidenceMean = 0.4f,
+            depthConfidenceHighRatio = 0.25f,
+            rgbDepthTimestampDeltaMs = 1f,
+            timestampsAligned = true,
+            depthToRgbAligned = depth != null
+        )
     )
 }

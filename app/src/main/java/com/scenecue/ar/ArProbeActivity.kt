@@ -48,11 +48,16 @@ import com.scenecue.domain.model.TrackingStatus
 import com.scenecue.platform.ar.ObservationDumpRecorder
 import com.scenecue.platform.perception.MlKitSubjectDetector
 import com.scenecue.platform.sensor.ImuSensorController
+import com.scenecue.spatial.contract.CalibrationMetadata
+import com.scenecue.spatial.contract.DepthAlignmentMetadata
 import com.scenecue.spatial.contract.ImuAttitude
 import com.scenecue.spatial.contract.ObservedSubject2D
+import com.scenecue.spatial.contract.RgbFrameMetadata
 import com.scenecue.spatial.contract.SpatialObservationFrame
+import com.scenecue.spatial.contract.SpatialSessionState
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -569,6 +574,7 @@ class ArProbeActivity : ComponentActivity() {
         appendLine("image=${frame.imageSize}")
         appendLine("cameraImage=${frame.cameraImageInfo}")
         appendLine("depthImage=${frame.depthInfo}")
+        appendLine("metadata=${frame.metadataInfo}")
         appendLine("planes=${frame.planesInfo}")
         appendLine("cameraConfigNow=${frame.cameraConfigInfo}")
     }
@@ -659,6 +665,7 @@ private data class ArProbeFrame(
     val imageSize: String,
     val cameraImageInfo: String,
     val depthInfo: String,
+    val metadataInfo: String,
     val planesInfo: String,
     val cameraConfigInfo: String
 )
@@ -787,12 +794,36 @@ private class ArProbeRenderer(
             focal[0], focal[1], principal[0], principal[1], dims[0], dims[1]
         )
         var keyframeJpeg: ByteArray? = null
+        var rgbMeta: RgbFrameMetadata? = null
+        var rgbAvailable = false
+        var rgbTimestampNs: Long? = null
         lastCameraImageInfo = try {
             val image = frame.acquireCameraImage()
             try {
+                val w = image.width
+                val h = image.height
+                rgbTimestampNs = image.timestamp
+                rgbAvailable = w > 0 && h > 0
+                val crop = image.cropRect
+                val cropLeft = if (w > 0) crop.left.toFloat() / w else 0f
+                val cropTop = if (h > 0) crop.top.toFloat() / h else 0f
+                val cropRight = if (w > 0) crop.right.toFloat() / w else 1f
+                val cropBottom = if (h > 0) crop.bottom.toFloat() / h else 1f
+                val validCrop = cropRight > cropLeft && cropBottom > cropTop
+                rgbMeta = RgbFrameMetadata(
+                    width = w,
+                    height = h,
+                    rotationDegrees = 0,
+                    cropLeft = if (validCrop) cropLeft.coerceIn(0f, 1f) else 0f,
+                    cropTop = if (validCrop) cropTop.coerceIn(0f, 1f) else 0f,
+                    cropRight = if (validCrop) cropRight.coerceIn(0f, 1f) else 1f,
+                    cropBottom = if (validCrop) cropBottom.coerceIn(0f, 1f) else 1f,
+                    lensProfileId = "arcore-cpu-${w}x${h}-raw",
+                    timestampNs = image.timestamp
+                )
                 keyframeJpeg = ArCoreObservationMapper.yuv420ToJpeg(image, 70)
-                "cameraImage=${image.width}x${image.height} format=${image.format} " +
-                    "planes=${image.planes.size} jpegBytes=${keyframeJpeg?.size ?: 0}"
+                "cameraImage=${w}x${h} format=${image.format} " +
+                    "planes=${image.planes.size} tsNs=${image.timestamp} jpegBytes=${keyframeJpeg?.size ?: 0}"
             } finally {
                 image.close()
             }
@@ -818,8 +849,51 @@ private class ArProbeRenderer(
         }.getOrDefault(-1)
         val cameraConfigInfo = runCatching { formatCameraConfig(session.cameraConfig) }
             .getOrDefault("n/a")
+        val mappedTracking = ArCoreObservationMapper.mapTracking(camera.trackingState)
+        val sessionState = SpatialSessionState.RUNNING
+        val timestampDeltaMs = if (rgbTimestampNs != null && depthSample.depthTimestampNs != null) {
+            abs(rgbTimestampNs - depthSample.depthTimestampNs) / 1_000_000f
+        } else {
+            null
+        }
+        val depthAlignment = DepthAlignmentMetadata(
+            mode = "RESAMPLED_NEAREST_TO_RGB",
+            sourceWidth = depthSample.sourceWidth,
+            sourceHeight = depthSample.sourceHeight,
+            targetWidth = dims[0],
+            targetHeight = dims[1],
+            timestampNs = depthSample.depthTimestampNs,
+            confidenceTimestampNs = depthSample.confidenceTimestampNs,
+            alignedToRgb = depthSample.depth != null &&
+                depthSample.depth.width == dims[0] &&
+                depthSample.depth.height == dims[1] &&
+                depthSample.sourceWidth > 0,
+            timestampDeltaFromRgbMs = timestampDeltaMs
+        )
+        val quality = ArCoreObservationMapper.buildQuality(
+            tracking = mappedTracking,
+            sessionState = sessionState,
+            rgbAvailable = rgbAvailable,
+            rgbTimestampNs = rgbTimestampNs,
+            depthSample = depthSample,
+            targetWidth = dims[0],
+            targetHeight = dims[1]
+        )
+        val metadataText = String.format(
+            Locale.US,
+            "session=%s rgbTs=%s depthTs=%s confTs=%s deltaMs=%s aligned=%s valid=%.2f confMean=%.2f confHigh=%.2f calib=%s",
+            sessionState.name,
+            rgbTimestampNs?.toString() ?: "n/a",
+            depthSample.depthTimestampNs?.toString() ?: "n/a",
+            depthSample.confidenceTimestampNs?.toString() ?: "n/a",
+            timestampDeltaMs?.let { String.format(Locale.US, "%.2f", it) } ?: "n/a",
+            quality.depthToRgbAligned,
+            quality.depthValidRatio,
+            quality.depthConfidenceMean,
+            quality.depthConfidenceHighRatio,
+            CalibrationMetadata.DEFAULT_VERSION
+        )
         val observation = runCatching {
-            val mappedTracking = ArCoreObservationMapper.mapTracking(camera.trackingState)
             ArCoreObservationMapper.buildObservation(
                 frameId = frameCount,
                 timestampNs = frame.timestamp,
@@ -830,7 +904,12 @@ private class ArProbeRenderer(
                 planes = mappedPlanes,
                 imu = imuProvider(),
                 subjects2D = subjectsProvider(),
-                keyframeJpeg = keyframeJpeg
+                keyframeJpeg = keyframeJpeg,
+                rgb = rgbMeta,
+                depthAlignment = depthAlignment,
+                calibration = CalibrationMetadata(),
+                sessionState = sessionState,
+                quality = quality
             )
         }.getOrNull()
         val info = ArProbeFrame(
@@ -843,6 +922,7 @@ private class ArProbeRenderer(
             imageSize = "${dims[0]}x${dims[1]}",
             cameraImageInfo = lastCameraImageInfo,
             depthInfo = lastDepthInfo,
+            metadataInfo = metadataText,
             planesInfo = "total=${allPlanes.size} tracking=${mappedPlanes.size} updated=$updatedPlanes",
             cameraConfigInfo = cameraConfigInfo
         )

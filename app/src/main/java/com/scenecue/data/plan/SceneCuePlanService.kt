@@ -24,11 +24,14 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -55,6 +58,7 @@ class SceneCuePlanService(
     private val settingsStore: LiveSettingsStore,
     private val fallback: ProjectPlanService = TemplateProjectPlanService(),
     private val client: OkHttpClient = OpenAiCompatibleLiveProvider.defaultClient(),
+    private val referenceImageLoader: (String) -> ByteArray? = { null },
     private val now: () -> Long = System::currentTimeMillis
 ) : ProjectPlanService {
 
@@ -290,8 +294,40 @@ class SceneCuePlanService(
         )
     }
 
-    private fun buildRequestBody(intent: CreativeIntent, settings: LiveSettings): String =
-        buildJsonObject {
+    @OptIn(ExperimentalEncodingApi::class)
+    private fun buildRequestBody(intent: CreativeIntent, settings: LiveSettings): String {
+        val referenceImages = intent.references.mapNotNull { uri ->
+            runCatching { referenceImageLoader(uri) }.getOrNull()?.takeIf { it.isNotEmpty() }
+        }
+        val userContent: JsonElement = if (referenceImages.isEmpty()) {
+            JsonPrimitive(buildUserPrompt(intent, 0))
+        } else {
+            buildJsonArray {
+                add(
+                    buildJsonObject {
+                        put("type", "text")
+                        put("text", buildUserPrompt(intent, referenceImages.size))
+                    }
+                )
+                referenceImages.forEach { bytes ->
+                    add(
+                        buildJsonObject {
+                            put("type", "image_url")
+                            put(
+                                "image_url",
+                                buildJsonObject {
+                                    put(
+                                        "url",
+                                        "data:image/jpeg;base64,${Base64.Default.encode(bytes)}"
+                                    )
+                                }
+                            )
+                        }
+                    )
+                }
+            }
+        }
+        return buildJsonObject {
             put("model", settings.model)
             put("stream", false)
             put("temperature", 0.5)
@@ -308,22 +344,25 @@ class SceneCuePlanService(
                     add(
                         buildJsonObject {
                             put("role", "user")
-                            put("content", buildUserPrompt(intent))
+                            put("content", userContent)
                         }
                     )
                 }
             )
         }.toString()
+    }
 
-    private fun buildUserPrompt(intent: CreativeIntent): String = buildString {
+    private fun buildUserPrompt(intent: CreativeIntent, attachedReferenceCount: Int): String = buildString {
         appendLine("用户拍摄需求（task/brief）：${intent.text.trim()}")
         appendLine("目标时长（秒）：${intent.targetDurationSec ?: 30}")
         intent.projectType?.takeIf { it.isNotBlank() }?.let { appendLine("项目类型：$it") }
         if (intent.projectType == "SINGLE_SHOT") {
             appendLine("用户要求单镜头直拍：只规划 1 个 Shot（required=true），不要生成其他镜头。")
         }
-        if (intent.references.isNotEmpty()) {
-            appendLine("参考素材说明：${intent.references.joinToString("；")}")
+        if (attachedReferenceCount > 0) {
+            appendLine("已附上 $attachedReferenceCount 张参考图，请结合图片内容理解主体、构图、风格与镜头需求。")
+        } else if (intent.references.isNotEmpty()) {
+            appendLine("参考素材 URI（图片内容未能加载）：${intent.references.joinToString("；")}")
         }
         append("请根据上述需求生成拍摄计划 JSON。")
     }

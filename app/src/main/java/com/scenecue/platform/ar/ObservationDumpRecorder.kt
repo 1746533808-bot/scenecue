@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -103,24 +104,29 @@ class ObservationDumpRecorder(
             if (writeDepthBinary(depth, depthFile)) {
                 depthRef = "depth/${depthFile.name}"
                 depthCounter.incrementAndGet()
-                if (depth.confidence != null) {
+                val confidence = depth.copyConfidence()
+                if (confidence != null) {
                     val confFile = File(confidenceDir, "${frame.frameId}.bin")
-                    confFile.writeBytes(depth.confidence)
+                    confFile.writeBytes(confidence)
                     confidenceRef = "confidence/${confFile.name}"
                 }
             }
         }
         var keyframeRef: String? = null
-        if (frame.keyframeRgbJpeg != null && keyframeCounter.get() < maxKeyframes) {
-            val jpgFile = File(keyframesDir, "${frame.frameId}.jpg")
-            jpgFile.writeBytes(frame.keyframeRgbJpeg)
-            keyframeRef = "keyframes/${jpgFile.name}"
-            keyframeCounter.incrementAndGet()
+        if (frame.hasKeyframe && keyframeCounter.get() < maxKeyframes) {
+            val jpeg = frame.keyframeRgbJpeg
+            if (jpeg != null) {
+                val jpgFile = File(keyframesDir, "${frame.frameId}.jpg")
+                jpgFile.writeBytes(jpeg)
+                keyframeRef = "keyframes/${jpgFile.name}"
+                keyframeCounter.incrementAndGet()
+            }
         }
         val json = buildJsonObject {
             put("frameId", frame.frameId)
             put("timestampNs", frame.timestampNs)
             put("tracking", frame.tracking.name)
+            put("sessionState", frame.sessionState.name)
             put("cameraPose", poseJson(frame.cameraPose.tx, frame.cameraPose.ty, frame.cameraPose.tz, frame.cameraPose.qx, frame.cameraPose.qy, frame.cameraPose.qz, frame.cameraPose.qw))
             put("intrinsics", buildJsonObject {
                 put("fx", frame.intrinsics.fx)
@@ -130,6 +136,55 @@ class ObservationDumpRecorder(
                 put("width", frame.intrinsics.width)
                 put("height", frame.intrinsics.height)
             })
+            put("calibration", buildJsonObject {
+                put("coordinateSystem", frame.calibration.coordinateSystem)
+                put("cameraAxes", frame.calibration.cameraAxes)
+                put("calibrationVersion", frame.calibration.calibrationVersion)
+                put("distortionModel", frame.calibration.distortionModel)
+                put("distortionCoefficients", buildJsonArray {
+                    frame.calibration.distortionCoefficients.forEach { add(JsonPrimitive(it)) }
+                })
+            })
+            frame.rgb?.let { rgb ->
+                put("rgb", buildJsonObject {
+                    put("width", rgb.width)
+                    put("height", rgb.height)
+                    put("rotationDegrees", rgb.rotationDegrees)
+                    put("cropLeft", rgb.cropLeft)
+                    put("cropTop", rgb.cropTop)
+                    put("cropRight", rgb.cropRight)
+                    put("cropBottom", rgb.cropBottom)
+                    put("lensProfileId", rgb.lensProfileId)
+                    put("timestampNs", rgb.timestampNs)
+                })
+            }
+            frame.depthAlignment?.let { align ->
+                put("depthAlignment", buildJsonObject {
+                    put("mode", align.mode)
+                    put("sourceWidth", align.sourceWidth)
+                    put("sourceHeight", align.sourceHeight)
+                    put("targetWidth", align.targetWidth)
+                    put("targetHeight", align.targetHeight)
+                    put("timestampNs", align.timestampNs?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put("confidenceTimestampNs", align.confidenceTimestampNs?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put("alignedToRgb", align.alignedToRgb)
+                    put("timestampDeltaFromRgbMs", align.timestampDeltaFromRgbMs?.let { JsonPrimitive(it) } ?: JsonNull)
+                })
+            }
+            frame.quality?.let { q ->
+                put("quality", buildJsonObject {
+                    put("tracking", q.tracking.name)
+                    put("sessionState", q.sessionState.name)
+                    put("rgbAvailable", q.rgbAvailable)
+                    put("depthAvailable", q.depthAvailable)
+                    put("depthValidRatio", q.depthValidRatio)
+                    put("depthConfidenceMean", q.depthConfidenceMean)
+                    put("depthConfidenceHighRatio", q.depthConfidenceHighRatio)
+                    put("rgbDepthTimestampDeltaMs", q.rgbDepthTimestampDeltaMs?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put("timestampsAligned", q.timestampsAligned)
+                    put("depthToRgbAligned", q.depthToRgbAligned)
+                })
+            }
             put("depth", if (frame.depth != null) {
                 buildJsonObject {
                     put("width", frame.depth.width)
@@ -195,10 +250,11 @@ class ObservationDumpRecorder(
     private fun writeDepthBinary(depth: DepthBuffer, file: File): Boolean {
         return runCatching {
             val expected = depth.width * depth.height
-            if (expected <= 0 || depth.depthMm.size < expected) return false
+            if (expected <= 0 || depth.depthCount < expected) return false
+            val depthCopy = depth.copyDepthMm()
             val buffer = ByteBuffer.allocate(expected * 2).order(ByteOrder.LITTLE_ENDIAN)
             val shorts = buffer.asShortBuffer()
-            shorts.put(depth.depthMm, 0, expected)
+            shorts.put(depthCopy, 0, expected)
             file.writeBytes(buffer.array())
             true
         }.getOrDefault(false)

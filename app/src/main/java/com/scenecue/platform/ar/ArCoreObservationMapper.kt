@@ -11,12 +11,18 @@ import com.scenecue.domain.model.CameraIntrinsics as DomainCameraIntrinsics
 import com.scenecue.domain.model.Pose as ContractPose
 import com.scenecue.domain.model.TrackingStatus
 import com.scenecue.spatial.ar.ArCoreCoordinateMath
+import com.scenecue.spatial.contract.CalibrationMetadata
+import com.scenecue.spatial.contract.DepthAlignmentMetadata
 import com.scenecue.spatial.contract.DepthBuffer
 import com.scenecue.spatial.contract.DetectedPlane
 import com.scenecue.spatial.contract.ImuAttitude
 import com.scenecue.spatial.contract.ObservedSubject2D
 import com.scenecue.spatial.contract.PlaneOrientation
+import com.scenecue.spatial.contract.RgbFrameMetadata
 import com.scenecue.spatial.contract.SpatialObservationFrame
+import com.scenecue.spatial.contract.SpatialObservationQuality
+import com.scenecue.spatial.contract.SpatialSessionState
+import kotlin.math.abs
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -180,8 +186,17 @@ object ArCoreObservationMapper {
         val depthInfo: String,
         val confidenceInfo: String,
         val nonzeroCount: Int,
-        val totalCount: Int
-    )
+        val totalCount: Int,
+        val sourceWidth: Int = 0,
+        val sourceHeight: Int = 0,
+        val depthTimestampNs: Long? = null,
+        val confidenceTimestampNs: Long? = null,
+        val confidenceMean: Float = 0f,
+        val confidenceHighRatio: Float = 0f,
+        val confidenceAvailable: Boolean = false
+    ) {
+        val validRatio: Float get() = if (totalCount > 0) nonzeroCount.toFloat() / totalCount else 0f
+    }
 
     /**
      * Acquires depth16 + raw confidence from the ARCore Frame and resamples them to the
@@ -200,11 +215,13 @@ object ArCoreObservationMapper {
         var rawDepth: ShortArray? = null
         var rawDepthW = 0
         var rawDepthH = 0
+        var depthTimestampNs: Long? = null
         try {
             val depthImage = frame.acquireDepthImage16Bits()
             try {
                 rawDepthW = depthImage.width
                 rawDepthH = depthImage.height
+                depthTimestampNs = depthImage.timestamp
                 rawDepth = readDepthRaw(depthImage)
                 total = rawDepth?.size ?: 0
                 if (rawDepth != null) {
@@ -213,7 +230,7 @@ object ArCoreObservationMapper {
                     }
                 }
                 depthInfo = "depth16=${depthImage.width}x${depthImage.height} format=${depthImage.format} " +
-                    "planes=${depthImage.planes.size} nonzero=$nonzero/$total"
+                    "planes=${depthImage.planes.size} nonzero=$nonzero/$total tsNs=$depthTimestampNs"
             } finally {
                 depthImage.close()
             }
@@ -227,14 +244,34 @@ object ArCoreObservationMapper {
         var rawConfidence: ByteArray? = null
         var rawConfW = 0
         var rawConfH = 0
+        var confidenceTimestampNs: Long? = null
+        var confidenceMean = 0f
+        var confidenceHighRatio = 0f
+        var confidenceAvailable = false
         try {
             val confidenceImage = frame.acquireRawDepthConfidenceImage()
             try {
                 rawConfW = confidenceImage.width
                 rawConfH = confidenceImage.height
+                confidenceTimestampNs = confidenceImage.timestamp
                 rawConfidence = readConfidenceRaw(confidenceImage)
+                if (rawConfidence != null && rawConfidence.isNotEmpty()) {
+                    var sum = 0L
+                    var high = 0
+                    for (b in rawConfidence) {
+                        val v = b.toInt() and 0xFF
+                        sum += v
+                        if (v >= 128) high++
+                    }
+                    confidenceMean = (sum.toFloat() / rawConfidence.size) / 255f
+                    confidenceHighRatio = high.toFloat() / rawConfidence.size
+                    confidenceAvailable = true
+                }
                 confidenceInfo = "rawConfidence=${confidenceImage.width}x${confidenceImage.height} " +
-                    "format=${confidenceImage.format} bytes=${rawConfidence?.size ?: 0}"
+                    "format=${confidenceImage.format} bytes=${rawConfidence?.size ?: 0} " +
+                    "mean=${String.format(java.util.Locale.US, "%.2f", confidenceMean)} " +
+                    "highRatio=${String.format(java.util.Locale.US, "%.2f", confidenceHighRatio)} " +
+                    "tsNs=$confidenceTimestampNs"
             } finally {
                 confidenceImage.close()
             }
@@ -264,7 +301,52 @@ object ArCoreObservationMapper {
                 confidence = resampled.confidence
             )
         }
-        return DepthSample(depthBuffer, depthInfo, confidenceInfo, nonzero, total)
+        return DepthSample(
+            depth = depthBuffer,
+            depthInfo = depthInfo,
+            confidenceInfo = confidenceInfo,
+            nonzeroCount = nonzero,
+            totalCount = total,
+            sourceWidth = rawDepthW,
+            sourceHeight = rawDepthH,
+            depthTimestampNs = depthTimestampNs,
+            confidenceTimestampNs = confidenceTimestampNs,
+            confidenceMean = confidenceMean,
+            confidenceHighRatio = confidenceHighRatio,
+            confidenceAvailable = confidenceAvailable
+        )
+    }
+
+    fun buildQuality(
+        tracking: TrackingStatus,
+        sessionState: SpatialSessionState,
+        rgbAvailable: Boolean,
+        rgbTimestampNs: Long?,
+        depthSample: DepthSample,
+        targetWidth: Int,
+        targetHeight: Int
+    ): SpatialObservationQuality {
+        val deltaMs = if (rgbTimestampNs != null && depthSample.depthTimestampNs != null) {
+            abs(rgbTimestampNs - depthSample.depthTimestampNs) / 1_000_000f
+        } else {
+            null
+        }
+        val depthAvailable = depthSample.depth != null
+        val aligned = depthAvailable &&
+            depthSample.depth?.width == targetWidth &&
+            depthSample.depth?.height == targetHeight
+        return SpatialObservationQuality(
+            tracking = tracking,
+            sessionState = sessionState,
+            rgbAvailable = rgbAvailable,
+            depthAvailable = depthAvailable,
+            depthValidRatio = depthSample.validRatio,
+            depthConfidenceMean = depthSample.confidenceMean,
+            depthConfidenceHighRatio = depthSample.confidenceHighRatio,
+            rgbDepthTimestampDeltaMs = deltaMs,
+            timestampsAligned = deltaMs != null && deltaMs <= 34f,
+            depthToRgbAligned = aligned
+        )
     }
 
     fun buildObservation(
@@ -277,7 +359,12 @@ object ArCoreObservationMapper {
         planes: List<DetectedPlane>,
         imu: ImuAttitude?,
         subjects2D: List<ObservedSubject2D>,
-        keyframeJpeg: ByteArray?
+        keyframeJpeg: ByteArray?,
+        rgb: RgbFrameMetadata? = null,
+        depthAlignment: DepthAlignmentMetadata? = null,
+        calibration: CalibrationMetadata = CalibrationMetadata(),
+        sessionState: SpatialSessionState = SpatialSessionState.RUNNING,
+        quality: SpatialObservationQuality? = null
     ): SpatialObservationFrame {
         return SpatialObservationFrame(
             frameId = frameId,
@@ -289,7 +376,12 @@ object ArCoreObservationMapper {
             planes = planes,
             imu = imu,
             subjects2D = subjects2D,
-            keyframeRgbJpeg = keyframeJpeg
+            keyframeRgbJpeg = keyframeJpeg,
+            rgb = rgb,
+            depthAlignment = depthAlignment,
+            calibration = calibration,
+            sessionState = sessionState,
+            quality = quality
         )
     }
 }

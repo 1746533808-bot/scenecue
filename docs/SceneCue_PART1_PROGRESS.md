@@ -96,17 +96,33 @@
   - CameraX + 真实 DeepSeek 连续运行 188s，每 15s 采样一次共 10 次；Activity 始终保持前台；预览 frameId 3 秒内从 991 → 1011，分析对应 frameId 964 → 978（请求持续完成并更新）；`adb logcat` 精确搜索 `FATAL EXCEPTION` 为 0。
   - 说明：本次仅静态桌面场景、未做移动相机/录像并发压力；完整的移动场景 + 录像并发 3 分钟复核仍建议后续补测。
 
+### 1.10 空间观测契约收紧、真机元数据验证与参考图多模态输入（本轮完成）
+- **契约修订**（`spatial/contract/SpatialContract.kt`）：
+  - `DepthBuffer` 改为不可变类：构造时防御性复制 `depthMm/confidence`，仅暴露 `depthAt/confidenceAt/copyDepthMm/copyConfidence/depthCount/hasConfidence`，外部修改原数组或导出副本不会影响已有观测；
+  - `SpatialObservationFrame` 改为不可变类：`planes` 与 `subjects2D` 使用 `Collections.unmodifiableList` 且构造时防御性复制，关键帧 JPEG 仅在构造时复制、getter 返回新副本，避免跨线程异步建图/渲染时被原调用方修改；
+  - 新增 `RgbFrameMetadata`（width/height/rotationDegrees/归一化 crop 四边/lensProfileId/timestampNs）、`DepthAlignmentMetadata`（对齐模式、源/目标尺寸、depth/confidence 时间戳、是否对齐、相对 RGB 时间差 ms）、`CalibrationMetadata`（坐标系、CV 相机轴、calibrationVersion、畸变模型/系数）、`SpatialSessionState`（INACTIVE/INITIALIZING/RUNNING/PAUSED/DEGRADED/ERROR）、`SpatialObservationQuality`（tracking、sessionState、rgbAvailable、depthAvailable、depthValidRatio、depthConfidenceMean、depthConfidenceHighRatio、rgbDepthTimestampDeltaMs、timestampsAligned、depthToRgbAligned）；
+  - `SpatialCapabilities` 明确仅表示设备能力；会话状态与逐帧质量分别由 `sessionState`/`quality` 和观测帧携带，避免“设备支持 Depth 就默认当前帧可靠”。
+- **ARCore 真机数据填充与验证**：
+  - `ArCoreObservationMapper` 采集 RGB 图像 timestamp、cropRect 归一化、`arcore-cpu-640x480-raw` lensProfileId；采集 depth/confidence 各自 `Image.timestamp`；计算深度有效像素比例、置信度均值/高置信比例（>=128）；输出 `DepthAlignmentMetadata` 与 `SpatialObservationQuality`；
+  - 探针报告新增 `metadata=` 行：真机实测 `rgbTs=depthTs=confTs`（`deltaMs=0.00`）、`aligned=true`、`calib=arcore-pinhole-cv-v1`；当前桌面/暗场帧实测 `valid=0.00 confMean=0.00 confHigh=0.00`，验证了“设备能力 AR_DEPTH ≠ 当前帧深度可靠”的分离；此前亮场样本深度非零（约 3501mm）且 confidence 有效；
+  - 离线观测包 `frames.jsonl` 已写入 `sessionState/calibration/rgb/depthAlignment/quality`，并保持 depth/confidence/keyframe 文件导出；`ObservationDumpRecorder` 使用不可变副本读取。
+- **参考图多模态输入**：
+  - 新增 `platform/media/ReferenceImageLoader`：通过 ContentResolver 读取用户选择的参考图，最长边缩放到 768px、JPEG 75 重编码（失败返回 null）；
+  - `SceneCuePlanService` 支持 `image_url` 多模态消息：已加载参考图会以 `data:image/jpeg;base64,...` 与文本一起发给模型，prompt 说明“已附上 N 张参考图，请结合图片内容理解主体、构图、风格与镜头需求”；加载失败则退回 URI 文本说明；
+  - 单测 `referenceImagesAreSentAsMultimodalContent` 验证 payload 包含 `image_url`、base64 数据与数量提示。
+- 单测：新增不可变性与元数据离线包断言、参考图多模态测试；全量 **132 tests, 0 failed / 2 skipped**（130 常规 + 2 opt-in skipped）。
+- 真机：最新 APK 已安装；ARCore 探针使用新契约正常运行并输出 metadata/quality；返回 MainActivity 后用户项目与相机链路正常。
+
 ## 2. 第一部分尚未完成项（下一步）
 
 1. **2D 构图真机人物入镜确认**：主链路已接入，但当前真机镜头无人物，`CompositionHintChip` 的实际人物框/构图提示显示还需用人物入镜复测一次。
-2. **参考图多模态输入**：参考图当前仅选择并把 URI 传入计划 prompt，图片内容尚未送入 VLM/LLM 多模态接口。
-3. **移动场景 + 录像并发 3 分钟复核**：静态 188s 真实 API 稳定性已通过；移动相机/光线变化/遮挡 + 录制并发压力仍需专项复核。
-4. **真实 ASR**：`SpeechInput` 仍为 `UnavailableSpeechInput`；当前 PLV110 无系统 RecognitionService，需接云端/离线 ASR + VAD。
-5. **真实 SpatialEngine 与 VirtualPreviewPacket 联调**：第一部分契约、NoOp 注入、AR_3D 状态流转与 HUD 消费已就绪；等待第二部分 `:spatial-core` 算法与 `:spatial-viz` 渲染输出后替换 NoOp 并联调 `applySemanticRanking`。
-6. **BackendProvider 与密钥安全**：当前仍为 debug 直连 API Key，正式交付前替换为后端短期凭证并移除 release 直连路径。
-7. **AR 平面列表验证**：当前测试场景 `planes total=0`，需在纹理/地面更明显的场景验证平面输出进入 `planes` 与离线数据包。
-8. **`:spatial-core` 模块抽离**：契约目前位于 `:app` 纯 Kotlin 包，后续按 M0 抽独立模块。
-9. **AR 视频录制音频权限/异常边界**：已验证视频+音频 mux 成功；需补测拒绝音频权限、短录制（<1s）、mux 失败回退视频-only 的边界场景。
+2. **移动场景 + 录像并发 3 分钟复核**：静态 188s 真实 API 稳定性已通过；移动相机/光线变化/遮挡 + 录制并发压力仍需专项复核。
+3. **真实 ASR**：`SpeechInput` 仍为 `UnavailableSpeechInput`；当前 PLV110 无系统 RecognitionService，需接云端/离线 ASR + VAD。
+4. **真实 SpatialEngine 与 VirtualPreviewPacket 联调**：第一部分契约（含元数据/不可变封装/质量分层）、NoOp 注入、AR_3D 状态流转与 HUD 消费已就绪；等待第二部分 `:spatial-core` 算法与 `:spatial-viz` 渲染输出后替换 NoOp 并联调 `applySemanticRanking`。
+5. **BackendProvider 与密钥安全**：当前仍为 debug 直连 API Key，正式交付前替换为后端短期凭证并移除 release 直连路径。
+6. **AR 平面列表验证**：当前测试场景 `planes total=0`，需在纹理/地面更明显的场景验证平面输出进入 `planes` 与离线数据包。
+7. **`:spatial-core` 模块抽离**：契约目前位于 `:app` 纯 Kotlin 包，后续按 M0 抽独立模块。
+8. **AR 视频录制音频权限/异常边界**：已验证视频+音频 mux 成功；需补测拒绝音频权限、短录制（<1s）、mux 失败回退视频-only 的边界场景。
 
 ## 3. 复现命令
 
