@@ -159,7 +159,34 @@ class PhaseReducerTest {
         assertEquals(DirectorPhase.POSITIONING, result.state.phase)
         assertEquals(TrackingStatus.LOST, result.state.tracking)
         assertFalse(result.state.guidanceEnabled)
+        assertEquals(RuntimeMode.CAMERA_2D, result.state.runtimeMode)
         assertEquals(null, result.state.activeCandidateId)
+    }
+
+    @Test
+    fun enterAr3DThenArrivalSwitchesTo2DFineTune() {
+        val ready2d = baseState(
+            DirectorPhase.POSITIONING,
+            runtimeMode = RuntimeMode.CAMERA_2D,
+            tracking = TrackingStatus.UNKNOWN
+        )
+        val ar = reduce(ready2d, DirectorEvent.EnterAr3D)
+        assertTrue(ar.accepted)
+        assertEquals(RuntimeMode.AR_3D, ar.state.runtimeMode)
+        assertEquals(TrackingStatus.TRACKING, ar.state.tracking)
+        assertTrue(ar.state.guidanceEnabled)
+
+        val arrived = reduce(ar.state, DirectorEvent.TargetReached("candidate-ar"))
+        assertTrue(arrived.accepted)
+        assertEquals(DirectorPhase.READY_TO_CAPTURE, arrived.state.phase)
+
+        val fineTune = reduce(arrived.state, DirectorEvent.Enter2DFineTune("arrived"))
+        assertTrue(fineTune.accepted)
+        assertEquals(RuntimeMode.CAMERA_2D, fineTune.state.runtimeMode)
+        assertEquals(TrackingStatus.UNKNOWN, fineTune.state.tracking)
+        assertFalse(fineTune.state.guidanceEnabled)
+        assertEquals(DirectorPhase.READY_TO_CAPTURE, fineTune.state.phase)
+        assertEquals("arrived", fineTune.state.lastDecisionSummary)
     }
 
     @Test

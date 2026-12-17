@@ -15,6 +15,7 @@ import com.scenecue.domain.model.Take
 import com.scenecue.platform.camera.CameraControlState
 import com.scenecue.spatial.contract.ImuAttitude
 import com.scenecue.spatial.contract.ObservedSubject2D
+import com.scenecue.spatial.contract.SpatialGuidanceState
 
 data class ShotItem(
     val sceneId: String,
@@ -68,7 +69,8 @@ data class LiveUiState(
     val selectedSubjectId: String? = null,
     val projects: List<ProjectSummary> = emptyList(),
     val referenceImages: List<String> = emptyList(),
-    val singleShotMode: Boolean = false
+    val singleShotMode: Boolean = false,
+    val spatialGuidance: SpatialGuidanceState = SpatialGuidanceState()
 )
 
 fun Project.toShotItems(): List<ShotItem> =

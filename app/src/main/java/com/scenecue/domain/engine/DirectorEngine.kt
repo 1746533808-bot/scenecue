@@ -106,6 +106,14 @@ class DirectorEngine(
         onEvent(DirectorEvent.StopLive)
     }
 
+    fun enterAr3D() {
+        onEvent(DirectorEvent.EnterAr3D)
+    }
+
+    fun enter2DFineTune(reason: String? = null) {
+        onEvent(DirectorEvent.Enter2DFineTune(reason))
+    }
+
     fun enterDialogueMode() {
         onEvent(DirectorEvent.EnterDialogueMode)
     }

@@ -18,6 +18,18 @@ class ArCoreCapabilityProbe(private val context: Context) {
         ArCoreApk.getInstance().checkAvailability(context)
     }.getOrDefault(ArCoreApk.Availability.UNKNOWN_ERROR)
 
+    fun probeAvailability(): SpatialCapabilities {
+        val availability = availability()
+        val installed = availability == ArCoreApk.Availability.SUPPORTED_INSTALLED
+        return SpatialCapabilities(
+            tier = if (installed) SpatialTier.AR_6DOF else SpatialTier.UNSUPPORTED,
+            arCoreInstalled = installed,
+            depthSupported = false,
+            concurrentVideoSupported = false,
+            reason = "availability-only probe: ${availability.name}; depth not probed"
+        )
+    }
+
     fun probe(): SpatialCapabilities {
         val availability = availability()
         val installed = availability == ArCoreApk.Availability.SUPPORTED_INSTALLED

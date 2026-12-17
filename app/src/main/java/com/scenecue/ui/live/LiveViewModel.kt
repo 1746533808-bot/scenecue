@@ -35,6 +35,8 @@ import com.scenecue.domain.model.CoverageReport
 import com.scenecue.domain.model.CreativeIntent
 import com.scenecue.domain.model.DirectorPhase
 import com.scenecue.domain.model.Project
+import com.scenecue.domain.model.RuntimeMode
+import com.scenecue.domain.model.TrackingStatus
 import com.scenecue.domain.model.toSummary
 import com.scenecue.domain.model.ShotMediaType
 import com.scenecue.domain.model.ShotOverride
@@ -46,8 +48,11 @@ import com.scenecue.domain.plan.PlanEditor
 import com.scenecue.domain.plan.PlanSource
 import com.scenecue.platform.perception.MlKitSubjectDetector
 import com.scenecue.platform.sensor.ImuSensorController
+import com.scenecue.spatial.contract.GuidancePhase
 import com.scenecue.spatial.contract.ImuAttitude
 import com.scenecue.spatial.contract.ObservedSubject2D
+import com.scenecue.spatial.contract.SpatialGuidanceState
+import com.scenecue.platform.ar.ArCoreCapabilityProbe
 import com.scenecue.platform.camera.CameraCaptureMode
 import com.scenecue.platform.media.JpegFrameMetricsExtractor
 import com.scenecue.platform.media.VideoFileFrameSource
@@ -128,6 +133,13 @@ class LiveViewModel(
             }
         }
         runCatching { imuSensor.start() }
+        resetSpatialSession()
+        viewModelScope.launch {
+            container.spatialEngine.guidanceState.collect { guidance ->
+                _ui.update { it.copy(spatialGuidance = guidance) }
+                applySpatialGuidanceToDirector(guidance)
+            }
+        }
         viewModelScope.launch {
             container.cameraController.controlState.collect { controls ->
                 _ui.update { it.copy(cameraControls = controls) }
@@ -136,6 +148,64 @@ class LiveViewModel(
         viewModelScope.launch {
             restoreLatestProjectIfAny()
             refreshProjectsInternal()
+        }
+    }
+
+    private fun resetSpatialSession() {
+        runCatching {
+            val capabilities = ArCoreCapabilityProbe(context).probeAvailability()
+            container.spatialEngine.resetSession(capabilities)
+        }.onFailure { error ->
+            _ui.update {
+                it.copy(
+                    spatialGuidance = it.spatialGuidance.copy(
+                        degradeReason = "spatial reset failed: ${error.message ?: error::class.java.simpleName}"
+                    )
+                )
+            }
+        }
+    }
+
+    private fun applySpatialGuidanceToDirector(guidance: SpatialGuidanceState) {
+        val director = engine.state.value
+        if (director.phase != DirectorPhase.POSITIONING &&
+            director.phase != DirectorPhase.READY_TO_CAPTURE
+        ) {
+            return
+        }
+        when (guidance.phase) {
+            GuidancePhase.NAVIGATING, GuidancePhase.SEARCHING_CANDIDATE -> {
+                if (guidance.tracking == TrackingStatus.TRACKING &&
+                    director.runtimeMode != RuntimeMode.AR_3D
+                ) {
+                    engine.enterAr3D()
+                }
+            }
+            GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE -> {
+                if (director.runtimeMode == RuntimeMode.AR_3D) {
+                    if (director.phase == DirectorPhase.POSITIONING) {
+                        engine.onEvent(
+                            DirectorEvent.TargetReached(
+                                guidance.activeCandidate?.candidateId ?: "spatial-candidate"
+                            )
+                        )
+                    }
+                    if (engine.state.value.phase == DirectorPhase.READY_TO_CAPTURE) {
+                        engine.enter2DFineTune("arrived_for_2d_fine_tune")
+                    }
+                }
+            }
+            GuidancePhase.DEGRADED_TRACKING_LOST -> {
+                if (director.runtimeMode == RuntimeMode.AR_3D) {
+                    engine.onEvent(DirectorEvent.TrackingLost)
+                }
+            }
+            GuidancePhase.NO_VALID_CANDIDATE -> {
+                if (director.runtimeMode == RuntimeMode.AR_3D) {
+                    engine.enter2DFineTune("no_valid_candidate")
+                }
+            }
+            else -> Unit
         }
     }
 

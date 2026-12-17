@@ -81,20 +81,32 @@
 - 跟踪：`tracking=TRACKING/NONE`；内参 `fx=438.7 fy=439.0 cx=319.7 cy=240.2`；640×480 YUV420 相机帧可转 JPEG。
 - 深度：`depth16=160x90 format=48` 有数据，重采样后 640×480；rawConfidence 160×90 → 640×480 Y8。
 - 24 秒观测数据包：`frames=47, depth=39, keyframes=41, truncated=false`，adb pull 112 文件约 34.5MB；验证 `tracking=TRACKING` 39 帧、深度值约 3501mm、置信度最大 93、keyframe `FF D8 FF E0` 合法 JPEG。
-- 单测：**129 tests, 0 failed / 2 skipped**（127 常规 + 2 opt-in skipped）。
+- 单测：**130 tests, 0 failed / 2 skipped**（128 常规 + 2 opt-in skipped）。
+
+### 1.9 SpatialGuidanceState 注入、AR_3D 状态流转、真机导出与 3 分钟稳定性复核（本轮完成）
+- **空间状态注入与 AR_3D 流转（NoOp/Mock 可用）**：
+  - `DirectorEvent`/`PhaseReducer`/`DirectorEngine` 新增 `EnterAr3D`、`Enter2DFineTune(reason)`；`TrackingLost` 会降级 `runtimeMode=CAMERA_2D`；`EnterAr3D` 仅在 POSITIONING/READY_TO_CAPTURE 且有 shot 时生效，并设置 `AR_3D/TRACKING/guidanceEnabled=true`；`Enter2DFineTune` 切回 `CAMERA_2D/UNKNOWN/guidanceEnabled=false`。
+  - `LiveViewModel` 启动时用 `ArCoreCapabilityProbe.probeAvailability()` 调用 `spatialEngine.resetSession`，并收集 `container.spatialEngine.guidanceState` 写入 `LiveUiState.spatialGuidance`；根据第二部分契约映射：`NAVIGATING/SEARCHING_CANDIDATE + TRACKING -> EnterAr3D`，`ARRIVED_FOR_2D_FINE_TUNE -> TargetReached + Enter2DFineTune`，`DEGRADED_TRACKING_LOST -> TrackingLost`，`NO_VALID_CANDIDATE -> Enter2DFineTune`。
+  - `LiveUiState.spatialGuidance` 接入 HUD 与详情：`计划/详情` 新增“空间导演状态（第二部分契约）”卡片，显示 phase/tracking/mapVersion/候选评分/导航距离/降级原因；HUD 在 `phase != INACTIVE` 时显示 `空间导航：...` 提示条（NoOp 下不显示）。
+  - 单测：`enterAr3DThenArrivalSwitchesTo2DFineTune`、`trackingLossDemotesReadyAndClearsGuides` 增加 `CAMERA_2D` 断言；全量 **130 tests, 0 failed / 2 skipped**。真机详情页实测显示 `phase=INACTIVE · tracking=UNKNOWN · mapVersion=0` 与 `SpatialEngine NoOp: waiting for spatial-core implementation`。
+- **真机素材导出验收**：
+  - 切到旧测试项目 `操场全景拍摄计划`（planVersion 2）实拍照片 → 接受 Take（coverage `1/4`）→ 点击“导出已接受素材”。
+  - 生成素材包 `exports/project-f068...-20261217-230725/`：`media/take-9e3e35fa...jpg`、`manifest.json`、`manifest.md`；相册生成 `/sdcard/Pictures/SceneCue/操场全景拍摄计划_take-9e3e35f.jpg`（约 1.68MB）。验证后切回用户项目 `操场全景建立镜头`。
+- **3 分钟稳定性复核（静态场景）**：
+  - CameraX + 真实 DeepSeek 连续运行 188s，每 15s 采样一次共 10 次；Activity 始终保持前台；预览 frameId 3 秒内从 991 → 1011，分析对应 frameId 964 → 978（请求持续完成并更新）；`adb logcat` 精确搜索 `FATAL EXCEPTION` 为 0。
+  - 说明：本次仅静态桌面场景、未做移动相机/录像并发压力；完整的移动场景 + 录像并发 3 分钟复核仍建议后续补测。
 
 ## 2. 第一部分尚未完成项（下一步）
 
 1. **2D 构图真机人物入镜确认**：主链路已接入，但当前真机镜头无人物，`CompositionHintChip` 的实际人物框/构图提示显示还需用人物入镜复测一次。
-2. **计划编辑与多项目管理增强**：镜头编辑/增删/调序、单镜头直拍、参考图选择、多项目列表/切换/重命名/删除已实现；参考图内容尚未进入多模态模型输入（当前仅 URI 传入 prompt）。
-3. **3 分钟连续稳定性与录像并发复核**：CameraX + 真实 DeepSeek 连续运行 ≥3 分钟、超时/降频保护未做；本轮只做了 ARCore 5 秒录制与观测验证。
+2. **参考图多模态输入**：参考图当前仅选择并把 URI 传入计划 prompt，图片内容尚未送入 VLM/LLM 多模态接口。
+3. **移动场景 + 录像并发 3 分钟复核**：静态 188s 真实 API 稳定性已通过；移动相机/光线变化/遮挡 + 录制并发压力仍需专项复核。
 4. **真实 ASR**：`SpeechInput` 仍为 `UnavailableSpeechInput`；当前 PLV110 无系统 RecognitionService，需接云端/离线 ASR + VAD。
-5. **SpatialGuidanceState 端到端注入**：契约与 `NoOpSpatialEngine` 已挂载，但 HUD 尚未消费 `guidanceState`，`SCOUTING → POSITIONING(AR_3D) → READY_TO_CAPTURE` 空间状态流转未接。
-6. **导出的真机验收**：`ProjectExporter` 已编译与单测 manifest，但尚未在真机上用已接受 Take 实际执行“相册 + 素材包”导出验证。
-7. **`VirtualPreviewPacket` VLM 候选排序**：等待第二部分 `:spatial-core`/渲染输出，接口已预留。
-8. **BackendProvider 与密钥安全**：当前仍为 debug 直连 API Key，正式交付前替换。
-9. **AR 平面列表验证**：当前测试场景 `planes total=0`，需在纹理/地面更明显的场景验证平面输出进入 `planes` 与离线数据包。
-10. **`:spatial-core` 模块抽离**：契约目前位于 `:app` 纯 Kotlin 包，后续按 M0 抽独立模块。
+5. **真实 SpatialEngine 与 VirtualPreviewPacket 联调**：第一部分契约、NoOp 注入、AR_3D 状态流转与 HUD 消费已就绪；等待第二部分 `:spatial-core` 算法与 `:spatial-viz` 渲染输出后替换 NoOp 并联调 `applySemanticRanking`。
+6. **BackendProvider 与密钥安全**：当前仍为 debug 直连 API Key，正式交付前替换为后端短期凭证并移除 release 直连路径。
+7. **AR 平面列表验证**：当前测试场景 `planes total=0`，需在纹理/地面更明显的场景验证平面输出进入 `planes` 与离线数据包。
+8. **`:spatial-core` 模块抽离**：契约目前位于 `:app` 纯 Kotlin 包，后续按 M0 抽独立模块。
+9. **AR 视频录制音频权限/异常边界**：已验证视频+音频 mux 成功；需补测拒绝音频权限、短录制（<1s）、mux 失败回退视频-only 的边界场景。
 
 ## 3. 复现命令
 

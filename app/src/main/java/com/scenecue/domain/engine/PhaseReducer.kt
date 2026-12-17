@@ -33,6 +33,8 @@ object PhaseReducer {
             DirectorEvent.StartScouting -> onStartScouting(state, context)
             DirectorEvent.MapReady -> onMapReady(state, context)
             DirectorEvent.Use2D -> onUse2D(state, context)
+            DirectorEvent.EnterAr3D -> onEnterAr3D(state)
+            is DirectorEvent.Enter2DFineTune -> onEnter2DFineTune(state, event)
             is DirectorEvent.TargetReached -> onTargetReached(state, event)
             is DirectorEvent.TargetLost -> onTargetLost(state, event)
             is DirectorEvent.CandidateRejected -> onCandidateRejected(state, event)
@@ -366,6 +368,44 @@ object PhaseReducer {
         return DirectorTransition(next)
     }
 
+    private fun onEnterAr3D(state: DirectorState): DirectorTransition {
+        if (state.phase != DirectorPhase.POSITIONING &&
+            state.phase != DirectorPhase.READY_TO_CAPTURE
+        ) {
+            return reject(state, "EnterAr3D is only valid in POSITIONING or READY_TO_CAPTURE")
+        }
+        if (state.shotId == null) return reject(state, "No active shot")
+        return DirectorTransition(
+            state = state.copy(
+                runtimeMode = RuntimeMode.AR_3D,
+                tracking = TrackingStatus.TRACKING,
+                guidanceEnabled = true,
+                lastError = null
+            )
+        )
+    }
+
+    private fun onEnter2DFineTune(
+        state: DirectorState,
+        event: DirectorEvent.Enter2DFineTune
+    ): DirectorTransition {
+        if (state.phase != DirectorPhase.POSITIONING &&
+            state.phase != DirectorPhase.READY_TO_CAPTURE
+        ) {
+            return reject(state, "Enter2DFineTune is only valid in POSITIONING or READY_TO_CAPTURE")
+        }
+        return DirectorTransition(
+            state = state.copy(
+                runtimeMode = RuntimeMode.CAMERA_2D,
+                tracking = TrackingStatus.UNKNOWN,
+                guidanceEnabled = false,
+                activeCandidateId = null,
+                lastDecisionSummary = event.reason ?: state.lastDecisionSummary,
+                lastError = null
+            )
+        )
+    }
+
     private fun onTargetReached(
         state: DirectorState,
         event: DirectorEvent.TargetReached
@@ -457,6 +497,7 @@ object PhaseReducer {
         }
         return DirectorTransition(
             state = state.copy(
+                runtimeMode = RuntimeMode.CAMERA_2D,
                 tracking = TrackingStatus.LOST,
                 guidanceEnabled = false,
                 activeCandidateId = null,

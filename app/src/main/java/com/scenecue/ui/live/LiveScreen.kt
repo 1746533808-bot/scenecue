@@ -133,6 +133,8 @@ import com.scenecue.domain.model.ShotMediaType
 import com.scenecue.domain.model.Take
 import com.scenecue.platform.camera.CameraCaptureMode
 import com.scenecue.platform.camera.CameraControlState
+import com.scenecue.spatial.contract.GuidancePhase
+import com.scenecue.spatial.contract.SpatialGuidanceState
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -732,6 +734,25 @@ private fun LiveHud(
                             )
                         }
                     }
+                    if (uiState.spatialGuidance.phase != GuidancePhase.INACTIVE) {
+                        if (landscape) {
+                            Box(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                                SpatialGuidanceChip(
+                                    guidance = uiState.spatialGuidance,
+                                    modifier = Modifier
+                                        .widthIn(max = 360.dp)
+                                        .align(Alignment.CenterStart)
+                                )
+                            }
+                        } else {
+                            SpatialGuidanceChip(
+                                guidance = uiState.spatialGuidance,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp)
+                            )
+                        }
+                    }
                     CameraControlsBar(
                         controls = controls,
                         enabled = uiState.cameraReady,
@@ -801,6 +822,107 @@ private fun CompositionHintChip(
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
         )
+    }
+}
+
+@Composable
+private fun SpatialGuidanceChip(
+    guidance: SpatialGuidanceState,
+    modifier: Modifier = Modifier
+) {
+    val text = guidance.navigation?.primaryActionText?.takeIf { it.isNotBlank() }
+        ?: spatialPhaseLabel(guidance.phase)
+    val accent = when (guidance.phase) {
+        GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE -> Color(0xFF81C784)
+        GuidancePhase.DEGRADED_TRACKING_LOST,
+        GuidancePhase.NO_VALID_CANDIDATE -> Color(0xFFFF7043)
+        GuidancePhase.NAVIGATING -> Color(0xFF64B5F6)
+        else -> Color(0xFFFFD54F)
+    }
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xCC1A1A1F),
+        contentColor = Color.White,
+        modifier = modifier
+    ) {
+        Text(
+            text = "空间导航：$text",
+            color = accent,
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
+    }
+}
+
+private fun spatialPhaseLabel(phase: GuidancePhase): String = when (phase) {
+    GuidancePhase.INACTIVE -> "未激活"
+    GuidancePhase.NEEDS_MORE_OBSERVATION -> "请继续观察环境"
+    GuidancePhase.SEARCHING_CANDIDATE -> "正在搜索机位…"
+    GuidancePhase.NAVIGATING -> "按导航移动"
+    GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE -> "已到位，切 2D 细调"
+    GuidancePhase.NO_VALID_CANDIDATE -> "暂无可靠机位，按 2D 指导调整"
+    GuidancePhase.DEGRADED_TRACKING_LOST -> "空间追踪丢失，已降级 2D"
+}
+
+@Composable
+private fun SpatialGuidanceCard(guidance: SpatialGuidanceState) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(
+                text = "空间导演状态（第二部分契约）",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = "phase=${guidance.phase} · tracking=${guidance.tracking} · mapVersion=${guidance.mapVersion}",
+                style = MaterialTheme.typography.bodySmall
+            )
+            guidance.activeCandidate?.let { candidate ->
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "候选 %s · 评分 %.2f · 可见 %.0f%% · 构图 %.2f · 未知区 %.0f%%",
+                        candidate.candidateId.take(16),
+                        candidate.score,
+                        candidate.visibility * 100f,
+                        candidate.framingScore,
+                        candidate.unknownRatio * 100f
+                    ),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+            guidance.navigation?.let { nav ->
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "%s（前 %.2fm / 右 %.2fm / 高 %.2fm / 转 %.0f°）",
+                        nav.primaryActionText,
+                        nav.forwardMeters,
+                        nav.rightMeters,
+                        nav.upMeters,
+                        nav.yawDeltaDeg
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            guidance.degradeReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                Text(
+                    text = "说明：$reason",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
     }
 }
 
@@ -2676,6 +2798,7 @@ private fun DetailsSheet(
                         uiState = uiState,
                         analysis = analysis
                     )
+                    SpatialGuidanceCard(guidance = uiState.spatialGuidance)
                     analysis?.let {
                         LiveAnalysisContent(
                             analysis = it,

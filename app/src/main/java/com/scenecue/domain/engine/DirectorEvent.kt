@@ -10,6 +10,8 @@ sealed interface DirectorEvent {
     data object StartScouting : DirectorEvent
     data object MapReady : DirectorEvent
     data object Use2D : DirectorEvent
+    data object EnterAr3D : DirectorEvent
+    data class Enter2DFineTune(val reason: String? = null) : DirectorEvent
     data class TargetReached(val candidateId: String) : DirectorEvent
     data class TargetLost(val reason: String) : DirectorEvent
     data class CandidateRejected(val candidateId: String) : DirectorEvent
