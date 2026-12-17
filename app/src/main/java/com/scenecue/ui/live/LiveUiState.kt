@@ -8,9 +8,12 @@ import com.scenecue.domain.model.CoverageReport
 import com.scenecue.domain.model.Project
 import com.scenecue.domain.interaction.InputInteraction
 import com.scenecue.domain.perception.LocalFrameMetrics
+import com.scenecue.domain.composition.CompositionResult
 import com.scenecue.domain.model.Shot
 import com.scenecue.domain.model.Take
 import com.scenecue.platform.camera.CameraControlState
+import com.scenecue.spatial.contract.ImuAttitude
+import com.scenecue.spatial.contract.ObservedSubject2D
 
 data class ShotItem(
     val sceneId: String,
@@ -57,7 +60,11 @@ data class LiveUiState(
     val apiTestMessage: String? = null,
     val planSourceLabel: String? = null,
     val cameraControls: CameraControlState = CameraControlState(),
-    val exportMessage: String? = null
+    val exportMessage: String? = null,
+    val subjects2D: List<ObservedSubject2D> = emptyList(),
+    val composition: CompositionResult? = null,
+    val imuAttitude: ImuAttitude? = null,
+    val selectedSubjectId: String? = null
 )
 
 fun Project.toShotItems(): List<ShotItem> =

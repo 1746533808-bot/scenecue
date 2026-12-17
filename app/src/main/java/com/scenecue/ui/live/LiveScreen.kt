@@ -110,6 +110,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.scenecue.BuildConfig
 import com.scenecue.ar.ArProbeActivity
+import com.scenecue.domain.composition.CompositionResult
 import com.scenecue.domain.dialogue.DialogueRole
 import com.scenecue.domain.engine.DirectingMode
 import com.scenecue.domain.engine.DirectorState
@@ -262,6 +263,7 @@ fun LiveScreen(viewModel: LiveViewModel) {
                                 val nx = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
                                 val ny = (offset.y / size.height.toFloat()).coerceIn(0f, 1f)
                                 focusPoint = offset
+                                viewModel.selectSubjectAt(nx, ny)
                                 viewModel.focusAt(nx, ny)
                             }
                         }
@@ -688,6 +690,25 @@ private fun LiveHud(
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
+                    uiState.composition?.takeIf { uiState.subjects2D.isNotEmpty() }?.let { composition ->
+                        if (landscape) {
+                            Box(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                                CompositionHintChip(
+                                    result = composition,
+                                    modifier = Modifier
+                                        .widthIn(max = 360.dp)
+                                        .align(Alignment.CenterStart)
+                                )
+                            }
+                        } else {
+                            CompositionHintChip(
+                                result = composition,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp)
+                            )
+                        }
+                    }
                     CameraControlsBar(
                         controls = controls,
                         enabled = uiState.cameraReady,
@@ -727,6 +748,36 @@ private fun LiveHud(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CompositionHintChip(
+    result: CompositionResult,
+    modifier: Modifier = Modifier
+) {
+    val issue = result.issues.firstOrNull()
+    val text = if (issue == null) {
+        val subjectPct = ((result.subjectHeightRatio ?: 0f) * 100f).roundToInt()
+        val headPct = ((result.headroomRatio ?: 0f) * 100f).roundToInt()
+        "2D 构图良好 · 主体 ${subjectPct}% · 头顶 ${headPct}%"
+    } else {
+        "2D 构图：${issue.message}"
+    }
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xCC1A1A1F),
+        contentColor = Color.White,
+        modifier = modifier
+    ) {
+        Text(
+            text = text,
+            color = if (issue == null) Color(0xFF81C784) else Color(0xFFFFD54F),
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
     }
 }
 

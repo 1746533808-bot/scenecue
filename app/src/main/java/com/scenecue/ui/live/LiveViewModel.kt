@@ -39,8 +39,13 @@ import com.scenecue.domain.model.ShotMediaType
 import com.scenecue.domain.model.ShotOverride
 import com.scenecue.domain.model.Take
 import com.scenecue.domain.model.TakeStatus
+import com.scenecue.domain.composition.CompositionEvaluator
 import com.scenecue.domain.perception.LocalFrameMetrics
 import com.scenecue.domain.plan.PlanSource
+import com.scenecue.platform.perception.MlKitSubjectDetector
+import com.scenecue.platform.sensor.ImuSensorController
+import com.scenecue.spatial.contract.ImuAttitude
+import com.scenecue.spatial.contract.ObservedSubject2D
 import com.scenecue.platform.camera.CameraCaptureMode
 import com.scenecue.platform.media.JpegFrameMetricsExtractor
 import com.scenecue.platform.media.VideoFileFrameSource
@@ -60,6 +65,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 class LiveViewModel(
     appContext: Context,
@@ -71,6 +77,10 @@ class LiveViewModel(
     private val settingsStore = container.liveSettingsStore
     private val store = container.projectStore
     private val planService = container.projectPlanService
+    private val subjectDetector = MlKitSubjectDetector()
+    private val imuSensor = ImuSensorController(context)
+    private val detectionInFlight = AtomicBoolean(false)
+    private var selectedSubjectId: String? = null
 
     private val initialSettings = settingsStore.load()
     private val _ui = MutableStateFlow(
@@ -115,6 +125,7 @@ class LiveViewModel(
                 maybeProactiveAdvice(director)
             }
         }
+        runCatching { imuSensor.start() }
         viewModelScope.launch {
             container.cameraController.controlState.collect { controls ->
                 _ui.update { it.copy(cameraControls = controls) }
@@ -122,6 +133,60 @@ class LiveViewModel(
         }
         viewModelScope.launch {
             restoreLatestProjectIfAny()
+        }
+    }
+
+    fun selectSubjectAt(normalizedX: Float, normalizedY: Float): Boolean {
+        val current = _ui.value
+        val hit = current.subjects2D.firstOrNull { subject ->
+            normalizedX in subject.box.left..subject.box.right &&
+                normalizedY in subject.box.top..subject.box.bottom
+        } ?: return false
+        selectedSubjectId = hit.subjectId
+        val updated = applySelection(current.subjects2D, selectedSubjectId)
+        val composition = CompositionEvaluator.evaluate(updated, imuSensor.latest ?: current.imuAttitude)
+        _ui.update {
+            it.copy(
+                subjects2D = updated,
+                selectedSubjectId = selectedSubjectId,
+                composition = composition,
+                imuAttitude = imuSensor.latest ?: it.imuAttitude
+            )
+        }
+        return true
+    }
+
+    private fun applySelection(
+        subjects: List<ObservedSubject2D>,
+        selectedId: String?
+    ): List<ObservedSubject2D> = subjects.map { subject ->
+        subject.copy(isUserSelected = selectedId != null && subject.subjectId == selectedId)
+    }
+
+    private fun launchPerception(frame: LiveFrame) {
+        if (!detectionInFlight.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.Default) {
+            try {
+                val detected = subjectDetector.detect(frame.jpeg)
+                val imu = imuSensor.latest
+                val merged = applySelection(detected, selectedSubjectId)
+                val composition = CompositionEvaluator.evaluate(merged, imu)
+                withContext(Dispatchers.Main) {
+                    _ui.update {
+                        it.copy(
+                            subjects2D = merged,
+                            composition = composition,
+                            imuAttitude = imu,
+                            selectedSubjectId = selectedSubjectId
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+            } finally {
+                detectionInFlight.set(false)
+            }
         }
     }
 
@@ -951,6 +1016,7 @@ class LiveViewModel(
                 }
                 rememberFrame(frame)
                 _ui.update { it.copy(previewFrame = frame, localMetrics = metrics) }
+                launchPerception(frame)
                 val liveContext = buildLiveContext(project, engine.state.value, frame, metrics)
                 if (liveContext != null) {
                     coord.submit(frame, liveContext)
@@ -1407,6 +1473,9 @@ class LiveViewModel(
                 dialogueError = null,
                 voiceRecognitionText = null,
                 planSourceLabel = null,
+                subjects2D = emptyList(),
+                composition = null,
+                selectedSubjectId = null,
                 statusMessage = "已清除当前项目，请输入新的拍摄目标",
                 errorMessage = null
             )
@@ -1648,6 +1717,8 @@ class LiveViewModel(
         cancelDialogueWork()
         container.voiceOutput.stop()
         container.cameraController.detach()
+        runCatching { imuSensor.stop() }
+        runCatching { subjectDetector.close() }
         super.onCleared()
     }
 

@@ -50,6 +50,14 @@
 - 新增 `domain/composition/CompositionEvaluator`：基于 `ObservedSubject2D` + `ImuAttitude` 的纯 Kotlin 2D 构图规则（主体比例、头顶空间、居中/三分、水平倾斜），已单测；供 2D 回退与 AR 到位后细调使用。
 - 新增 `domain/export/ProjectExportManifest` + `platform/export/ProjectExporter`：已接受 Take 导出到 `exports/<projectId>-<timestamp>/`（`media/` + `manifest.json` + `manifest.md`）并通过 MediaStore 写入系统相册（Android 10+）；`计划/详情` 增加“导出已接受素材（相册 + 素材包）”按钮与结果提示。
 
+### 1.6 2D 感知与构图提示接入 CameraX 主拍摄链路（本轮完成）
+- `CameraXController` 的分析帧间隔从 1000ms 调整为 300ms，本地感知约 3.3fps 运行；`LiveAnalysisCoordinator` 仍保持 1s 请求节流，不增加 VLM 调用成本。
+- `LiveViewModel` 持有 `MlKitSubjectDetector` 与 `ImuSensorController`，在每帧回调中异步启动 ML Kit Pose 检测（单飞行，失败/无人物不影响 VLM 与相机）；`ObservedSubject2D` + `ImuAttitude` 输入 `CompositionEvaluator`，结果写入 `LiveUiState.subjects2D/composition/imuAttitude/selectedSubjectId`。
+- 点击取景器：先尝试命中检测到的 2D 主体框并设为 `isUserSelected` 主体（`selectSubjectAt`），再执行原有对焦；构图规则优先评估被选主体。
+- HUD：在建议气泡下方新增单行 `CompositionHintChip`（如“2D 构图良好 · 主体 60% · 头顶 15%”或第一条构图问题提示），横屏限制宽度 360dp；不新增识别框，避免遮挡取景画面。
+- 单元测试：`CompositionEvaluatorTest` 4 项、`Subject2DTrackerTest` 2 项；全量 **123 tests, 0 failed / 2 skipped**。
+- 真机：最新 APK 已安装，CameraX/VLM 链路运行无 ML Kit/FATAL 异常；当前镜头中没有人物入镜，因此构图提示条尚未在真机出现，需对着人物/人体照片补一次视觉确认。
+
 ### 1.6 真机验证记录
 - 能力：`arcoreAvailability=SUPPORTED_INSTALLED`、`spatialTier=AR_DEPTH`、`depthMode=AUTOMATIC`、`configSupported=true`、`imuSensorAvailable=true`、`subjectDetector=mlkit-pose`。
 - 相机配置：`640x480 / 1280x720 / 1920x1080 @30fps` 后置可选；当前模式 `image=640x480, texture=1920x1080`；`depthSensor=DO_NOT_USE`（运动视差深度）。
@@ -60,7 +68,7 @@
 
 ## 2. 第一部分尚未完成项（下一步）
 
-1. **2D 感知接入主拍摄链路**：`MlKitSubjectDetector` / `CompositionEvaluator` 目前只接入 AR 观测探针与单测，尚未接入 CameraX 主循环 HUD；点击取景器指认主体（`isUserSelected`）尚未实现；实时 2D 构图提示 UI 未接。
+1. **2D 构图真机人物入镜确认**：主链路已接入，但当前真机镜头无人物，`CompositionHintChip` 的实际人物框/构图提示显示还需用人物入镜复测一次。
 2. **计划编辑与多项目管理**：参考图输入、单镜头直拍、镜头增删改/调序与 `planVersion` 递增、多项目列表/切换/重命名/删除未实现。
 3. **3 分钟连续稳定性与录像并发复核**：CameraX + 真实 DeepSeek 连续运行 ≥3 分钟、超时/降频保护未做；本轮只做了 ARCore 5 秒录制与观测验证。
 4. **真实 ASR**：`SpeechInput` 仍为 `UnavailableSpeechInput`；当前 PLV110 无系统 RecognitionService，需接云端/离线 ASR + VAD。
