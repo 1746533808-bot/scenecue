@@ -108,6 +108,10 @@
   - **真实异常样本**：另一次长时间会话中观测到 RGB 时间戳持续前进而 depth/confidence 时间戳停滞（`deltaMs` 累积到约 79s），新字段正确标记 `timestampsAligned=false`；重新开启会话并移动相机后恢复 `deltaMs=0.00`，验证了“会话/帧质量必须单独评估、不能仅凭 AR_DEPTH 能力直接规划”；暗场帧也可出现 `valid=0.00 confMean=0.00`，同样被 quality 捕获；后续平面测试会话中还出现一次 `deltaMs=199.99ms / timestampsAligned=false`，同样被逐帧质量记录捕获；
 - **ARCore 平面检测真机验证**：
   - 在纹理明显的地面/桌面场景缓慢横扫后，新会话报告 `planes=total=2 tracking=2`，离线数据包 `frames.jsonl` 的 `planes` 字段同步输出 2 个平面且生成 depth 文件（110.bin 等）；确认平面输出链路可用。
+- **AR 录像边界与会话状态补齐**：
+  - `ArCoreSessionController` 增加 `sessionState`（INITIALIZING/RUNNING/PAUSED/DEGRADED/INACTIVE/ERROR）并在探针报告输出；`open()` 失败时进入 ERROR，`pause()/close()` 更新状态。
+  - 极短录制实测：点击 `AR录5s` 后约 0.3s 返回主界面触发 `onPause` 停止，结果 `success=true, muxed=true, hasVideo=true, hasAudio=true, durationMs=1216, bytes=964545`，视频与音轨仍正常合成；普通 5 秒录制在纹理场景实测输出约 3.9MB 视频。
+  - 音频权限拒绝边界：ColorOS 禁止 adb `pm revoke/grant` 运行时权限（`SecurityException: Neither user 2000 nor current process has REVOKE_RUNTIME_PERMISSIONS`），无法用 adb 自动模拟拒权；需用户在系统设置中手动关闭麦克风权限后点 `AR录5s` 验证视频-only 回退。
   - 离线观测包 `frames.jsonl` 已写入 `sessionState/calibration/rgb/depthAlignment/quality`，并保持 depth/confidence/keyframe 文件导出；`ObservationDumpRecorder` 使用不可变副本读取。
 - **参考图多模态输入**：
   - 新增 `platform/media/ReferenceImageLoader`：通过 ContentResolver 读取用户选择的参考图，最长边缩放到 768px、JPEG 75 重编码（失败返回 null）；
@@ -124,7 +128,7 @@
 4. **真实 SpatialEngine 与 VirtualPreviewPacket 联调**：第一部分契约（含元数据/不可变封装/质量分层）、NoOp 注入、AR_3D 状态流转与 HUD 消费已就绪；等待第二部分 `:spatial-core` 算法与 `:spatial-viz` 渲染输出后替换 NoOp 并联调 `applySemanticRanking`。
 5. **BackendProvider 与密钥安全**：当前仍为 debug 直连 API Key，正式交付前替换为后端短期凭证并移除 release 直连路径。
 6. **`:spatial-core` 模块抽离**：契约目前位于 `:app` 纯 Kotlin 包，后续按 M0 抽独立模块。
-7. **AR 视频录制音频权限/异常边界**：已验证视频+音频 mux 成功；需补测拒绝音频权限、短录制（<1s）、mux 失败回退视频-only 的边界场景。
+7. **AR 视频录制边界**：5 秒与约 1.2 秒短录制均已验证视频+音频 mux 成功；需人工在系统设置关闭麦克风权限验证音频拒权回退（adb 无权修改运行时权限），mux 失败强制回退视频-only 仍未实机注入测试。
 
 ## 3. 复现命令
 

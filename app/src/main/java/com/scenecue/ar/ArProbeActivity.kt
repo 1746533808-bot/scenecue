@@ -500,6 +500,7 @@ class ArProbeActivity : ComponentActivity() {
                 appendLine("spatialTier=${caps.tier} arCoreInstalled=${caps.arCoreInstalled} depthSupported=${caps.depthSupported} concurrentVideoSupported=${caps.concurrentVideoSupported}")
                 appendLine("capabilitiesReason=${caps.reason}")
                 appendLine("sessionCreated=true")
+                appendLine("sessionState=${arController.sessionState}")
                 appendLine("configSupported=${setup.configSupported}")
                 appendLine("config.planeFindingMode=${setup.appliedConfig.planeFindingMode}")
                 appendLine("config.focusMode=${setup.appliedConfig.focusMode}")

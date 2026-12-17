@@ -5,6 +5,7 @@ import com.google.ar.core.CameraConfig
 import com.google.ar.core.Config
 import com.google.ar.core.Session
 import com.scenecue.spatial.contract.SpatialCapabilities
+import com.scenecue.spatial.contract.SpatialSessionState
 import com.scenecue.spatial.contract.SpatialTier
 
 data class ArCoreSessionSetup(
@@ -26,6 +27,9 @@ data class ArCoreSessionSetup(
 class ArCoreSessionController(private val context: Context) {
 
     var session: Session? = null
+        private set
+    @Volatile
+    var sessionState: SpatialSessionState = SpatialSessionState.INACTIVE
         private set
     var capabilities: SpatialCapabilities = SpatialCapabilities(
         tier = SpatialTier.UNSUPPORTED,
@@ -53,7 +57,23 @@ class ArCoreSessionController(private val context: Context) {
      * Must be called when the app owns the camera permission and CameraX is not active.
      */
     fun open(): ArCoreSessionSetup {
-        val created = Session(context)
+        sessionState = SpatialSessionState.INITIALIZING
+        val created = try {
+            Session(context)
+        } catch (e: Throwable) {
+            sessionState = SpatialSessionState.ERROR
+            throw e
+        }
+        try {
+            return configureAndStore(created)
+        } catch (e: Throwable) {
+            sessionState = SpatialSessionState.ERROR
+            runCatching { created.close() }
+            throw e
+        }
+    }
+
+    private fun configureAndStore(created: Session): ArCoreSessionSetup {
         val config = Config(created)
         config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
         config.focusMode = Config.FocusMode.AUTO
@@ -92,6 +112,7 @@ class ArCoreSessionController(private val context: Context) {
         cameraConfig = camCfg
         supportedCameraConfigs = supportedCamCfgs
         capabilities = caps
+        sessionState = SpatialSessionState.RUNNING
         return ArCoreSessionSetup(
             session = created,
             capabilities = caps,
@@ -105,7 +126,14 @@ class ArCoreSessionController(private val context: Context) {
     }
 
     fun pause() {
+        if (session != null && sessionState == SpatialSessionState.RUNNING) {
+            sessionState = SpatialSessionState.PAUSED
+        }
         runCatching { session?.pause() }
+    }
+
+    fun markDegraded() {
+        if (session != null) sessionState = SpatialSessionState.DEGRADED
     }
 
     fun close() {
@@ -113,6 +141,7 @@ class ArCoreSessionController(private val context: Context) {
         session = null
         runCatching { current?.pause() }
         runCatching { current?.close() }
+        sessionState = SpatialSessionState.INACTIVE
     }
 
     fun formatCameraConfig(config: CameraConfig): String = runCatching {
