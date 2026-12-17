@@ -104,7 +104,8 @@
   - `SpatialCapabilities` 明确仅表示设备能力；会话状态与逐帧质量分别由 `sessionState`/`quality` 和观测帧携带，避免“设备支持 Depth 就默认当前帧可靠”。
 - **ARCore 真机数据填充与验证**：
   - `ArCoreObservationMapper` 采集 RGB 图像 timestamp、cropRect 归一化、`arcore-cpu-640x480-raw` lensProfileId；采集 depth/confidence 各自 `Image.timestamp`；计算深度有效像素比例、置信度均值/高置信比例（>=128）；输出 `DepthAlignmentMetadata` 与 `SpatialObservationQuality`；
-  - 探针报告新增 `metadata=` 行：真机实测 `rgbTs=depthTs=confTs`（`deltaMs=0.00`）、`aligned=true`、`calib=arcore-pinhole-cv-v1`；当前桌面/暗场帧实测 `valid=0.00 confMean=0.00 confHigh=0.00`，验证了“设备能力 AR_DEPTH ≠ 当前帧深度可靠”的分离；此前亮场样本深度非零（约 3501mm）且 confidence 有效；
+  - 探针报告新增 `metadata=` 行：真机实测（新开会话并缓慢移动相机）`rgbTs=depthTs=confTs`、`deltaMs=0.00`、`depthToRgbAligned=true`、`timestampsAligned=true`、`valid=1.00`，置信度随指向纹理/光线变化从 `confMean=0.01` 上升到 `confMean=0.35 / confHigh=0.31`；`calib=arcore-pinhole-cv-v1`。
+  - **真实异常样本**：另一次长时间会话中观测到 RGB 时间戳持续前进而 depth/confidence 时间戳停滞（`deltaMs` 累积到约 79s），新字段正确标记 `timestampsAligned=false`；重新开启会话并移动相机后恢复 `deltaMs=0.00`，验证了“会话/帧质量必须单独评估、不能仅凭 AR_DEPTH 能力直接规划”；暗场帧也可出现 `valid=0.00 confMean=0.00`，同样被 quality 捕获；
   - 离线观测包 `frames.jsonl` 已写入 `sessionState/calibration/rgb/depthAlignment/quality`，并保持 depth/confidence/keyframe 文件导出；`ObservationDumpRecorder` 使用不可变副本读取。
 - **参考图多模态输入**：
   - 新增 `platform/media/ReferenceImageLoader`：通过 ContentResolver 读取用户选择的参考图，最长边缩放到 768px、JPEG 75 重编码（失败返回 null）；

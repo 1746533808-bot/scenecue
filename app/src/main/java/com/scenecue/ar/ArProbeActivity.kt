@@ -881,13 +881,14 @@ private class ArProbeRenderer(
         )
         val metadataText = String.format(
             Locale.US,
-            "session=%s rgbTs=%s depthTs=%s confTs=%s deltaMs=%s aligned=%s valid=%.2f confMean=%.2f confHigh=%.2f calib=%s",
+            "session=%s rgbTs=%s depthTs=%s confTs=%s deltaMs=%s depthToRgbAligned=%s timestampsAligned=%s valid=%.2f confMean=%.2f confHigh=%.2f calib=%s",
             sessionState.name,
             rgbTimestampNs?.toString() ?: "n/a",
             depthSample.depthTimestampNs?.toString() ?: "n/a",
             depthSample.confidenceTimestampNs?.toString() ?: "n/a",
             timestampDeltaMs?.let { String.format(Locale.US, "%.2f", it) } ?: "n/a",
             quality.depthToRgbAligned,
+            quality.timestampsAligned,
             quality.depthValidRatio,
             quality.depthConfidenceMean,
             quality.depthConfidenceHighRatio,
