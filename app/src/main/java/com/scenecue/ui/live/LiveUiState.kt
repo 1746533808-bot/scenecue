@@ -10,6 +10,11 @@ import com.scenecue.domain.model.ProjectSummary
 import com.scenecue.domain.interaction.InputInteraction
 import com.scenecue.domain.perception.LocalFrameMetrics
 import com.scenecue.domain.composition.CompositionResult
+import com.scenecue.domain.continuity.ContinuityReport
+import com.scenecue.domain.director.MicroCue
+import com.scenecue.domain.edit.RoughCutTimeline
+import com.scenecue.domain.edit.StoryGapSuggestion
+import com.scenecue.domain.rhythm.BeatSyncState
 import com.scenecue.domain.model.Shot
 import com.scenecue.domain.model.Take
 import com.scenecue.platform.camera.CameraControlState
@@ -70,7 +75,14 @@ data class LiveUiState(
     val projects: List<ProjectSummary> = emptyList(),
     val referenceImages: List<String> = emptyList(),
     val singleShotMode: Boolean = false,
-    val spatialGuidance: SpatialGuidanceState = SpatialGuidanceState()
+    val spatialGuidance: SpatialGuidanceState = SpatialGuidanceState(),
+    val continuityReport: ContinuityReport? = null,
+    val microCue: MicroCue? = null,
+    val roughCutTimeline: RoughCutTimeline? = null,
+    val storyGaps: List<StoryGapSuggestion> = emptyList(),
+    val roughCutBusy: Boolean = false,
+    val roughCutMessage: String? = null,
+    val beatSync: BeatSyncState = BeatSyncState()
 )
 
 fun Project.toShotItems(): List<ShotItem> =

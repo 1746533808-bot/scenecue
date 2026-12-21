@@ -32,13 +32,14 @@ fun LiveSettingsDialog(
     apiTesting: Boolean,
     apiTestMessage: String?,
     onDismiss: () -> Unit,
-    onSave: (baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) -> Unit,
+    onSave: (baseUrl: String, model: String, planningModel: String, apiKeyInput: String, useMock: Boolean) -> Unit,
     onTest: (baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) -> Unit,
     onClearKey: () -> Unit,
     onOpenArProbe: (() -> Unit)? = null
 ) {
     var baseUrl by remember { mutableStateOf(settings.baseUrl) }
     var model by remember { mutableStateOf(settings.model) }
+    var planningModel by remember { mutableStateOf(settings.planningModel) }
     var apiKeyInput by remember { mutableStateOf("") }
     var useMock by remember { mutableStateOf(settings.useMock) }
 
@@ -65,7 +66,14 @@ fun LiveSettingsDialog(
                 OutlinedTextField(
                     value = model,
                     onValueChange = { model = it },
-                    label = { Text("模型") },
+                    label = { Text("实时看图模型（建议低延迟视觉模型）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = planningModel,
+                    onValueChange = { planningModel = it },
+                    label = { Text("规划/对话模型（可选，留空同上）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -126,7 +134,7 @@ fun LiveSettingsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = { onSave(baseUrl, model, apiKeyInput, useMock) }) {
+            TextButton(onClick = { onSave(baseUrl, model, planningModel, apiKeyInput, useMock) }) {
                 Text("保存并应用")
             }
         },

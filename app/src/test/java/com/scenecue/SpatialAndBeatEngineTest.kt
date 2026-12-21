@@ -1,0 +1,216 @@
+package com.scenecue
+
+import com.scenecue.domain.model.CameraIntrinsics
+import com.scenecue.domain.model.Pose
+import com.scenecue.domain.model.ShotAngle
+import com.scenecue.domain.model.ShotType
+import com.scenecue.domain.model.TrackingStatus
+import com.scenecue.domain.perception.LocalFrameMetrics
+import com.scenecue.domain.rhythm.BeatCameraMove
+import com.scenecue.domain.rhythm.BeatSyncDirector
+import com.scenecue.domain.rhythm.RhythmPreset
+import com.scenecue.spatial.contract.DepthBuffer
+import com.scenecue.spatial.contract.DetectedPlane
+import com.scenecue.spatial.contract.GuidancePhase
+import com.scenecue.spatial.contract.ImuAttitude
+import com.scenecue.spatial.contract.NormalizedBox
+import com.scenecue.spatial.contract.ObservedSubject2D
+import com.scenecue.spatial.contract.PlaneOrientation
+import com.scenecue.spatial.contract.ShotSpatialGoal
+import com.scenecue.spatial.contract.SpatialCapabilities
+import com.scenecue.spatial.contract.SpatialObservationFrame
+import com.scenecue.spatial.contract.SpatialObservationQuality
+import com.scenecue.spatial.contract.SpatialSessionState
+import com.scenecue.spatial.contract.SpatialTier
+import com.scenecue.spatial.engine.LocalSpatialEngine
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SpatialAndBeatEngineTest {
+
+    private fun healthyObservation(
+        frameId: Long,
+        camPose: Pose,
+        depthMmValue: Short = 2500
+    ): SpatialObservationFrame {
+        val w = 16
+        val h = 12
+        val depth = ShortArray(w * h) { depthMmValue }
+        val conf = ByteArray(w * h) { 200.toByte() }
+        return SpatialObservationFrame(
+            frameId = frameId,
+            timestampNs = frameId * 33_000_000L,
+            tracking = TrackingStatus.TRACKING,
+            cameraPose = camPose,
+            intrinsics = CameraIntrinsics(fx = 440f, fy = 440f, cx = 320f, cy = 240f, width = 640, height = 480),
+            depth = DepthBuffer(w, h, depth, conf),
+            planes = listOf(
+                DetectedPlane(
+                    planeId = "floor-1",
+                    orientation = PlaneOrientation.HORIZONTAL_UPWARD,
+                    centerPose = Pose(0f, 0f, -2f, 0f, 0f, 0f, 1f),
+                    extentX = 4f,
+                    extentZ = 4f
+                )
+            ),
+            subjects2D = listOf(
+                ObservedSubject2D(
+                    subjectId = "person-1",
+                    label = "person",
+                    box = NormalizedBox(0.35f, 0.25f, 0.65f, 0.75f),
+                    confidence = 0.92f,
+                    isUserSelected = true
+                )
+            ),
+            sessionState = SpatialSessionState.RUNNING,
+            quality = SpatialObservationQuality(
+                tracking = TrackingStatus.TRACKING,
+                sessionState = SpatialSessionState.RUNNING,
+                rgbAvailable = true,
+                depthAvailable = true,
+                depthValidRatio = 0.95f,
+                depthConfidenceMean = 0.78f,
+                depthConfidenceHighRatio = 0.80f,
+                rgbDepthTimestampDeltaMs = 0f,
+                timestampsAligned = true,
+                depthToRgbAligned = true
+            )
+        )
+    }
+
+    @Test
+    fun localSpatialEngineBackProjectsSubjectGeneratesCandidatesAndNavigates() {
+        val engine = LocalSpatialEngine()
+        engine.resetSession(
+            SpatialCapabilities(
+                tier = SpatialTier.AR_DEPTH,
+                arCoreInstalled = true,
+                depthSupported = true,
+                concurrentVideoSupported = true
+            )
+        )
+        engine.updateShotGoal(
+            ShotSpatialGoal(
+                projectId = "p1",
+                planVersion = 1,
+                shotId = "sh1",
+                shotType = ShotType.CLOSE_UP,
+                angle = ShotAngle.EYE_LEVEL,
+                targetSubjectIds = listOf("person-1")
+            )
+        )
+
+        // Camera at (0, 1.45, 0) looking along +Z (CV identity quaternion)
+        val camPose = Pose(0f, 1.45f, 0f, 0f, 0f, 0f, 1f)
+        engine.onObservation(healthyObservation(1L, camPose, depthMmValue = 3000))
+
+        val state = engine.guidanceState.value
+        assertEquals(GuidancePhase.NAVIGATING, state.phase)
+        assertNotNull(state.activeCandidate)
+        assertNotNull(state.navigation)
+        assertTrue(state.alternatives.isNotEmpty())
+        assertTrue(state.navigation!!.primaryActionText.isNotBlank())
+
+        // Semantic reranking promotes an alternative candidate
+        val altId = state.alternatives.first().candidateId
+        engine.applySemanticRanking(state.mapVersion, "sh1", listOf(altId))
+        assertEquals(altId, engine.guidanceState.value.activeCandidate?.candidateId)
+
+        // Rejecting active candidate advances to another candidate
+        engine.rejectActiveCandidate()
+        assertTrue(engine.guidanceState.value.activeCandidate?.candidateId != altId)
+    }
+
+    @Test
+    fun localSpatialEngineTransitionsTo2DFineTuneUponArrival() {
+        val engine = LocalSpatialEngine()
+        engine.resetSession(
+            SpatialCapabilities(
+                tier = SpatialTier.AR_DEPTH,
+                arCoreInstalled = true,
+                depthSupported = true,
+                concurrentVideoSupported = true
+            )
+        )
+        engine.updateShotGoal(
+            ShotSpatialGoal("p1", 1, "sh1", ShotType.MEDIUM, ShotAngle.EYE_LEVEL, listOf("person-1"))
+        )
+
+        val initialCam = Pose(0f, 1.45f, 0f, 0f, 0f, 0f, 1f)
+        engine.onObservation(healthyObservation(1L, initialCam, depthMmValue = 2500))
+        val targetPose = engine.guidanceState.value.activeCandidate!!.pose
+
+        // Move camera directly to the active candidate pose
+        engine.onObservation(healthyObservation(2L, targetPose, depthMmValue = 2000))
+        assertEquals(GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE, engine.guidanceState.value.phase)
+    }
+
+    @Test
+    fun localSpatialEngineDegradesWhenDepthTimestampsDrift() {
+        val engine = LocalSpatialEngine()
+        engine.resetSession(
+            SpatialCapabilities(
+                tier = SpatialTier.AR_DEPTH,
+                arCoreInstalled = true,
+                depthSupported = true,
+                concurrentVideoSupported = true
+            )
+        )
+        val cam = Pose(0f, 1.45f, 0f, 0f, 0f, 0f, 1f)
+        val drifted = healthyObservation(1L, cam).let { obs ->
+            SpatialObservationFrame(
+                frameId = obs.frameId,
+                timestampNs = obs.timestampNs,
+                tracking = obs.tracking,
+                cameraPose = obs.cameraPose,
+                intrinsics = obs.intrinsics,
+                depth = obs.depth,
+                planes = obs.planes,
+                subjects2D = obs.subjects2D,
+                sessionState = SpatialSessionState.RUNNING,
+                quality = obs.quality!!.copy(
+                    rgbDepthTimestampDeltaMs = 79_000f,
+                    timestampsAligned = false
+                )
+            )
+        }
+        repeat(3) { engine.onObservation(drifted) }
+        assertEquals(GuidancePhase.DEGRADED_TRACKING_LOST, engine.guidanceState.value.phase)
+        assertNotNull(engine.guidanceState.value.degradeReason)
+    }
+
+    @Test
+    fun beatSyncDirectorComputesBarsChoreographyAndMotionSyncScore() {
+        val director = BeatSyncDirector()
+        // 120 BPM -> 500ms per beat, 2000ms per 4-beat bar
+        val preset = RhythmPreset.CAMPUS_DYNAMIC // 124 BPM (~483ms/beat)
+        val stillMetrics = LocalFrameMetrics(0.5f, 0.5f, 0.5f, changeScore = 0.01f, cameraStable = true)
+        val movingMetrics = LocalFrameMetrics(0.5f, 0.5f, 0.5f, changeScore = 0.06f, cameraStable = false)
+
+        // Bar 1: HOLD_ESTABLISH
+        val s1 = director.evaluate(
+            enabled = true,
+            preset = preset,
+            elapsedMs = 200L,
+            imu = ImuAttitude(0f, 0f, 0f),
+            metrics = stillMetrics
+        )
+        assertEquals(1, s1.barIndex)
+        assertEquals(BeatCameraMove.HOLD_ESTABLISH, s1.targetMove)
+        assertTrue(s1.motionSyncScore >= 85)
+
+        // Bar 2 (~2100ms at 124 BPM): SMOOTH_PUSH
+        val s2 = director.evaluate(
+            enabled = true,
+            preset = preset,
+            elapsedMs = 2_100L,
+            imu = ImuAttitude(0f, 2f, 15f),
+            metrics = movingMetrics
+        )
+        assertEquals(2, s2.barIndex)
+        assertEquals(BeatCameraMove.SMOOTH_PUSH, s2.targetMove)
+        assertTrue(s2.coachingHint.contains("节奏贴合"))
+    }
+}

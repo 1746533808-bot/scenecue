@@ -22,9 +22,10 @@ import com.scenecue.domain.voice.UnavailableSpeechInput
 import com.scenecue.domain.voice.VoiceOutput
 import com.scenecue.platform.camera.CameraXController
 import com.scenecue.platform.export.ProjectExporter
+import com.scenecue.platform.export.RoughCutAssembler
 import com.scenecue.platform.media.ReferenceImageLoader
-import com.scenecue.spatial.contract.NoOpSpatialEngine
 import com.scenecue.spatial.contract.SpatialEngine
+import com.scenecue.spatial.engine.LocalSpatialEngine
 import com.scenecue.platform.voice.AndroidTtsVoiceOutput
 import kotlinx.coroutines.CoroutineScope
 import okhttp3.OkHttpClient
@@ -48,8 +49,9 @@ class AppContainer(context: Context) {
     val voiceOutput: VoiceOutput = AndroidTtsVoiceOutput(appContext)
     val speechInput: SpeechInput = UnavailableSpeechInput
     val cameraController: CameraXController = CameraXController(appContext)
-    val spatialEngine: SpatialEngine = NoOpSpatialEngine()
+    val spatialEngine: SpatialEngine = LocalSpatialEngine()
     val projectExporter: ProjectExporter = ProjectExporter(appContext)
+    val roughCutAssembler: RoughCutAssembler = RoughCutAssembler(appContext)
 
     fun createLiveProvider(settings: LiveSettings): LiveAnalysisProvider =
         if (settings.isMockEffective) {
@@ -80,7 +82,7 @@ class AppContainer(context: Context) {
             OpenAiCompatibleDialogueProvider(
                 apiKey = settings.apiKey,
                 baseUrl = settings.baseUrl,
-                model = settings.model,
+                model = settings.effectivePlanningModel,
                 client = liveHttpClient
             )
         }

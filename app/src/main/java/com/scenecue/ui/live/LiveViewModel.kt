@@ -26,9 +26,17 @@ import com.scenecue.domain.interaction.InputInteractionReducer
 import com.scenecue.domain.interaction.InputInteractionState
 import com.scenecue.domain.live.AnalysisStatus
 import com.scenecue.domain.live.LiveAnalysisCoordinator
+import com.scenecue.domain.live.LiveAnalysisGate
 import com.scenecue.domain.live.LiveFrame
 import com.scenecue.domain.live.LiveShotContext
 import com.scenecue.domain.live.LiveStatus
+import com.scenecue.domain.continuity.ContinuityGuard
+import com.scenecue.domain.continuity.ShotVisualFingerprint
+import com.scenecue.domain.director.MicroCueArbitrator
+import com.scenecue.domain.edit.RoughCutPlanner
+import com.scenecue.domain.rhythm.BeatSyncDirector
+import com.scenecue.domain.rhythm.BeatSyncState
+import com.scenecue.domain.rhythm.RhythmPreset
 import com.scenecue.domain.model.CameraMode
 import com.scenecue.domain.model.CaptureMeta
 import com.scenecue.domain.model.CoverageReport
@@ -88,6 +96,11 @@ class LiveViewModel(
     private val imuSensor = ImuSensorController(context)
     private val detectionInFlight = AtomicBoolean(false)
     private var selectedSubjectId: String? = null
+    private val analysisGate = LiveAnalysisGate()
+    private var lastAcceptedFingerprint: ShotVisualFingerprint? = null
+    private val beatSyncDirector = BeatSyncDirector()
+    private var beatJob: Job? = null
+    private var beatStartedAtMs: Long = 0L
 
     private val initialSettings = settingsStore.load()
     private val _ui = MutableStateFlow(
@@ -483,13 +496,35 @@ class LiveViewModel(
                 val imu = imuSensor.latest
                 val merged = applySelection(detected, selectedSubjectId)
                 val composition = CompositionEvaluator.evaluate(merged, imu)
+                val snapshot = _ui.value
+                val currentShot = snapshot.currentShot?.shot
+                val continuity = if (currentShot != null) {
+                    ContinuityGuard.evaluate(
+                        previous = lastAcceptedFingerprint,
+                        currentShotId = currentShot.id,
+                        currentShotType = currentShot.shotType,
+                        currentMetrics = snapshot.localMetrics,
+                        currentComposition = composition,
+                        currentImu = imu
+                    )
+                } else {
+                    null
+                }
+                val microCue = MicroCueArbitrator.selectBestCue(
+                    spatial = snapshot.spatialGuidance,
+                    continuity = continuity,
+                    composition = composition,
+                    vlmAdvice = snapshot.director.liveAnalysis?.directorDecision?.instruction
+                )
                 withContext(Dispatchers.Main) {
                     _ui.update {
                         it.copy(
                             subjects2D = merged,
                             composition = composition,
                             imuAttitude = imu,
-                            selectedSubjectId = selectedSubjectId
+                            selectedSubjectId = selectedSubjectId,
+                            continuityReport = continuity,
+                            microCue = microCue
                         )
                     }
                 }
@@ -519,6 +554,49 @@ class LiveViewModel(
                     it.copy(exportMessage = "导出失败：${e.message ?: e::class.java.simpleName}")
                 }
             }
+        }
+    }
+
+    fun toggleBeatSync() {
+        val current = _ui.value.beatSync
+        if (current.enabled) {
+            beatJob?.cancel()
+            beatJob = null
+            beatSyncDirector.reset()
+            _ui.update { it.copy(beatSync = BeatSyncState(enabled = false, preset = current.preset)) }
+        } else {
+            beatSyncDirector.reset()
+            beatStartedAtMs = System.currentTimeMillis()
+            val preset = current.preset
+            beatJob?.cancel()
+            beatJob = viewModelScope.launch {
+                while (true) {
+                    val elapsed = System.currentTimeMillis() - beatStartedAtMs
+                    val next = beatSyncDirector.evaluate(
+                        enabled = true,
+                        preset = _ui.value.beatSync.preset.takeIf { _ui.value.beatSync.enabled } ?: preset,
+                        elapsedMs = elapsed,
+                        imu = imuSensor.latest,
+                        metrics = _ui.value.localMetrics
+                    )
+                    _ui.update { it.copy(beatSync = next) }
+                    delay(60L)
+                }
+            }
+        }
+    }
+
+    fun cycleBeatPreset() {
+        val presets = RhythmPreset.entries
+        val current = _ui.value.beatSync
+        val nextPreset = presets[(presets.indexOf(current.preset) + 1) % presets.size]
+        beatStartedAtMs = System.currentTimeMillis()
+        beatSyncDirector.reset()
+        _ui.update {
+            it.copy(
+                beatSync = current.copy(preset = nextPreset),
+                statusMessage = "节拍预设：${nextPreset.displayName}"
+            )
         }
     }
 
@@ -597,6 +675,10 @@ class LiveViewModel(
                 engine.switchLiveShot(missing)
             }
             val currentShot = items.firstOrNull { it.shot.id == engine.state.value.shotId }
+            val timeline = RoughCutPlanner.buildTimeline(project, takes)
+            val gaps = RoughCutPlanner.analyzeStoryGaps(project, timeline)
+            analysisGate.reset()
+            lastAcceptedFingerprint = null
             _ui.update {
                 it.copy(
                     project = project,
@@ -605,6 +687,8 @@ class LiveViewModel(
                     taskText = project.brief,
                     takes = takes,
                     coverage = coverage,
+                    roughCutTimeline = timeline,
+                    storyGaps = gaps,
                     planSourceLabel = "已恢复计划",
                     statusMessage = "已恢复上次项目（必需覆盖 ${coverage.requiredCovered}/${coverage.requiredTotal}）"
                 )
@@ -731,6 +815,8 @@ class LiveViewModel(
         playbackToken += 1
         cancelVoiceSimulation()
         cancelDialogueWork()
+        beatJob?.cancel()
+        beatJob = null
         container.voiceOutput.stop()
         val settings = settingsStore.load()
         _ui.update {
@@ -770,6 +856,8 @@ class LiveViewModel(
         playbackToken += 1
         cancelVoiceSimulation()
         cancelDialogueWork()
+        beatJob?.cancel()
+        beatJob = null
         container.voiceOutput.stop()
         val settings = settingsStore.load()
         _ui.update {
@@ -798,6 +886,8 @@ class LiveViewModel(
         playbackToken += 1
         cancelVoiceSimulation()
         cancelDialogueWork()
+        beatJob?.cancel()
+        beatJob = null
         container.voiceOutput.stop()
         voiceAutoStartedByDirector = false
         _ui.update {
@@ -922,6 +1012,8 @@ class LiveViewModel(
         playbackToken += 1
         cancelVoiceSimulation()
         cancelDialogueWork()
+        beatJob?.cancel()
+        beatJob = null
         container.voiceOutput.stop()
         _ui.update {
             it.copy(
@@ -1336,7 +1428,11 @@ class LiveViewModel(
                 launchPerception(frame)
                 val liveContext = buildLiveContext(project, engine.state.value, frame, metrics)
                 if (liveContext != null) {
-                    coord.submit(frame, liveContext)
+                    val shotKey = "${liveContext.projectId}:${liveContext.planVersion}:${liveContext.sceneId}:${liveContext.shotId}"
+                    val gate = analysisGate.evaluate(shotKey, metrics, frame.timestampMs)
+                    if (gate.shouldAnalyze) {
+                        coord.submit(frame, liveContext)
+                    }
                 }
             }
             if (!useCamera) {
@@ -1603,12 +1699,26 @@ class LiveViewModel(
                 withContext(Dispatchers.IO) { store.saveTake(updated) }
                 val takes = _ui.value.takes.map { if (it.id == updated.id) updated else it }
                 val coverage = computeCoverage(project, takes)
+                val timeline = RoughCutPlanner.buildTimeline(project, takes)
+                val gaps = RoughCutPlanner.analyzeStoryGaps(project, timeline)
+                val snapshot = _ui.value
+                snapshot.currentShot?.shot?.let { acceptedShot ->
+                    lastAcceptedFingerprint = ContinuityGuard.extractFingerprint(
+                        shotId = acceptedShot.id,
+                        shotType = acceptedShot.shotType,
+                        metrics = snapshot.localMetrics,
+                        composition = snapshot.composition,
+                        imu = snapshot.imuAttitude
+                    )
+                }
                 engine.bindCoverage(coverage)
                 engine.onEvent(DirectorEvent.TakeAccepted(updated.id))
                 _ui.update {
                     it.copy(
                         takes = takes,
                         coverage = coverage,
+                        roughCutTimeline = timeline,
+                        storyGaps = gaps,
                         reviewTake = null,
                         reviewVideoPath = null,
                         statusMessage = "Take 已接受"
@@ -1620,6 +1730,77 @@ class LiveViewModel(
                     it.copy(captureError = "接受失败：${e.message ?: e::class.java.simpleName}")
                 }
             }
+        }
+    }
+
+    fun moveRoughCutClip(clipId: String, delta: Int) {
+        val project = _ui.value.project ?: return
+        val current = _ui.value.roughCutTimeline ?: return
+        val updated = RoughCutPlanner.moveClip(current, clipId, delta)
+        _ui.update {
+            it.copy(
+                roughCutTimeline = updated,
+                storyGaps = RoughCutPlanner.analyzeStoryGaps(project, updated)
+            )
+        }
+    }
+
+    fun toggleRoughCutClip(clipId: String, included: Boolean) {
+        val project = _ui.value.project ?: return
+        val current = _ui.value.roughCutTimeline ?: return
+        val updated = RoughCutPlanner.setClipIncluded(current, clipId, included)
+        _ui.update {
+            it.copy(
+                roughCutTimeline = updated,
+                storyGaps = RoughCutPlanner.analyzeStoryGaps(project, updated)
+            )
+        }
+    }
+
+    fun assembleRoughCut() {
+        val project = _ui.value.project ?: return
+        val timeline = _ui.value.roughCutTimeline
+            ?: RoughCutPlanner.buildTimeline(project, _ui.value.takes)
+        if (_ui.value.roughCutBusy) return
+        viewModelScope.launch {
+            _ui.update { it.copy(roughCutBusy = true, roughCutMessage = "正在按镜头计划合成粗剪成片…") }
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    container.roughCutAssembler.assemble(timeline)
+                }
+                _ui.update {
+                    it.copy(
+                        roughCutBusy = false,
+                        roughCutMessage = result.summary()
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(
+                        roughCutBusy = false,
+                        roughCutMessage = "粗剪合成失败：${e.message ?: e::class.java.simpleName}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun retakeShotFromRoughCut(shotId: String) {
+        if (_ui.value.project == null) return
+        val target = _ui.value.shots.firstOrNull { it.shot.id == shotId } ?: return
+        analysisGate.reset()
+        coordinator?.onContextChanged()
+        engine.switchLiveShot(shotId)
+        _ui.update {
+            it.copy(
+                currentShot = target,
+                statusMessage = "已定向返回补拍：${target.shot.title}"
+            )
+        }
+        if (!_ui.value.liveRunning) {
+            startAnalysis()
         }
     }
 
@@ -1762,6 +1943,8 @@ class LiveViewModel(
         playbackToken += 1
         cancelVoiceSimulation()
         cancelDialogueWork()
+        beatJob?.cancel()
+        beatJob = null
         container.voiceOutput.stop()
         val projectId = current.project?.id
         engine.reset()
@@ -1821,11 +2004,18 @@ class LiveViewModel(
         _ui.update { it.copy(showSettings = false, apiTesting = false) }
     }
 
-    fun saveSettings(baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) {
+    fun saveSettings(
+        baseUrl: String,
+        model: String,
+        planningModel: String = "",
+        apiKeyInput: String,
+        useMock: Boolean
+    ) {
         val existing = settingsStore.load()
         val merged = LiveSettings(
             baseUrl = baseUrl.trim().ifBlank { LiveSettings.DEFAULT_BASE_URL },
             model = model.trim().ifBlank { LiveSettings.DEFAULT_MODEL },
+            planningModel = planningModel.trim(),
             apiKey = apiKeyInput.trim().ifBlank { existing.apiKey },
             useMock = useMock
         )
@@ -2032,6 +2222,8 @@ class LiveViewModel(
         playbackToken += 1
         cancelVoiceSimulation()
         cancelDialogueWork()
+        beatJob?.cancel()
+        beatJob = null
         container.voiceOutput.stop()
         container.cameraController.detach()
         runCatching { imuSensor.stop() }

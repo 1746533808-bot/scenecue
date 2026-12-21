@@ -328,7 +328,7 @@ class SceneCuePlanService(
             }
         }
         return buildJsonObject {
-            put("model", settings.model)
+            put("model", settings.effectivePlanningModel)
             put("stream", false)
             put("temperature", 0.5)
             put("max_tokens", 8192)
