@@ -14,6 +14,7 @@ import com.scenecue.spatial.contract.GuidancePhase
 import com.scenecue.spatial.contract.NavigationCommand
 import com.scenecue.spatial.contract.ObservedSubject2D
 import com.scenecue.spatial.contract.PlaneOrientation
+import com.scenecue.spatial.contract.RenderedCandidate
 import com.scenecue.spatial.contract.ShotSpatialGoal
 import com.scenecue.spatial.contract.SpatialCapabilities
 import com.scenecue.spatial.contract.SpatialEngine
@@ -21,12 +22,20 @@ import com.scenecue.spatial.contract.SpatialGuidanceState
 import com.scenecue.spatial.contract.SpatialObservationFrame
 import com.scenecue.spatial.contract.SpatialTier
 import com.scenecue.spatial.contract.VirtualPreviewPacket
+import com.scenecue.spatial.core.CameraModel
+import com.scenecue.spatial.core.ColoredPointCloud
+import com.scenecue.spatial.core.DepthBackprojector
+import com.scenecue.spatial.core.PoseWC
+import com.scenecue.spatial.core.RenderOptions
+import com.scenecue.spatial.core.RgbdFrame
+import com.scenecue.spatial.core.VirtualViewRenderer
 import java.util.Locale
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.emptyFlow
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -36,28 +45,41 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
 
+data class DecodedRgbImage(
+    val width: Int,
+    val height: Int,
+    val argb: IntArray
+)
+
 /**
  * On-device pure-Kotlin 3D spatial camera planner and SE(3) navigation engine.
  *
- * Implements the full [SpatialEngine] contract without external native SLAM dependencies:
+ * Bridges `:spatial-core` ([DepthBackprojector] + [VirtualViewRenderer]) into the app's
+ * [SpatialEngine] contract:
  *  1. Confidence-gated ingestion via [SpatialQualityGate] (handles depth timestamp drift,
  *     dark-scene invalid depth, and tracking loss with hysteresis);
  *  2. Incremental spatial proxy (floor/wall planes + 3D subject back-projection using
  *     pinhole intrinsics, depth patch median, and T_WC);
- *  3. Geometric candidate viewpoint sampling & multi-objective scoring
- *     (visibility, framing, confidence, movement cost, captured-pose redundancy);
- *  4. Gravity-aligned SE(3) relative navigation with One-Best-Action Chinese instructions
- *     and arrival transition into 2D fine-tuning;
- *  5. VLM semantic reranking and candidate rejection/selection.
+ *  3. Geometric candidate viewpoint sampling & multi-objective scoring;
+ *  4. Real `:spatial-core` depth-reprojection virtual preview rendering emitting
+ *     [VirtualPreviewPacket] with observed/unknown support ratios;
+ *  5. Gravity-aligned SE(3) relative navigation, VLM semantic reranking and rejection.
  */
 class LocalSpatialEngine(
-    private val qualityGate: SpatialQualityGate = SpatialQualityGate()
+    private val qualityGate: SpatialQualityGate = SpatialQualityGate(),
+    private val rgbDecoder: ((ByteArray) -> DecodedRgbImage?)? = null,
+    private val previewJpegEncoder: ((argb: IntArray, width: Int, height: Int) -> ByteArray)? = null
 ) : SpatialEngine {
 
     private val lock = Any()
     private val _guidanceState = MutableStateFlow(SpatialGuidanceState())
     override val guidanceState: StateFlow<SpatialGuidanceState> = _guidanceState.asStateFlow()
-    override val previewPackets: Flow<VirtualPreviewPacket> = emptyFlow()
+    private val _previewPackets = MutableSharedFlow<VirtualPreviewPacket>(
+        replay = 1,
+        extraBufferCapacity = 1
+    )
+    override val previewPackets: Flow<VirtualPreviewPacket> = _previewPackets.asSharedFlow()
+    private val virtualRenderer = VirtualViewRenderer(RenderOptions(maxSplatRadiusPx = 2))
 
     private var capabilities: SpatialCapabilities = SpatialCapabilities(
         tier = SpatialTier.UNSUPPORTED,
@@ -217,10 +239,104 @@ class LocalSpatialEngine(
             val frameConf = verdict.confidence.coerceIn(0.1f, 1f)
             if (candidates.isEmpty() || activeCandidateId == null || needsReplan) {
                 replanLocked(camPose, frameConf)
+                renderVirtualPreviewsLocked(frame, camPose)
             } else {
                 updateNavigationLocked(camPose, frameConf)
             }
         }
+    }
+
+    private fun renderVirtualPreviewsLocked(
+        frame: SpatialObservationFrame,
+        camPose: Pose
+    ) {
+        if (loadDegradeLevel >= 2) return
+        val depthBuf = frame.depth ?: return
+        val intr = frame.intrinsics ?: return
+        if (candidates.isEmpty() || depthBuf.width <= 0 || depthBuf.height <= 0) return
+
+        val decodedRgb = frame.keyframeRgbJpeg?.let { bytes ->
+            runCatching { rgbDecoder?.invoke(bytes) }.getOrNull()
+        }
+        val cameraModel = CameraModel(
+            fx = intr.fx,
+            fy = intr.fy,
+            cx = intr.cx,
+            cy = intr.cy,
+            width = intr.width,
+            height = intr.height
+        )
+        val sourcePoseWc = PoseWC.fromQuaternion(
+            camPose.tx, camPose.ty, camPose.tz,
+            camPose.qx, camPose.qy, camPose.qz, camPose.qw
+        )
+        val rgbd = RgbdFrame(
+            frameId = frame.frameId,
+            pose = sourcePoseWc,
+            intrinsics = cameraModel,
+            depthWidth = depthBuf.width,
+            depthHeight = depthBuf.height,
+            depthMm = depthBuf.copyDepthMm(),
+            confidence = depthBuf.copyConfidence(),
+            rgbArgb = decodedRgb?.argb,
+            rgbWidth = decodedRgb?.width ?: 0,
+            rgbHeight = decodedRgb?.height ?: 0
+        )
+        val stride = if (depthBuf.width >= 320) 2 else 1
+        val points = DepthBackprojector.backproject(rgbd, sampleStride = stride)
+        if (points.isEmpty()) return
+
+        val cloud = ColoredPointCloud(
+            points = points,
+            pointSizeMeters = 0.04f,
+            sourceFrameIds = listOf(frame.frameId)
+        )
+
+        val previewW = PREVIEW_WIDTH
+        val previewH = PREVIEW_HEIGHT
+        val topCandidates = candidates.take(3)
+        val updatedById = LinkedHashMap<String, CandidateSummary>()
+        val rendered = mutableListOf<RenderedCandidate>()
+
+        for (candidate in topCandidates) {
+            val candPoseWc = PoseWC.fromQuaternion(
+                candidate.pose.tx, candidate.pose.ty, candidate.pose.tz,
+                candidate.pose.qx, candidate.pose.qy, candidate.pose.qz, candidate.pose.qw
+            )
+            val view = virtualRenderer.render(
+                cloud = cloud,
+                virtualPose = candPoseWc,
+                sourceCamera = cameraModel,
+                width = previewW,
+                height = previewH
+            )
+            val refined = candidate.copy(
+                unknownRatio = view.unknownRatio.coerceIn(0f, 1f),
+                confidence = ((candidate.confidence + view.previewConfidence) * 0.5f).coerceIn(0f, 1f)
+            )
+            updatedById[refined.candidateId] = refined
+            val jpegBytes = previewJpegEncoder?.let { encoder ->
+                runCatching { encoder(view.exportDebugArgb(), previewW, previewH) }.getOrNull()
+            } ?: ByteArray(0)
+            rendered += RenderedCandidate(
+                summary = refined,
+                previewJpeg = jpegBytes,
+                width = previewW,
+                height = previewH
+            )
+        }
+
+        if (rendered.isEmpty()) return
+        candidates = candidates.map { updatedById[it.candidateId] ?: it }
+        updateNavigationLocked(camPose, _guidanceState.value.mapCoverageConfidence.coerceAtLeast(0.1f))
+        _previewPackets.tryEmit(
+            VirtualPreviewPacket(
+                mapVersion = mapVersion,
+                shotId = currentGoal?.shotId ?: "default",
+                isSimulatedPreview = true,
+                candidates = rendered
+            )
+        )
     }
 
     override fun selectCandidate(candidateId: String) {
@@ -503,6 +619,8 @@ class LocalSpatialEngine(
         private const val MAX_DEPTH_MM = 8_000
         private const val ARRIVAL_DISTANCE_M = 0.30f
         private const val ARRIVAL_YAW_DEG = 15f
+        private const val PREVIEW_WIDTH = 160
+        private const val PREVIEW_HEIGHT = 120
         private const val ARRIVAL_HEIGHT_M = 0.25f
         private const val SUBJECT_REPLAN_DISTANCE_M = 0.40f
 

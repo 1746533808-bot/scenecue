@@ -33,14 +33,17 @@ class JpegFrameMetricsExtractor(
             val pixels = IntArray(width * height)
             bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
             val gray = IntArray(width * height)
+            var rbDiffSum = 0.0
             for (i in pixels.indices) {
                 val pixel = pixels[i]
                 val r = (pixel shr 16) and 0xFF
                 val g = (pixel shr 8) and 0xFF
                 val b = pixel and 0xFF
                 gray[i] = (r * 299 + g * 587 + b * 114) / 1000
+                rbDiffSum += (r - b)
             }
-            return analyzer.process(width, height, gray)
+            val warmth = ((rbDiffSum / pixels.size) / 255.0).toFloat().coerceIn(-1f, 1f)
+            return analyzer.process(width, height, gray).copy(warmthScore = warmth)
         } finally {
             bitmap.recycle()
         }

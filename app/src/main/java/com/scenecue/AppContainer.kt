@@ -1,6 +1,8 @@
 package com.scenecue
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import com.scenecue.data.dialogue.MockDialogueProvider
 import com.scenecue.data.dialogue.OpenAiCompatibleDialogueProvider
 import com.scenecue.data.live.LiveSettings
@@ -23,9 +25,12 @@ import com.scenecue.platform.camera.CameraXController
 import com.scenecue.platform.export.ProjectExporter
 import com.scenecue.platform.export.RoughCutAssembler
 import com.scenecue.platform.logging.SessionEventLogger
+import com.scenecue.platform.media.GalleryTakeImporter
 import com.scenecue.platform.media.ReferenceImageLoader
 import com.scenecue.spatial.contract.SpatialEngine
+import com.scenecue.spatial.engine.DecodedRgbImage
 import com.scenecue.spatial.engine.LocalSpatialEngine
+import java.io.ByteArrayOutputStream
 import com.scenecue.platform.voice.AndroidSpeechRecognizerInput
 import com.scenecue.platform.voice.AndroidTtsVoiceOutput
 import com.scenecue.platform.voice.SherpaOnnxSpeechInput
@@ -61,9 +66,31 @@ class AppContainer(context: Context) {
         sherpaSpeechInput.warmUp()
     }
     val cameraController: CameraXController = CameraXController(appContext)
-    val spatialEngine: SpatialEngine = LocalSpatialEngine()
+    val spatialEngine: SpatialEngine = LocalSpatialEngine(
+        rgbDecoder = { jpeg ->
+            val bmp = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return@LocalSpatialEngine null
+            try {
+                val pixels = IntArray(bmp.width * bmp.height)
+                bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
+                DecodedRgbImage(bmp.width, bmp.height, pixels)
+            } finally {
+                bmp.recycle()
+            }
+        },
+        previewJpegEncoder = { argb, width, height ->
+            val bmp = Bitmap.createBitmap(argb, width, height, Bitmap.Config.ARGB_8888)
+            try {
+                val out = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                out.toByteArray()
+            } finally {
+                bmp.recycle()
+            }
+        }
+    )
     val projectExporter: ProjectExporter = ProjectExporter(appContext)
     val roughCutAssembler: RoughCutAssembler = RoughCutAssembler(appContext)
+    val galleryImporter: GalleryTakeImporter = GalleryTakeImporter(appContext)
     val sessionLogger: SessionEventLogger = SessionEventLogger(appContext)
 
     fun createLiveProvider(settings: LiveSettings): LiveAnalysisProvider =

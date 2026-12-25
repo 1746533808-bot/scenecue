@@ -22,7 +22,10 @@ import com.scenecue.spatial.contract.SpatialObservationFrame
 import com.scenecue.spatial.contract.SpatialObservationQuality
 import com.scenecue.spatial.contract.SpatialSessionState
 import com.scenecue.spatial.contract.SpatialTier
+import com.scenecue.spatial.engine.DecodedRgbImage
 import com.scenecue.spatial.engine.LocalSpatialEngine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -303,5 +306,35 @@ class SpatialAndBeatEngineTest {
             metrics = stillMetrics
         )
         assertTrue(afterBoundary.msToNextStrongBeat > 0L)
+    }
+
+    @Test
+    fun localSpatialEngineEmitsVirtualPreviewPacketBackedBySpatialCore() = runBlocking {
+        val engine = LocalSpatialEngine(
+            rgbDecoder = { _ -> DecodedRgbImage(16, 12, IntArray(16 * 12) { 0xFF336699.toInt() }) },
+            previewJpegEncoder = { argb, w, h -> byteArrayOf(w.toByte(), h.toByte(), argb.size.toByte()) }
+        )
+        engine.resetSession(
+            SpatialCapabilities(
+                tier = SpatialTier.AR_DEPTH,
+                arCoreInstalled = true,
+                depthSupported = true,
+                concurrentVideoSupported = true
+            )
+        )
+        engine.updateShotGoal(
+            ShotSpatialGoal("p1", 1, "sh1", ShotType.MEDIUM, ShotAngle.EYE_LEVEL, listOf("person-1"))
+        )
+
+        val camPose = Pose(0f, 1.45f, 0f, 0f, 0f, 0f, 1f)
+        engine.onObservation(healthyObservation(1L, camPose, depthMmValue = 2400))
+
+        val packet = engine.previewPackets.first()
+        assertEquals("sh1", packet.shotId)
+        assertTrue(packet.isSimulatedPreview)
+        assertTrue(packet.candidates.isNotEmpty())
+        assertTrue(packet.candidates.first().previewJpeg.isNotEmpty())
+        assertEquals(160, packet.candidates.first().width)
+        assertEquals(120, packet.candidates.first().height)
     }
 }

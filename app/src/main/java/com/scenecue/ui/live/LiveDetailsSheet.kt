@@ -115,6 +115,7 @@ import com.scenecue.domain.composition.CompositionResult
 import com.scenecue.domain.dialogue.DialogueRole
 import com.scenecue.domain.engine.DirectingMode
 import com.scenecue.domain.engine.DirectorState
+import com.scenecue.domain.edit.StoryGapSuggestion
 import com.scenecue.domain.interaction.InputChannel
 import com.scenecue.domain.interaction.InputInteractionState
 import com.scenecue.domain.live.AnalysisStatus
@@ -135,6 +136,7 @@ import com.scenecue.platform.camera.CameraCaptureMode
 import com.scenecue.platform.camera.CameraControlState
 import com.scenecue.spatial.contract.GuidancePhase
 import com.scenecue.spatial.contract.SpatialGuidanceState
+import com.scenecue.spatial.contract.VirtualPreviewPacket
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -171,7 +173,11 @@ internal fun DetailsSheet(
     onAssembleRoughCut: () -> Unit = {},
     onMoveRoughCutClip: (String, Int) -> Unit = { _, _ -> },
     onToggleRoughCutClip: (String, Boolean) -> Unit = { _, _ -> },
-    onRetakeShot: (String) -> Unit = {}
+    onRetakeShot: (String) -> Unit = {},
+    onSelectSpatialCandidate: (String) -> Unit = {},
+    onRejectSpatialCandidate: () -> Unit = {},
+    onImportGalleryVideos: (List<String>) -> Unit = {},
+    onAddShotFromGap: (StoryGapSuggestion) -> Unit = {}
 ) {
     var showClearConfirm by remember { mutableStateOf(false) }
     var showProjects by remember { mutableStateOf(false) }
@@ -258,7 +264,9 @@ internal fun DetailsSheet(
                             onAssembleRoughCut = onAssembleRoughCut,
                             onMoveClip = onMoveRoughCutClip,
                             onToggleClip = onToggleRoughCutClip,
-                            onRetakeShot = onRetakeShot
+                            onRetakeShot = onRetakeShot,
+                            onImportGalleryVideos = onImportGalleryVideos,
+                            onAddShotFromGap = onAddShotFromGap
                         )
                         OutlinedButton(
                             onClick = { showClearConfirm = true },
@@ -285,6 +293,14 @@ internal fun DetailsSheet(
                         analysis = analysis
                     )
                     SpatialGuidanceCard(guidance = uiState.spatialGuidance)
+                    uiState.virtualPreviewPacket?.takeIf { it.candidates.isNotEmpty() }?.let { packet ->
+                        VirtualPreviewComparisonCard(
+                            packet = packet,
+                            activeCandidateId = uiState.spatialGuidance.activeCandidate?.candidateId,
+                            onSelectCandidate = onSelectSpatialCandidate,
+                            onRejectActive = onRejectSpatialCandidate
+                        )
+                    }
                     analysis?.let {
                         LiveAnalysisContent(
                             analysis = it,
@@ -301,6 +317,17 @@ internal fun DetailsSheet(
                         onRemoveReference = onRemoveReference,
                         onSingleShotModeChange = onSingleShotModeChange
                     )
+                    if (uiState.project == null) {
+                        RoughCutAndGapsCard(
+                            uiState = uiState,
+                            onAssembleRoughCut = onAssembleRoughCut,
+                            onMoveClip = onMoveRoughCutClip,
+                            onToggleClip = onToggleRoughCutClip,
+                            onRetakeShot = onRetakeShot,
+                            onImportGalleryVideos = onImportGalleryVideos,
+                            onAddShotFromGap = onAddShotFromGap
+                        )
+                    }
                     Spacer(Modifier.height(16.dp))
                 }
             }
@@ -1494,10 +1521,19 @@ private fun RoughCutAndGapsCard(
     onAssembleRoughCut: () -> Unit,
     onMoveClip: (String, Int) -> Unit,
     onToggleClip: (String, Boolean) -> Unit,
-    onRetakeShot: (String) -> Unit
+    onRetakeShot: (String) -> Unit,
+    onImportGalleryVideos: (List<String>) -> Unit,
+    onAddShotFromGap: (StoryGapSuggestion) -> Unit
 ) {
     val timeline = uiState.roughCutTimeline
     val gaps = uiState.storyGaps
+    val galleryPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            onImportGalleryVideos(uris.map { it.toString() })
+        }
+    }
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
@@ -1511,6 +1547,12 @@ private fun RoughCutAndGapsCard(
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
+            OutlinedButton(
+                onClick = { galleryPicker.launch("video/*") },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("从相册导入已有视频（反推叙事缺口）")
+            }
             if (timeline == null || timeline.clips.isEmpty()) {
                 Text(
                     text = "暂无已接受素材。接受至少 1 个镜头 Take 后，可按分镜顺序一键合成粗剪成片。",
@@ -1579,6 +1621,22 @@ private fun RoughCutAndGapsCard(
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
+                val roughCutPath = uiState.lastRoughCutPath
+                if (!roughCutPath.isNullOrBlank() && File(roughCutPath).exists()) {
+                    var showPreview by remember { mutableStateOf(false) }
+                    OutlinedButton(
+                        onClick = { showPreview = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("播放刚合成的粗剪成片")
+                    }
+                    if (showPreview) {
+                        RoughCutPreviewDialog(
+                            videoPath = roughCutPath,
+                            onDismiss = { showPreview = false }
+                        )
+                    }
+                }
             }
             if (gaps.isNotEmpty()) {
                 Text(
@@ -1587,11 +1645,26 @@ private fun RoughCutAndGapsCard(
                     fontWeight = FontWeight.SemiBold
                 )
                 gaps.forEach { gap ->
-                    Text(
-                        text = "• ${gap.title}：${gap.reason}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "• ${gap.title}：${gap.reason}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (uiState.project != null) {
+                            TextButton(
+                                onClick = { onAddShotFromGap(gap) },
+                                contentPadding = PaddingValues(horizontal = 6.dp)
+                            ) {
+                                Text("+ 补拍")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1600,3 +1673,159 @@ private fun RoughCutAndGapsCard(
 
 private fun formatScore(value: Float): String =
     String.format(Locale.US, "%.2f", value)
+
+@Composable
+private fun VirtualPreviewComparisonCard(
+    packet: VirtualPreviewPacket,
+    activeCandidateId: String?,
+    onSelectCandidate: (String) -> Unit,
+    onRejectActive: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "虚拟试拍候选对比（模拟示意）",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                TextButton(onClick = onRejectActive) {
+                    Text("跳过当前机位")
+                }
+            }
+            Text(
+                text = "地图版本 v${packet.mapVersion} · 深度重投影预演，未知区域以暗格标注，非实拍画面",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                packet.candidates.forEachIndexed { idx, rendered ->
+                    val summary = rendered.summary
+                    val isSelected = summary.candidateId == activeCandidateId
+                    val bitmap = remember(rendered.previewJpeg) {
+                        if (rendered.previewJpeg.isNotEmpty()) {
+                            BitmapFactory.decodeByteArray(
+                                rendered.previewJpeg,
+                                0,
+                                rendered.previewJpeg.size
+                            )?.asImageBitmap()
+                        } else {
+                            null
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        },
+                        modifier = Modifier
+                            .width(156.dp)
+                            .clickable { onSelectCandidate(summary.candidateId) }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(92.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color(0xFF1A1A1F)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (bitmap != null) {
+                                    Image(
+                                        bitmap = bitmap,
+                                        contentDescription = "虚拟试拍候选 ${idx + 1}",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Text(
+                                        text = "模拟示意 #${idx + 1}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFFB0BEC5)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = if (isSelected) "★ 候选 #${idx + 1}（当前）" else "候选 #${idx + 1}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "评分 ${formatScore(summary.score)} · 可见 ${(summary.visibility * 100).roundToInt()}%",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                            Text(
+                                text = "未知区 ${(summary.unknownRatio * 100).roundToInt()}% · 移动 ${formatScore(summary.movementCost)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoughCutPreviewDialog(
+    videoPath: String,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("粗剪成片预览") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                560
+                            )
+                            setVideoPath(videoPath)
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = true
+                                start()
+                            }
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(220.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                )
+                Text(
+                    text = File(videoPath).name,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
+}

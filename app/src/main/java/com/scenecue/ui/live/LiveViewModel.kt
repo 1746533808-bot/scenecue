@@ -38,6 +38,11 @@ import com.scenecue.domain.continuity.ContinuityGuard
 import com.scenecue.domain.continuity.ShotVisualFingerprint
 import com.scenecue.domain.director.MicroCueArbitrator
 import com.scenecue.domain.edit.RoughCutPlanner
+import com.scenecue.domain.edit.StoryGapSuggestion
+import com.scenecue.domain.model.Scene
+import com.scenecue.domain.model.Shot
+import com.scenecue.domain.model.ShotAngle
+import com.scenecue.domain.model.ShotType
 import com.scenecue.domain.rhythm.BeatSyncDirector
 import com.scenecue.domain.rhythm.BeatSyncState
 import com.scenecue.domain.rhythm.RhythmPreset
@@ -171,6 +176,11 @@ class LiveViewModel(
             container.spatialEngine.guidanceState.collect { guidance ->
                 _ui.update { it.copy(spatialGuidance = guidance) }
                 applySpatialGuidanceToDirector(guidance)
+            }
+        }
+        viewModelScope.launch {
+            container.spatialEngine.previewPackets.collect { packet ->
+                _ui.update { it.copy(virtualPreviewPacket = packet) }
             }
         }
         viewModelScope.launch {
@@ -2016,7 +2026,8 @@ class LiveViewModel(
                 _ui.update {
                     it.copy(
                         roughCutBusy = false,
-                        roughCutMessage = result.summary()
+                        roughCutMessage = result.summary(),
+                        lastRoughCutPath = if (result.success) result.outputPath else it.lastRoughCutPath
                     )
                 }
             } catch (e: CancellationException) {
@@ -2030,6 +2041,165 @@ class LiveViewModel(
                 }
             }
         }
+    }
+
+    fun importGalleryVideos(uris: List<String>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _ui.update { it.copy(roughCutMessage = "正在从相册导入 ${uris.size} 段素材并分析叙事缺口…") }
+            try {
+                val existingProject = _ui.value.project
+                val now = System.currentTimeMillis()
+                val baseProject = existingProject ?: Project(
+                    id = "project-${UUID.randomUUID()}",
+                    title = "相册素材补拍项目",
+                    brief = "基于已有相册素材反推叙事缺口并补拍成片",
+                    goal = "将导入素材与现场补拍镜头合成完整短片",
+                    targetDurationSec = 25,
+                    planVersion = 1,
+                    createdAt = now,
+                    updatedAt = now,
+                    scenes = listOf(
+                        Scene(
+                            id = "scene-imported-1",
+                            projectId = "",
+                            order = 1,
+                            title = "主场景",
+                            shots = emptyList()
+                        )
+                    )
+                ).let { p ->
+                    p.copy(scenes = p.scenes.map { s -> s.copy(projectId = p.id) })
+                }
+
+                val targetScene = baseProject.scenes.first()
+                val newShots = targetScene.shots.toMutableList()
+                val importedTakes = mutableListOf<Take>()
+                var importedCount = 0
+
+                withContext(Dispatchers.IO) {
+                    for (uriStr in uris) {
+                        val imported = container.galleryImporter.importVideo(baseProject.id, uriStr) ?: continue
+                        val shotId = "shot-imp-${UUID.randomUUID().toString().take(8)}"
+                        newShots += Shot(
+                            id = shotId,
+                            sceneId = targetScene.id,
+                            order = newShots.size + 1,
+                            title = "导入：${imported.displayName.take(18)}",
+                            mediaType = ShotMediaType.VIDEO,
+                            required = true,
+                            shotType = ShotType.MEDIUM,
+                            angle = ShotAngle.EYE_LEVEL
+                        )
+                        importedTakes += container.galleryImporter.toAcceptedTake(
+                            projectId = baseProject.id,
+                            planVersion = baseProject.planVersion + if (existingProject != null) 1 else 0,
+                            sceneId = targetScene.id,
+                            shotId = shotId,
+                            imported = imported,
+                            nowMs = now + importedCount
+                        )
+                        importedCount += 1
+                    }
+                }
+
+                if (importedCount == 0) {
+                    _ui.update { it.copy(roughCutMessage = "未能读取所选相册视频，请重试") }
+                    return@launch
+                }
+
+                val updatedProject = baseProject.copy(
+                    planVersion = baseProject.planVersion + if (existingProject != null) 1 else 0,
+                    updatedAt = System.currentTimeMillis(),
+                    scenes = baseProject.scenes.mapIndexed { idx, s ->
+                        if (idx == 0) s.copy(shots = newShots) else s
+                    }
+                )
+                val allTakes = _ui.value.takes + importedTakes
+                withContext(Dispatchers.IO) {
+                    store.save(updatedProject)
+                    store.saveSnapshot(updatedProject)
+                    importedTakes.forEach { store.saveTake(it) }
+                }
+
+                val coverage = computeCoverage(updatedProject, allTakes)
+                val timeline = RoughCutPlanner.buildTimeline(updatedProject, allTakes)
+                val gaps = RoughCutPlanner.analyzeStoryGaps(updatedProject, timeline)
+                val items = updatedProject.toShotItems()
+
+                engine.bindPlan(updatedProject)
+                engine.bindCoverage(coverage)
+                if (existingProject == null) {
+                    engine.startLive()
+                }
+                _ui.update {
+                    it.copy(
+                        project = updatedProject,
+                        shots = items,
+                        currentShot = items.firstOrNull { s -> s.shot.id == engine.state.value.shotId } ?: items.lastOrNull(),
+                        takes = allTakes,
+                        coverage = coverage,
+                        roughCutTimeline = timeline,
+                        storyGaps = gaps,
+                        planSourceLabel = if (existingProject == null) "相册素材导入计划" else it.planSourceLabel,
+                        roughCutMessage = "已导入 $importedCount 段相册视频，检测到 ${gaps.size} 项叙事缺口"
+                    )
+                }
+                refreshProjectsInternal()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _ui.update {
+                    it.copy(roughCutMessage = "导入失败：${e.message ?: e::class.java.simpleName}")
+                }
+            }
+        }
+    }
+
+    fun addShotFromStoryGap(gap: StoryGapSuggestion) {
+        val project = _ui.value.project ?: return
+        val currentShotId = _ui.value.currentShot?.shot?.id
+        val updatedBase = PlanEditor.addShot(
+            project = project,
+            afterShotId = currentShotId,
+            title = gap.title
+        )
+        val addedShot = updatedBase.scenes.flatMap { it.shots }
+            .firstOrNull { s -> project.scenes.flatMap { it.shots }.none { it.id == s.id } }
+        val updated = if (addedShot != null) {
+            updatedBase.copy(
+                scenes = updatedBase.scenes.map { scene ->
+                    scene.copy(
+                        shots = scene.shots.map { shot ->
+                            if (shot.id == addedShot.id) {
+                                shot.copy(
+                                    shotType = gap.recommendedShotType,
+                                    purpose = gap.reason
+                                )
+                            } else {
+                                shot
+                            }
+                        }
+                    )
+                }
+            )
+        } else {
+            updatedBase
+        }
+        viewModelScope.launch {
+            applyEditedProject(updated, "已追加补拍镜头：${gap.title}")
+            addedShot?.let { retakeShotFromRoughCut(it.id) }
+        }
+    }
+
+    fun selectSpatialCandidate(candidateId: String) {
+        container.spatialEngine.selectCandidate(candidateId)
+        _ui.update { it.copy(statusMessage = "已切换推荐机位：$candidateId") }
+    }
+
+    fun rejectSpatialCandidate() {
+        container.spatialEngine.rejectActiveCandidate()
+        _ui.update { it.copy(statusMessage = "已跳过当前推荐机位") }
     }
 
     fun retakeShotFromRoughCut(shotId: String) {

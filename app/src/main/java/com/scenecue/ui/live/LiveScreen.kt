@@ -475,6 +475,13 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 onRetakeShot = { shotId ->
                     showDetails = false
                     viewModel.retakeShotFromRoughCut(shotId)
+                },
+                onSelectSpatialCandidate = viewModel::selectSpatialCandidate,
+                onRejectSpatialCandidate = viewModel::rejectSpatialCandidate,
+                onImportGalleryVideos = viewModel::importGalleryVideos,
+                onAddShotFromGap = { gap ->
+                    showDetails = false
+                    viewModel.addShotFromStoryGap(gap)
                 }
             )
         }
