@@ -25,6 +25,7 @@ import com.scenecue.spatial.contract.SpatialTier
 import com.scenecue.spatial.engine.LocalSpatialEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -118,9 +119,81 @@ class SpatialAndBeatEngineTest {
         engine.applySemanticRanking(state.mapVersion, "sh1", listOf(altId))
         assertEquals(altId, engine.guidanceState.value.activeCandidate?.candidateId)
 
+        // Stale mapVersion ranking must be ignored
+        val otherId = engine.guidanceState.value.alternatives.first().candidateId
+        engine.applySemanticRanking(state.mapVersion - 1, "sh1", listOf(otherId))
+        assertEquals(altId, engine.guidanceState.value.activeCandidate?.candidateId)
+
         // Rejecting active candidate advances to another candidate
         engine.rejectActiveCandidate()
         assertTrue(engine.guidanceState.value.activeCandidate?.candidateId != altId)
+    }
+
+    private fun recreate(
+        base: SpatialObservationFrame,
+        subjects: List<ObservedSubject2D> = base.subjects2D,
+        quality: SpatialObservationQuality? = base.quality
+    ): SpatialObservationFrame = SpatialObservationFrame(
+        frameId = base.frameId,
+        timestampNs = base.timestampNs,
+        tracking = base.tracking,
+        cameraPose = base.cameraPose,
+        intrinsics = base.intrinsics,
+        depth = base.depth,
+        planes = base.planes,
+        imu = base.imu,
+        subjects2D = subjects,
+        keyframeRgbJpeg = base.keyframeRgbJpeg,
+        rgb = base.rgb,
+        depthAlignment = base.depthAlignment,
+        calibration = base.calibration,
+        sessionState = base.sessionState,
+        quality = quality
+    )
+
+    private fun readyEngine(): LocalSpatialEngine {
+        val engine = LocalSpatialEngine()
+        engine.resetSession(
+            SpatialCapabilities(
+                tier = SpatialTier.AR_DEPTH,
+                arCoreInstalled = true,
+                depthSupported = true,
+                concurrentVideoSupported = true
+            )
+        )
+        engine.updateShotGoal(
+            ShotSpatialGoal("p1", 1, "sh1", ShotType.MEDIUM, ShotAngle.EYE_LEVEL, listOf("person-1"))
+        )
+        return engine
+    }
+
+    @Test
+    fun localSpatialEngineRequiresSubjectAndReliableAlignedDepth() {
+        val cam = Pose(0f, 1.45f, 0f, 0f, 0f, 0f, 1f)
+        val healthy = healthyObservation(1L, cam)
+
+        // No 2D subject must not invent a center-screen subject or metric navigation.
+        val noSubjectEngine = readyEngine()
+        noSubjectEngine.onObservation(recreate(healthy, subjects = emptyList()))
+        assertEquals(GuidancePhase.NEEDS_MORE_OBSERVATION, noSubjectEngine.guidanceState.value.phase)
+        assertNull(noSubjectEngine.guidanceState.value.activeCandidate)
+        assertNull(noSubjectEngine.guidanceState.value.navigation)
+
+        // Depth unavailable or not aligned with RGB must trigger 2D fallback instead of guessed meters.
+        val noDepthEngine = readyEngine()
+        noDepthEngine.onObservation(
+            recreate(healthy, quality = healthy.quality!!.copy(depthAvailable = false))
+        )
+        assertEquals(GuidancePhase.DEGRADED_TRACKING_LOST, noDepthEngine.guidanceState.value.phase)
+        assertNull(noDepthEngine.guidanceState.value.navigation)
+        assertNotNull(noDepthEngine.guidanceState.value.degradeReason)
+
+        val unalignedEngine = readyEngine()
+        unalignedEngine.onObservation(
+            recreate(healthy, quality = healthy.quality!!.copy(depthToRgbAligned = false))
+        )
+        assertEquals(GuidancePhase.DEGRADED_TRACKING_LOST, unalignedEngine.guidanceState.value.phase)
+        assertNull(unalignedEngine.guidanceState.value.navigation)
     }
 
     @Test
@@ -212,5 +285,23 @@ class SpatialAndBeatEngineTest {
         assertEquals(2, s2.barIndex)
         assertEquals(BeatCameraMove.SMOOTH_PUSH, s2.targetMove)
         assertTrue(s2.coachingHint.contains("节奏贴合"))
+
+        // Exactly on a bar boundary means the strong beat is now, not a whole bar away.
+        val boundary = director.evaluate(
+            enabled = true,
+            preset = preset,
+            elapsedMs = 0L,
+            imu = null,
+            metrics = stillMetrics
+        )
+        assertEquals(0L, boundary.msToNextStrongBeat)
+        val afterBoundary = director.evaluate(
+            enabled = true,
+            preset = preset,
+            elapsedMs = 100L,
+            imu = null,
+            metrics = stillMetrics
+        )
+        assertTrue(afterBoundary.msToNextStrongBeat > 0L)
     }
 }

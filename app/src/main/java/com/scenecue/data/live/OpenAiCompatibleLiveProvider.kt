@@ -2,6 +2,7 @@ package com.scenecue.data.live
 
 import com.scenecue.domain.live.AnalysisError
 import com.scenecue.domain.live.AnalysisErrorCode
+import com.scenecue.domain.live.DirectorAdvicePolicy
 import com.scenecue.domain.live.LiveAnalysisProvider
 import com.scenecue.domain.live.LiveAnalysisRequest
 import com.scenecue.domain.live.LiveShotContext
@@ -109,7 +110,7 @@ class OpenAiCompatibleLiveProvider(
                 )
             }
             try {
-                val analysis = LiveAnalysisParser.parse(content)
+                val analysis = DirectorAdvicePolicy.sanitize(LiveAnalysisParser.parse(content))
                 ProviderOutcome.Success(analysis)
             } catch (e: LiveAnalysisParseException) {
                 failure(
@@ -253,6 +254,10 @@ class OpenAiCompatibleLiveProvider(
         context.localMetricsSummary?.takeIf { it.isNotBlank() }?.let {
             appendLine("- on-device localMetrics (rough estimate, not a substitute for your visual judgment): $it")
         }
+        context.spatialGuidanceSummary?.takeIf { it.isNotBlank() }?.let {
+            appendLine("- spatialGuidance (from on-device 3D spatial planner; authoritative for camera movement when present): $it")
+        }
+        appendLine("- lockedStepInstruction: ${context.lockedStepInstruction?.takeIf { it.isNotBlank() } ?: "(none)"}")
         append(
             "Analyze the attached frame against the project goal and all shot " +
                 "requirements/framing/duration constraints, then return the JSON only."
@@ -313,7 +318,7 @@ class OpenAiCompatibleLiveProvider(
             |  "spatialRelations": [{"subjectRefs": ["..."], "relation": "string", "description": "string", "confidence": 0..1}],
             |  "currentFrameAnalysis": {"summary": "string", "compositionIssues": ["..."], "lightingIssues": ["..."], "clarityIssues": ["..."], "notes": "string or null"},
             |  "shotGoalMatch": {"status": "MATCH" | "PARTIAL" | "MISMATCH" | "UNKNOWN", "score": 0..1, "matched": ["..."], "missing": ["..."]},
-            |  "directorDecision": {"action": "KEEP_FRAMING" | "ADJUST_FRAMING" | "MOVE_CAMERA" | "WAIT" | "SHOOT_NOW" | "RETRY" | "ASK_USER" | "NONE", "instruction": "string", "reason": "string", "priority": 0..1},
+            |  "directorDecision": {"action": "KEEP_FRAMING" | "ADJUST_FRAMING" | "MOVE_CAMERA" | "WAIT" | "SHOOT_NOW" | "RETRY" | "ASK_USER" | "NONE", "instruction": "string", "reason": "string", "priority": 0..1, "stepCompleted": true | false},
             |  "nextShotSuggestion": {"suggestedShotId": "string or null", "title": "string", "reason": "string"} or null,
             |  "confidence": 0..1,
             |  "anomalies": [{"code": "string", "message": "string", "severity": "INFO" | "WARNING" | "ERROR"}]
@@ -325,7 +330,17 @@ class OpenAiCompatibleLiveProvider(
             |- planSubjectId may only use IDs listed in targetSubjectIds; otherwise use null.
             |- Do not change shot or plan; only provide analysis and suggestions.
             |- If the photographer's task intentionally shoots through a window, glass, door frame or railing, treat that structure as part of the scene rather than automatically calling it an obstruction, unless it clearly blocks the target subject.
+            |- One objective at a time: if lockedStepInstruction is provided, first judge from the new frame whether that exact step is completed.
+            |- If lockedStepInstruction is NOT completed: set stepCompleted=false and repeat lockedStepInstruction verbatim as directorDecision.instruction. Do NOT switch to another action, do not reverse direction, and do not change wording just for variety.
+            |- If lockedStepInstruction IS completed: set stepCompleted=true. Then either give the single next most important step as instruction, or use KEEP_FRAMING/SHOOT_NOW if the shot requirements are met.
+            |- If lockedStepInstruction is "(none)": set stepCompleted=false and give the single most important actionable step, or KEEP_FRAMING/SHOOT_NOW when ready.
+            |- Every instruction must have a clear objective and stay fixed until it is achieved. Never oscillate between opposite directions (e.g. lower then raise).
             |- Avoid repeating identical advice every frame; if the current framing reasonably matches the task, use KEEP_FRAMING.
+            |- directorDecision.instruction MUST be ONE short Simplified Chinese action, <=24 Chinese characters, no lists and no multiple steps (e.g. "稍微向左转动手机" or "焦距拉近一点").
+            |- instruction must tell the photographer HOW to move or adjust the camera (e.g. "向后退两步并蹲下", "向左横移一步", "抬高手机", "焦距拉近一点") when a camera adjustment is needed, not merely restate a framing goal such as "把自行车拍全" or "让主体居中". If the frame already matches the shot, KEEP_FRAMING/SHOOT_NOW is fine.
+            |- If spatialGuidance is provided, it comes from the on-device 3D spatial planner and is authoritative for camera movement: keep direction/distance/height consistent with it instead of inventing a different movement.
+            |- Prefer framing/zoom/focal-length and small pan/tilt/left-right/up-down adjustments over walking. Never tell the photographer to use a tripod, go downstairs, change floors, leave a high vantage point, go outside, or walk a long distance unless the user explicitly requested it.
+            |- For a high-place/window/large distant landscape, camera movement usually has near-zero payoff: use KEEP_FRAMING or ADJUST_FRAMING and suggest zoom/focal length or small screen-axis adjustments; never use the words 三脚架, 下楼, 换楼层, 走到远处.
             |- Output valid JSON only.
         """.trimMargin()
     }

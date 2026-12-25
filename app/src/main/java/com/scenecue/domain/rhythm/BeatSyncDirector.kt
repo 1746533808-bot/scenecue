@@ -79,7 +79,7 @@ class BeatSyncDirector {
         val beatInBar = ((totalBeats % preset.beatsPerBar) + 1L).toInt()
         val beatProgress = ((safeElapsed % beatDurationMs).toFloat() / beatDurationMs.toFloat()).coerceIn(0f, 1f)
         val msIntoBar = safeElapsed % barDurationMs
-        val msToNextStrongBeat = (barDurationMs - msIntoBar).coerceAtLeast(0L)
+        val msToNextStrongBeat = if (msIntoBar == 0L) 0L else (barDurationMs - msIntoBar).coerceAtLeast(0L)
 
         val phraseIndex = (barIndex - 1) % 4
         val targetMove = when (phraseIndex) {

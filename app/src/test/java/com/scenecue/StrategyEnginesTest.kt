@@ -189,6 +189,27 @@ class StrategyEnginesTest {
     }
 
     @Test
+    fun spatialQualityGateRejectsPausedSessionUnalignedOrMissingDepth() {
+        val healthy = SpatialObservationQuality(
+            tracking = TrackingStatus.TRACKING,
+            sessionState = SpatialSessionState.RUNNING,
+            rgbAvailable = true,
+            depthAvailable = true,
+            depthValidRatio = 0.9f,
+            depthConfidenceMean = 0.6f,
+            depthConfidenceHighRatio = 0.5f,
+            rgbDepthTimestampDeltaMs = 0f,
+            timestampsAligned = true,
+            depthToRgbAligned = true
+        )
+        assertNotNull(SpatialQualityGate().evaluate(healthy.copy(sessionState = SpatialSessionState.PAUSED)).reason)
+        assertNotNull(SpatialQualityGate().evaluate(healthy.copy(depthAvailable = false)).reason)
+        assertNotNull(SpatialQualityGate().evaluate(healthy.copy(depthToRgbAligned = false)).reason)
+        assertNotNull(SpatialQualityGate().evaluate(healthy.copy(timestampsAligned = false)).reason)
+        assertTrue(SpatialQualityGate().evaluate(healthy).confidence > 0.7f)
+    }
+
+    @Test
     fun roughCutPlannerBuildsTimelineReordersAndDetectsStoryGaps() {
         val project = Project(
             id = "p1",

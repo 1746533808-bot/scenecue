@@ -224,7 +224,10 @@ fun LiveScreen(viewModel: LiveViewModel) {
     val interactionActive = uiState.interaction.state != InputInteractionState.COLLAPSED
     val handleOpenVoice: () -> Unit = {
         if (!uiState.speechInputAvailable) {
-            hudNotice = "此手机没有系统语音识别服务，请用键盘输入"
+            hudNotice = "语音识别不可用，请用键盘输入"
+        } else if (!audioPermission) {
+            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+            hudNotice = "请先允许麦克风权限，再点击语音输入"
         } else {
             viewModel.openVoiceInput()
         }
@@ -393,6 +396,12 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 showDetails = true
             },
             onOpenSettings = viewModel::openSettings,
+            onOpenSpatialDecision = {
+                context.startActivity(
+                    Intent(context, ArProbeActivity::class.java)
+                        .putExtra(ArProbeActivity.EXTRA_DECISION_MODE, true)
+                )
+            },
             onToggleDirectorMode = viewModel::setDirectorModeEnabled,
             onToggleBeatSync = viewModel::toggleBeatSync,
             onCycleBeatPreset = viewModel::cycleBeatPreset,
@@ -401,8 +410,9 @@ fun LiveScreen(viewModel: LiveViewModel) {
             onCollapseInput = viewModel::collapseInput,
             onTextInputChange = viewModel::onDialogueInputChange,
             onSubmitText = viewModel::submitDialogue,
-            onSimulateVoice = viewModel::startSimulatedVoiceTurn,
-            onFinishListening = viewModel::finishVoiceListening,
+            onStartVoice = viewModel::startVoiceListening,
+            onStopVoice = viewModel::cancelVoiceListening,
+            onConfirmStep = viewModel::confirmCurrentStep,
             onAcceptTake = viewModel::acceptTake,
             onRetakeTake = viewModel::retakeTake,
             onRejectTake = viewModel::rejectTake,
@@ -496,6 +506,7 @@ private fun LiveHud(
     hudNotice: String?,
     onOpenDetails: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSpatialDecision: () -> Unit,
     onToggleDirectorMode: (Boolean) -> Unit,
     onToggleBeatSync: () -> Unit,
     onCycleBeatPreset: () -> Unit,
@@ -504,8 +515,9 @@ private fun LiveHud(
     onCollapseInput: () -> Unit,
     onTextInputChange: (String) -> Unit,
     onSubmitText: () -> Unit,
-    onSimulateVoice: () -> Unit,
-    onFinishListening: () -> Unit,
+    onStartVoice: () -> Unit,
+    onStopVoice: () -> Unit,
+    onConfirmStep: () -> Unit,
     onAcceptTake: () -> Unit,
     onRetakeTake: () -> Unit,
     onRejectTake: () -> Unit,
@@ -613,6 +625,10 @@ private fun LiveHud(
                         text = if (uiState.project != null) "计划" else "计划/新建",
                         onClick = onOpenDetails
                     )
+                    OverlayTextButton(
+                        text = "空间",
+                        onClick = onOpenSpatialDecision
+                    )
                     if (BuildConfig.DEBUG) {
                         OverlayIconButton(
                             onClick = onOpenSettings,
@@ -711,8 +727,8 @@ private fun LiveHud(
                         } else {
                             VoiceInputPanel(
                                 uiState = uiState,
-                                onSimulateVoice = onSimulateVoice,
-                                onFinishListening = onFinishListening,
+                                onStartVoice = onStartVoice,
+                                onStopVoice = onStopVoice,
                                 onSwitchText = onOpenText,
                                 onCollapse = onCollapseInput
                             )
@@ -728,6 +744,8 @@ private fun LiveHud(
                                 mode = director.directingMode,
                                 director = director,
                                 analysis = analysis,
+                                directorAdvice = uiState.directorAdvice,
+                                onConfirmStep = onConfirmStep,
                                 modifier = Modifier
                                     .widthIn(max = 360.dp)
                                     .align(Alignment.CenterStart)
@@ -738,8 +756,29 @@ private fun LiveHud(
                             mode = director.directingMode,
                             director = director,
                             analysis = analysis,
+                            directorAdvice = uiState.directorAdvice,
+                            onConfirmStep = onConfirmStep,
                             modifier = Modifier.fillMaxWidth()
                         )
+                    }
+                    uiState.horizonAdvice?.takeIf { it.isNotBlank() }?.let { horizon ->
+                        if (landscape) {
+                            Box(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                                HorizonReminderChip(
+                                    text = horizon,
+                                    modifier = Modifier
+                                        .widthIn(max = 360.dp)
+                                        .align(Alignment.CenterStart)
+                                )
+                            }
+                        } else {
+                            HorizonReminderChip(
+                                text = horizon,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 4.dp)
+                            )
+                        }
                     }
                     uiState.composition?.takeIf { uiState.subjects2D.isNotEmpty() }?.let { composition ->
                         if (landscape) {
@@ -1042,6 +1081,8 @@ private fun CompactAdviceBubble(
     mode: DirectingMode,
     director: DirectorState,
     analysis: LiveAnalysis?,
+    directorAdvice: String?,
+    onConfirmStep: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var label: String? = null
@@ -1056,6 +1097,7 @@ private fun CompactAdviceBubble(
             label = "导演建议"
             accent = Color(0xFFFFCA28)
             when {
+                !directorAdvice.isNullOrBlank() -> directorAdvice
                 analysis != null -> analysis.directorDecision.instruction
                 director.liveStatus == LiveStatus.ANALYZING -> "正在分析当前画面…"
                 else -> "等待画面分析后给出建议。"
@@ -1082,11 +1124,12 @@ private fun CompactAdviceBubble(
         }
     }
     if (text == null) return
+    var expanded by remember { mutableStateOf(false) }
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = Color(0xCC1A1A1F),
         contentColor = Color.White,
-        modifier = modifier
+        modifier = modifier.clickable { expanded = !expanded }
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1103,10 +1146,37 @@ private fun CompactAdviceBubble(
             Text(
                 text = text,
                 style = MaterialTheme.typography.bodySmall,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
+                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis
             )
+            if (mode == DirectingMode.DIRECTING && !directorAdvice.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    OverlayTextButton(text = "已完成，继续", onClick = onConfirmStep)
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun HorizonReminderChip(text: String, modifier: Modifier = Modifier) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xCC3E2723),
+        contentColor = Color.White,
+        modifier = modifier
+    ) {
+        Text(
+            text = "画面回正：$text",
+            color = Color(0xFFFFCC80),
+            style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
     }
 }
 
@@ -1887,8 +1957,8 @@ private fun darkFieldColors() = OutlinedTextFieldDefaults.colors(
 @Composable
 private fun VoiceInputPanel(
     uiState: LiveUiState,
-    onSimulateVoice: () -> Unit,
-    onFinishListening: () -> Unit,
+    onStartVoice: () -> Unit,
+    onStopVoice: () -> Unit,
     onSwitchText: () -> Unit,
     onCollapse: () -> Unit
 ) {
@@ -1901,13 +1971,18 @@ private fun VoiceInputPanel(
         else -> ""
     }
     val subtitle = when (state) {
-        InputInteractionState.VOICE_EXPANDED ->
-            if (uiState.speechInputAvailable) "等待下一句" else "等待下一句 · 当前为原型模拟"
-        InputInteractionState.VOICE_LISTENING -> "正在采集语音（点击“说完了”结束）"
+        InputInteractionState.VOICE_EXPANDED -> "等待下一句 · 点击“开始说话”"
+        InputInteractionState.VOICE_LISTENING -> "正在录音（说完停顿约 0.7 秒自动识别）"
         InputInteractionState.VOICE_PROCESSING -> "正在识别语音…"
         InputInteractionState.AI_RESPONDING ->
             if (uiState.dialogueSending) "AI 正在思考…" else "可直接打断当前回答"
         else -> ""
+    }
+    val micStatus = when (state) {
+        InputInteractionState.VOICE_LISTENING -> "麦克风：录音中"
+        InputInteractionState.VOICE_PROCESSING,
+        InputInteractionState.AI_RESPONDING -> "麦克风：已暂停"
+        else -> "麦克风：待机"
     }
     val accent = when (state) {
         InputInteractionState.VOICE_LISTENING -> Color(0xFF66BB6A)
@@ -1962,7 +2037,7 @@ private fun VoiceInputPanel(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "麦克风：已开启",
+                    text = micStatus,
                     color = Color.White.copy(alpha = 0.65f),
                     style = MaterialTheme.typography.labelSmall
                 )
@@ -1982,9 +2057,12 @@ private fun VoiceInputPanel(
             )
             when (state) {
                 InputInteractionState.VOICE_LISTENING -> Text(
-                    text = "正在聆听你的语音…",
+                    text = uiState.voiceRecognitionText?.takeIf { it.isNotBlank() }
+                        ?: "正在聆听你的语音…",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color.White.copy(alpha = 0.75f)
+                    color = Color.White.copy(alpha = 0.75f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 InputInteractionState.VOICE_PROCESSING -> Text(
                     text = uiState.voiceRecognitionText?.let { "识别结果：$it" } ?: "识别中…",
@@ -2034,28 +2112,18 @@ private fun VoiceInputPanel(
             }
             when (state) {
                 InputInteractionState.VOICE_EXPANDED -> {
-                    if (!uiState.speechInputAvailable) {
-                        Button(onClick = onSimulateVoice) {
-                            Text("模拟说话（原型）")
-                        }
-                    } else {
-                        Text(
-                            text = "直接说话即可，我会自动识别。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.6f)
-                        )
+                    Button(onClick = onStartVoice) {
+                        Text("开始说话")
                     }
                 }
                 InputInteractionState.VOICE_LISTENING -> {
-                    Button(onClick = onFinishListening) {
-                        Text("说完了")
+                    Button(onClick = onStopVoice) {
+                        Text("停止")
                     }
                 }
                 InputInteractionState.AI_RESPONDING -> {
-                    if (!uiState.speechInputAvailable) {
-                        Button(onClick = onSimulateVoice) {
-                            Text("打断并再说（原型）")
-                        }
+                    Button(onClick = onStartVoice) {
+                        Text("打断并再说")
                     }
                 }
                 else -> Unit

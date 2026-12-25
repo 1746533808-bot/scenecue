@@ -70,6 +70,17 @@ class InputInteractionReducerTest {
     }
 
     @Test
+    fun cancellingVoiceListeningReturnsToVoiceWaitingState() {
+        val listening = InputInteraction(InputInteractionState.VOICE_LISTENING, InputChannel.VOICE)
+        val cancelled = reduce(listening, InputInteractionEvent.VOICE_CANCELLED)
+        assertEquals(InputInteractionState.VOICE_EXPANDED, cancelled.state)
+        assertEquals(InputChannel.VOICE, cancelled.channel)
+
+        val text = InputInteraction(InputInteractionState.TEXT_EXPANDED, InputChannel.TEXT)
+        assertEquals(text, reduce(text, InputInteractionEvent.VOICE_CANCELLED))
+    }
+
+    @Test
     fun textAndVoiceShareRespondingStateButReturnToTheirOwnChannel() {
         val textResponding = InputInteraction(InputInteractionState.AI_RESPONDING, InputChannel.TEXT)
         val voiceResponding = InputInteraction(InputInteractionState.AI_RESPONDING, InputChannel.VOICE)

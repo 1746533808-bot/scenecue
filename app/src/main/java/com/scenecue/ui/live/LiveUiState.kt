@@ -54,6 +54,8 @@ data class LiveUiState(
     val speechInputAvailable: Boolean = false,
     val interaction: InputInteraction = InputInteraction(),
     val voiceRecognitionText: String? = null,
+    val directorAdvice: String? = null,
+    val horizonAdvice: String? = null,
     val cameraReady: Boolean = false,
     val audioPermissionGranted: Boolean = false,
     val captureRecording: Boolean = false,

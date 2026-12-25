@@ -8,6 +8,7 @@ enum class DialogueIntent {
     NEXT_SHOT,
     PREVIOUS_SHOT,
     SHOT_DONE,
+    CONFIRM_READY,
     UNKNOWN
 }
 
@@ -46,6 +47,13 @@ object DialogueIntentRouter {
             }
         ) {
             return DialogueIntent.SHOT_DONE
+        }
+        if (normalized in setOf("好了", "可以了", "可以拍了", "可以拍摄", "拍吧", "已就位", "就位好了") ||
+            listOf("已经调整好", "调整好了", "走位好了", "构图好了", "准备好了", "完成调整", "做好了", "已就位").any {
+                normalized.contains(it)
+            }
+        ) {
+            return DialogueIntent.CONFIRM_READY
         }
         return DialogueIntent.UNKNOWN
     }

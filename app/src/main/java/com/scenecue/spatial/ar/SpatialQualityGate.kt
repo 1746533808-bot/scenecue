@@ -2,6 +2,7 @@ package com.scenecue.spatial.ar
 
 import com.scenecue.domain.model.TrackingStatus
 import com.scenecue.spatial.contract.SpatialObservationQuality
+import com.scenecue.spatial.contract.SpatialSessionState
 
 enum class SpatialOperatingTier {
     AR_3D_RELIABLE,
@@ -62,26 +63,39 @@ class SpatialQualityGate(
         if (q.tracking != TrackingStatus.TRACKING) {
             return "AR 跟踪未就绪（${q.tracking}），已切回 2D 引导"
         }
+        if (q.sessionState != SpatialSessionState.RUNNING) {
+            return "AR 会话未运行（${q.sessionState}），已切回 2D 引导"
+        }
         if (!q.rgbAvailable) {
             return "RGB 帧不可用，已切回 2D 引导"
         }
-        if (q.depthAvailable) {
-            val delta = q.rgbDepthTimestampDeltaMs
-            if (!q.timestampsAligned || (delta != null && delta > maxTimestampDeltaMs)) {
-                val deltaText = delta?.let { "${it.toInt()}ms" } ?: "未知"
-                return "深度时间戳漂移（$deltaText），已熔断切回 2D 引导"
-            }
-            val validRatio = q.depthValidRatio
-            if (validRatio < minDepthValidRatio) {
-                return "当前环境有效深度不足（${(validRatio * 100).toInt()}%），已切回 2D 引导"
-            }
+        if (!q.depthAvailable) {
+            return "当前帧无可用深度，已切回 2D 引导"
+        }
+        if (!q.depthToRgbAligned) {
+            return "深度与 RGB 未对齐，已切回 2D 引导"
+        }
+        val delta = q.rgbDepthTimestampDeltaMs
+        if (!q.timestampsAligned || (delta != null && delta > maxTimestampDeltaMs)) {
+            val deltaText = delta?.let { "${it.toInt()}ms" } ?: "未知"
+            return "深度时间戳漂移（$deltaText），已熔断切回 2D 引导"
+        }
+        val validRatio = q.depthValidRatio
+        if (validRatio < minDepthValidRatio) {
+            return "当前环境有效深度不足（${(validRatio * 100).toInt()}%），已切回 2D 引导"
         }
         return null
     }
 
     private fun computeConfidence(q: SpatialObservationQuality): Float {
-        if (q.tracking != TrackingStatus.TRACKING || !q.rgbAvailable) return 0f
-        if (!q.depthAvailable) return 0.55f
+        if (q.tracking != TrackingStatus.TRACKING ||
+            q.sessionState != SpatialSessionState.RUNNING ||
+            !q.rgbAvailable ||
+            !q.depthAvailable ||
+            !q.depthToRgbAligned
+        ) {
+            return 0f
+        }
         val valid = q.depthValidRatio.coerceIn(0f, 1f)
         val confMean = q.depthConfidenceMean.coerceIn(0f, 1f)
         val alignFactor = if (q.timestampsAligned) 1f else 0.1f
@@ -98,7 +112,7 @@ class SpatialQualityGate(
         return SpatialQualityVerdict(
             tier = currentTier,
             confidence = confidence.coerceIn(0f, 1f),
-            reason = if (currentTier == SpatialOperatingTier.DEGRADED_2D_FALLBACK) lastReason else null
+            reason = lastReason
         )
     }
 

@@ -29,6 +29,7 @@ enum class InputInteractionEvent {
     COLLAPSE,
     VOICE_SPEECH_START,
     VOICE_SPEECH_END,
+    VOICE_CANCELLED,
     VOICE_RECOGNIZED,
     TEXT_SUBMITTED,
     AI_RESPONSE_STARTED,
@@ -62,6 +63,14 @@ object InputInteractionReducer {
                 current.channel == InputChannel.VOICE &&
                     current.state == InputInteractionState.VOICE_LISTENING ->
                     InputInteraction(InputInteractionState.VOICE_PROCESSING, InputChannel.VOICE)
+                else -> current
+            }
+
+            InputInteractionEvent.VOICE_CANCELLED -> when {
+                current.channel == InputChannel.VOICE &&
+                    (current.state == InputInteractionState.VOICE_LISTENING ||
+                        current.state == InputInteractionState.VOICE_PROCESSING) ->
+                    InputInteraction(InputInteractionState.VOICE_EXPANDED, InputChannel.VOICE)
                 else -> current
             }
 

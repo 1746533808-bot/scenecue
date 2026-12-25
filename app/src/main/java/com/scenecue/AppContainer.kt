@@ -17,16 +17,18 @@ import com.scenecue.domain.live.LiveAnalysisCoordinator
 import com.scenecue.domain.live.LiveAnalysisProvider
 import com.scenecue.domain.live.LiveAnalysisSink
 import com.scenecue.domain.plan.ProjectPlanService
-import com.scenecue.domain.voice.SpeechInput
-import com.scenecue.domain.voice.UnavailableSpeechInput
+import com.scenecue.domain.voice.SpeechInputRouter
 import com.scenecue.domain.voice.VoiceOutput
 import com.scenecue.platform.camera.CameraXController
 import com.scenecue.platform.export.ProjectExporter
 import com.scenecue.platform.export.RoughCutAssembler
+import com.scenecue.platform.logging.SessionEventLogger
 import com.scenecue.platform.media.ReferenceImageLoader
 import com.scenecue.spatial.contract.SpatialEngine
 import com.scenecue.spatial.engine.LocalSpatialEngine
+import com.scenecue.platform.voice.AndroidSpeechRecognizerInput
 import com.scenecue.platform.voice.AndroidTtsVoiceOutput
+import com.scenecue.platform.voice.SherpaOnnxSpeechInput
 import kotlinx.coroutines.CoroutineScope
 import okhttp3.OkHttpClient
 
@@ -47,11 +49,22 @@ class AppContainer(context: Context) {
     )
     val directorEngine: DirectorEngine = DirectorEngine()
     val voiceOutput: VoiceOutput = AndroidTtsVoiceOutput(appContext)
-    val speechInput: SpeechInput = UnavailableSpeechInput
+    private val sherpaSpeechInput: SherpaOnnxSpeechInput = SherpaOnnxSpeechInput(appContext)
+    val speechInput: SpeechInputRouter = SpeechInputRouter(
+        listOf(
+            sherpaSpeechInput,
+            AndroidSpeechRecognizerInput(appContext)
+        )
+    )
+
+    fun warmUpSpeechInput() {
+        sherpaSpeechInput.warmUp()
+    }
     val cameraController: CameraXController = CameraXController(appContext)
     val spatialEngine: SpatialEngine = LocalSpatialEngine()
     val projectExporter: ProjectExporter = ProjectExporter(appContext)
     val roughCutAssembler: RoughCutAssembler = RoughCutAssembler(appContext)
+    val sessionLogger: SessionEventLogger = SessionEventLogger(appContext)
 
     fun createLiveProvider(settings: LiveSettings): LiveAnalysisProvider =
         if (settings.isMockEffective) {

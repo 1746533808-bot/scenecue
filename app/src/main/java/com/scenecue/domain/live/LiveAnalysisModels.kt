@@ -70,7 +70,8 @@ data class DirectorDecision(
     val action: DirectorAction,
     val instruction: String,
     val reason: String,
-    val priority: Float = 0.5f
+    val priority: Float = 0.5f,
+    val stepCompleted: Boolean? = null
 )
 
 @Serializable

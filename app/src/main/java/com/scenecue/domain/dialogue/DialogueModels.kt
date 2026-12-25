@@ -19,7 +19,8 @@ data class DialogueRequest(
     val latestAnalysis: LiveAnalysis?,
     val localMetricsSummary: String?,
     val history: List<DialogueTurn>,
-    val userText: String
+    val userText: String,
+    val currentDirectorStep: String? = null
 )
 
 sealed interface DialogueOutcome {

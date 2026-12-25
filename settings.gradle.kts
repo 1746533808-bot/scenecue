@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "SceneCue"
 include(":app")
+include(":spatial-core")

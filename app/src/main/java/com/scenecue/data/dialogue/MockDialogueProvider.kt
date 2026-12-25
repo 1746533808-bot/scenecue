@@ -19,8 +19,10 @@ class MockDialogueProvider : DialogueProvider {
         val reply = when {
             shot == null -> "告诉我你想拍什么。"
             asksAboutCurrentFrame(userText) -> {
-                if (analysis != null) {
-                    "建议：${analysis.directorDecision.instruction}"
+                val step = request.currentDirectorStep?.takeIf { it.isNotBlank() }
+                    ?: analysis?.directorDecision?.instruction
+                if (step != null) {
+                    "建议：$step"
                 } else {
                     "还在观察。"
                 }

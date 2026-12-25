@@ -8,6 +8,14 @@ import org.junit.Test
 class DialogueIntentRouterTest {
 
     @Test
+    fun confirmsReadyStepFromShortVoiceCommands() {
+        assertEquals(DialogueIntent.CONFIRM_READY, DialogueIntentRouter.route("好了"))
+        assertEquals(DialogueIntent.CONFIRM_READY, DialogueIntentRouter.route("已就位，可以拍了"))
+        assertEquals(DialogueIntent.CONFIRM_READY, DialogueIntentRouter.route("构图好了"))
+        assertEquals(DialogueIntent.SHOT_DONE, DialogueIntentRouter.route("这个拍好了"))
+    }
+
+    @Test
     fun routesDirectorModeCommands() {
         assertEquals(
             DialogueIntent.ENABLE_DIRECTOR_MODE,

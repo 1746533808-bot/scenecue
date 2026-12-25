@@ -25,6 +25,10 @@ import com.scenecue.domain.interaction.InputInteractionEvent
 import com.scenecue.domain.interaction.InputInteractionReducer
 import com.scenecue.domain.interaction.InputInteractionState
 import com.scenecue.domain.live.AnalysisStatus
+import com.scenecue.domain.live.DirectorAction
+import com.scenecue.domain.live.DirectorAdvicePolicy
+import com.scenecue.domain.live.DirectorStepPolicy
+import com.scenecue.domain.live.GoalMatchStatus
 import com.scenecue.domain.live.LiveAnalysisCoordinator
 import com.scenecue.domain.live.LiveAnalysisGate
 import com.scenecue.domain.live.LiveFrame
@@ -60,6 +64,8 @@ import com.scenecue.spatial.contract.GuidancePhase
 import com.scenecue.spatial.contract.ImuAttitude
 import com.scenecue.spatial.contract.ObservedSubject2D
 import com.scenecue.spatial.contract.SpatialGuidanceState
+import com.scenecue.spatial.contract.SpatialTier
+import com.scenecue.domain.voice.SpeechInputResult
 import com.scenecue.platform.ar.ArCoreCapabilityProbe
 import com.scenecue.platform.camera.CameraCaptureMode
 import com.scenecue.platform.media.JpegFrameMetricsExtractor
@@ -97,10 +103,15 @@ class LiveViewModel(
     private val detectionInFlight = AtomicBoolean(false)
     private var selectedSubjectId: String? = null
     private val analysisGate = LiveAnalysisGate()
+    @Volatile
     private var lastAcceptedFingerprint: ShotVisualFingerprint? = null
     private val beatSyncDirector = BeatSyncDirector()
     private var beatJob: Job? = null
     private var beatStartedAtMs: Long = 0L
+    private val directorStepPolicy = DirectorStepPolicy()
+    private var trackedDirectorShotId: String? = null
+    private var lastLoggedAdviceSignature: String? = null
+    private var confirmedAnalysisFrameId: Long? = null
 
     private val initialSettings = settingsStore.load()
     private val _ui = MutableStateFlow(
@@ -121,7 +132,7 @@ class LiveViewModel(
     private val metricsExtractor = JpegFrameMetricsExtractor()
     private val dialogueHistory = mutableListOf<DialogueTurn>()
     private var dialogueJob: Job? = null
-    private var voiceTimerJob: Job? = null
+    private var voiceJob: Job? = null
     private var voiceTimeoutJob: Job? = null
     private var playbackToken = 0L
     private var voiceAutoStartedByDirector = false
@@ -145,6 +156,15 @@ class LiveViewModel(
                 maybeProactiveAdvice(director)
             }
         }
+        container.sessionLogger.log(
+            "session_start",
+            mapOf(
+                "device" to android.os.Build.MODEL,
+                "manufacturer" to android.os.Build.MANUFACTURER,
+                "sdk" to android.os.Build.VERSION.SDK_INT
+            )
+        )
+        runCatching { container.warmUpSpeechInput() }
         runCatching { imuSensor.start() }
         resetSpatialSession()
         viewModelScope.launch {
@@ -166,7 +186,13 @@ class LiveViewModel(
 
     private fun resetSpatialSession() {
         runCatching {
-            val capabilities = ArCoreCapabilityProbe(context).probeAvailability()
+            val availability = ArCoreCapabilityProbe(context).probeAvailability()
+            val capabilities = availability.copy(
+                tier = SpatialTier.UNSUPPORTED,
+                depthSupported = false,
+                concurrentVideoSupported = false,
+                reason = "主拍摄为 CameraX 2D 模式，AR 空间观测尚未接入；保持 2D 导演闭环"
+            )
             container.spatialEngine.resetSession(capabilities)
         }.onFailure { error ->
             _ui.update {
@@ -305,6 +331,10 @@ class LiveViewModel(
             }
             val currentShot = items.firstOrNull { it.shot.id == engine.state.value.shotId }
                 ?: items.firstOrNull()
+            val timeline = RoughCutPlanner.buildTimeline(updated, takes)
+            val gaps = RoughCutPlanner.analyzeStoryGaps(updated, timeline)
+            analysisGate.reset()
+            lastAcceptedFingerprint = null
             _ui.update {
                 it.copy(
                     project = updated,
@@ -312,6 +342,11 @@ class LiveViewModel(
                     currentShot = currentShot,
                     takes = takes,
                     coverage = coverage,
+                    roughCutTimeline = timeline,
+                    storyGaps = gaps,
+                    roughCutMessage = null,
+                    continuityReport = null,
+                    microCue = null,
                     taskText = updated.brief,
                     planSourceLabel = "已编辑计划",
                     reviewTake = null,
@@ -348,7 +383,7 @@ class LiveViewModel(
                     collapseInput()
                 }
                 playbackToken += 1
-                cancelVoiceSimulation()
+                stopVoiceJob()
                 cancelDialogueWork()
                 container.voiceOutput.stop()
                 closeSession()
@@ -377,6 +412,13 @@ class LiveViewModel(
                 }
                 val currentShot = items.firstOrNull { it.shot.id == engine.state.value.shotId }
                     ?: items.firstOrNull()
+                val timeline = RoughCutPlanner.buildTimeline(touched, takes)
+                val gaps = RoughCutPlanner.analyzeStoryGaps(touched, timeline)
+                beatJob?.cancel()
+                beatJob = null
+                beatSyncDirector.reset()
+                analysisGate.reset()
+                lastAcceptedFingerprint = null
                 _ui.update {
                     it.copy(
                         project = touched,
@@ -385,6 +427,13 @@ class LiveViewModel(
                         taskText = touched.brief,
                         takes = takes,
                         coverage = coverage,
+                        roughCutTimeline = timeline,
+                        storyGaps = gaps,
+                        roughCutMessage = null,
+                        roughCutBusy = false,
+                        continuityReport = null,
+                        microCue = null,
+                        beatSync = BeatSyncState(),
                         planSourceLabel = "已切换项目",
                         liveRunning = false,
                         previewFrame = null,
@@ -527,6 +576,7 @@ class LiveViewModel(
                             microCue = microCue
                         )
                     }
+                    maybeProactiveAdvice(engine.state.value)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -580,7 +630,7 @@ class LiveViewModel(
                         metrics = _ui.value.localMetrics
                     )
                     _ui.update { it.copy(beatSync = next) }
-                    delay(60L)
+                    delay(100L)
                 }
             }
         }
@@ -774,6 +824,10 @@ class LiveViewModel(
                 engine.bindCoverage(null)
                 engine.startLive()
                 val items = project.toShotItems()
+                val timeline = RoughCutPlanner.buildTimeline(project, emptyList())
+                val gaps = RoughCutPlanner.analyzeStoryGaps(project, timeline)
+                analysisGate.reset()
+                lastAcceptedFingerprint = null
                 _ui.update { current ->
                     current.copy(
                         generatingPlan = false,
@@ -785,6 +839,12 @@ class LiveViewModel(
                         liveRunning = false,
                         takes = emptyList(),
                         coverage = null,
+                        roughCutTimeline = timeline,
+                        storyGaps = gaps,
+                        roughCutMessage = null,
+                        roughCutBusy = false,
+                        continuityReport = null,
+                        microCue = null,
                         planSourceLabel = if (isAiPlan) "AI 生成计划（按你的需求分析）" else "模板兜底计划（非 AI）",
                         statusMessage = if (isAiPlan) {
                             "AI 已按你的需求生成计划（${items.size} 个镜头），并开始分析当前画面"
@@ -813,10 +873,8 @@ class LiveViewModel(
         val current = _ui.value.interaction
         val switchingFromOtherChannel = current.channel == InputChannel.VOICE
         playbackToken += 1
-        cancelVoiceSimulation()
+        stopVoiceJob()
         cancelDialogueWork()
-        beatJob?.cancel()
-        beatJob = null
         container.voiceOutput.stop()
         val settings = settingsStore.load()
         _ui.update {
@@ -841,11 +899,15 @@ class LiveViewModel(
     }
 
     fun openVoiceInput() {
+        openVoiceChannel(autoStartListening = true)
+    }
+
+    private fun openVoiceChannel(autoStartListening: Boolean) {
         if (!container.speechInput.isAvailable) {
             _ui.update {
                 it.copy(
                     speechInputAvailable = false,
-                    dialogueError = "此手机没有系统语音识别服务，请使用键盘输入",
+                    dialogueError = "语音识别不可用，请使用键盘输入",
                     statusMessage = "语音识别不可用：请使用键盘输入拍摄目标"
                 )
             }
@@ -854,11 +916,10 @@ class LiveViewModel(
         val current = _ui.value.interaction
         val switchingFromOtherChannel = current.channel == InputChannel.TEXT
         playbackToken += 1
-        cancelVoiceSimulation()
+        stopVoiceJob()
         cancelDialogueWork()
-        beatJob?.cancel()
-        beatJob = null
         container.voiceOutput.stop()
+        runCatching { container.warmUpSpeechInput() }
         val settings = settingsStore.load()
         _ui.update {
             it.copy(
@@ -879,15 +940,24 @@ class LiveViewModel(
         if (!engine.state.value.directorModeEnabled) {
             engine.enterDialogueMode()
         }
+        if (autoStartListening) {
+            if (_ui.value.audioPermissionGranted) {
+                startVoiceListening()
+            } else {
+                _ui.update {
+                    it.copy(dialogueError = "需要麦克风权限，请先允许录音权限")
+                }
+            }
+        } else {
+            maybeProactiveAdvice(engine.state.value)
+        }
     }
 
     fun collapseInput() {
         if (_ui.value.interaction.state == InputInteractionState.COLLAPSED) return
         playbackToken += 1
-        cancelVoiceSimulation()
+        stopVoiceJob()
         cancelDialogueWork()
-        beatJob?.cancel()
-        beatJob = null
         container.voiceOutput.stop()
         voiceAutoStartedByDirector = false
         _ui.update {
@@ -919,7 +989,7 @@ class LiveViewModel(
                 (director.phase == DirectorPhase.POSITIONING ||
                     director.phase == DirectorPhase.READY_TO_CAPTURE)
             ) {
-                openVoiceInput()
+                openVoiceChannel(autoStartListening = false)
                 if (_ui.value.interaction.channel == InputChannel.VOICE) {
                     voiceAutoStartedByDirector = true
                 }
@@ -1001,19 +1071,34 @@ class LiveViewModel(
         }
     }
 
-    /** Prototype-only simulated voice turn (used until a real ASR backend is wired). */
-    fun startSimulatedVoiceTurn() {
+    fun startVoiceListening() {
         val interaction = _ui.value.interaction
         if (interaction.channel != InputChannel.VOICE) return
         val allowed = interaction.state == InputInteractionState.VOICE_EXPANDED ||
             interaction.state == InputInteractionState.VOICE_LISTENING ||
             interaction.state == InputInteractionState.AI_RESPONDING
         if (!allowed) return
+        if (!container.speechInput.isAvailable) {
+            _ui.update {
+                it.copy(
+                    speechInputAvailable = false,
+                    dialogueError = "语音识别不可用，请使用键盘输入"
+                )
+            }
+            return
+        }
+        if (!_ui.value.audioPermissionGranted) {
+            _ui.update {
+                it.copy(
+                    dialogueError = "需要麦克风权限，请先允许录音权限",
+                    speechInputAvailable = true
+                )
+            }
+            return
+        }
         playbackToken += 1
-        cancelVoiceSimulation()
+        stopVoiceJob()
         cancelDialogueWork()
-        beatJob?.cancel()
-        beatJob = null
         container.voiceOutput.stop()
         _ui.update {
             it.copy(
@@ -1026,96 +1111,171 @@ class LiveViewModel(
                 voiceRecognitionText = null
             )
         }
-        voiceTimerJob = viewModelScope.launch {
-            delay(VOICE_PROTOTYPE_LISTEN_MS)
-            beginVoiceProcessing()
-        }
-    }
-
-    fun finishVoiceListening() {
-        val interaction = _ui.value.interaction
-        if (interaction.channel != InputChannel.VOICE ||
-            interaction.state != InputInteractionState.VOICE_LISTENING
-        ) {
-            return
-        }
-        voiceTimerJob?.cancel()
-        voiceTimerJob = null
-        beginVoiceProcessing()
-    }
-
-    private fun beginVoiceProcessing() {
-        val interaction = _ui.value.interaction
-        if (interaction.channel != InputChannel.VOICE ||
-            interaction.state != InputInteractionState.VOICE_LISTENING
-        ) {
-            return
-        }
-        _ui.update {
-            it.copy(
-                interaction = InputInteractionReducer.reduce(
-                    it.interaction,
-                    InputInteractionEvent.VOICE_SPEECH_END
-                ),
-                dialogueSending = true,
-                dialogueError = null
-            )
-        }
-        dialogueJob?.cancel()
-        dialogueJob = viewModelScope.launch {
-            try {
-                delay(VOICE_PROTOTYPE_PROCESS_MS)
-                val now = _ui.value.interaction
-                if (now.channel != InputChannel.VOICE ||
-                    now.state != InputInteractionState.VOICE_PROCESSING
-                ) {
-                    return@launch
-                }
-                val utterance = "现在画面怎么样"
-                _ui.update {
-                    it.copy(
-                        voiceRecognitionText = utterance,
-                        interaction = InputInteractionReducer.reduce(
-                            it.interaction,
-                            InputInteractionEvent.VOICE_RECOGNIZED
-                        )
-                    )
-                }
-                val historySnapshot = dialogueHistory.toList()
-                appendDialogueTurn(DialogueRole.USER, "（语音）$utterance")
-                val result = processDialogue(utterance, historySnapshot)
-                val after = _ui.value.interaction
-                if (after.channel != InputChannel.VOICE ||
-                    after.state != InputInteractionState.AI_RESPONDING
-                ) {
-                    return@launch
-                }
-                appendDialogueTurn(DialogueRole.DIRECTOR, result.reply)
-                _ui.update { it.copy(dialogueSending = false, dialogueError = result.error) }
-                speakReply(result.reply)
+        voiceJob = viewModelScope.launch {
+            val result = try {
+                container.speechInput.listen(
+                    onPartial = { partial ->
+                        if (partial.isNotBlank()) {
+                            _ui.update { current ->
+                                if (current.interaction.channel == InputChannel.VOICE &&
+                                    current.interaction.state == InputInteractionState.VOICE_LISTENING
+                                ) {
+                                    current.copy(voiceRecognitionText = partial)
+                                } else {
+                                    current
+                                }
+                            }
+                        }
+                    },
+                    onRecordingEnd = {
+                        _ui.update { current ->
+                            if (current.interaction.channel == InputChannel.VOICE &&
+                                current.interaction.state == InputInteractionState.VOICE_LISTENING
+                            ) {
+                                current.copy(
+                                    interaction = InputInteractionReducer.reduce(
+                                        current.interaction,
+                                        InputInteractionEvent.VOICE_SPEECH_END
+                                    ),
+                                    voiceRecognitionText = null
+                                )
+                            } else {
+                                current
+                            }
+                        }
+                    }
+                )
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                val now = _ui.value.interaction
-                if (now.channel != InputChannel.VOICE) return@launch
-                val message = "对话失败：${e.message ?: e::class.java.simpleName}"
-                _ui.update {
-                    it.copy(
-                        dialogueSending = false,
-                        dialogueError = message,
-                        interaction = InputInteractionReducer.reduce(
-                            it.interaction,
-                            InputInteractionEvent.RESPONSE_FINISHED
-                        )
-                    )
-                }
+            } catch (e: Throwable) {
+                SpeechInputResult.Failure("EXCEPTION", e.message ?: e.javaClass.simpleName)
+            }
+            val now = _ui.value.interaction
+            if (now.channel != InputChannel.VOICE ||
+                (now.state != InputInteractionState.VOICE_LISTENING &&
+                    now.state != InputInteractionState.VOICE_PROCESSING)
+            ) {
+                return@launch
+            }
+            when (result) {
+                is SpeechInputResult.Success -> handleVoiceRecognized(result.text)
+                is SpeechInputResult.Failure -> handleVoiceFailure(result.code, result.message)
+                SpeechInputResult.Unavailable -> handleVoiceFailure("UNAVAILABLE", "语音识别不可用")
             }
         }
     }
 
-    private fun cancelVoiceSimulation() {
-        voiceTimerJob?.cancel()
-        voiceTimerJob = null
+    fun cancelVoiceListening() {
+        val interaction = _ui.value.interaction
+        if (interaction.channel != InputChannel.VOICE) return
+        stopVoiceJob()
+        if (interaction.state == InputInteractionState.VOICE_LISTENING) {
+            _ui.update {
+                it.copy(
+                    interaction = InputInteractionReducer.reduce(
+                        it.interaction,
+                        InputInteractionEvent.VOICE_CANCELLED
+                    ),
+                    dialogueSending = false,
+                    voiceRecognitionText = null
+                )
+            }
+        }
+    }
+
+    private suspend fun handleVoiceRecognized(rawText: String) {
+        val utterance = rawText.trim()
+        container.sessionLogger.log("asr_success", mapOf("text" to utterance))
+        if (utterance.isEmpty()) {
+            handleVoiceFailure("EMPTY_RESULT", "识别结果为空")
+            return
+        }
+        _ui.update {
+            var interaction = it.interaction
+            interaction = InputInteractionReducer.reduce(
+                interaction,
+                InputInteractionEvent.VOICE_SPEECH_END
+            )
+            interaction = InputInteractionReducer.reduce(
+                interaction,
+                InputInteractionEvent.VOICE_RECOGNIZED
+            )
+            it.copy(
+                interaction = interaction,
+                voiceRecognitionText = utterance,
+                dialogueSending = true,
+                dialogueError = null
+            )
+        }
+        val historySnapshot = dialogueHistory.toList()
+        appendDialogueTurn(DialogueRole.USER, "（语音）$utterance")
+        try {
+            val result = processDialogue(utterance, historySnapshot)
+            val after = _ui.value.interaction
+            if (after.channel != InputChannel.VOICE ||
+                after.state != InputInteractionState.AI_RESPONDING
+            ) {
+                return
+            }
+            appendDialogueTurn(DialogueRole.DIRECTOR, result.reply)
+            _ui.update { it.copy(dialogueSending = false, dialogueError = result.error) }
+            speakReply(result.reply)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val after = _ui.value.interaction
+            if (after.channel != InputChannel.VOICE) return
+            val message = "对话失败：${e.message ?: e::class.java.simpleName}"
+            _ui.update {
+                it.copy(
+                    dialogueSending = false,
+                    dialogueError = message,
+                    interaction = InputInteractionReducer.reduce(
+                        it.interaction,
+                        InputInteractionEvent.RESPONSE_FINISHED
+                    )
+                )
+            }
+        }
+    }
+
+    private fun handleVoiceFailure(code: String, message: String) {
+        container.sessionLogger.log(
+            "asr_failure",
+            mapOf("code" to code, "message" to message)
+        )
+        _ui.update {
+            var interaction = it.interaction
+            if (interaction.channel == InputChannel.VOICE) {
+                interaction = InputInteractionReducer.reduce(
+                    interaction,
+                    InputInteractionEvent.VOICE_CANCELLED
+                )
+            }
+            it.copy(
+                interaction = interaction,
+                dialogueSending = false,
+                voiceRecognitionText = null,
+                dialogueError = voiceErrorMessage(code, message)
+            )
+        }
+    }
+
+    private fun voiceErrorMessage(code: String, message: String): String = when {
+        code == "NO_SPEECH" || code == "EMPTY_RESULT" ->
+            "没有检测到说话声，请点击“开始说话”重试"
+        code == "PERMISSION" -> "没有麦克风权限，请在系统设置中允许录音"
+        code == "NETWORK" || code == "EXCEPTION" ->
+            "本地 ASR 服务不可达，请确认电脑服务已启动并执行 adb reverse tcp:8010 tcp:8010"
+        code == "MODEL_INIT" -> "本地语音模型加载失败：$message"
+        code == "DECODE" || code == "STREAM_INIT" -> "本地语音识别失败：$message"
+        code == "UNAVAILABLE" -> "语音识别不可用，请使用键盘输入"
+        else -> "语音识别失败（$code）：$message"
+    }
+
+    private fun stopVoiceJob() {
+        voiceJob?.cancel()
+        voiceJob = null
     }
 
     private fun cancelDialogueWork() {
@@ -1129,8 +1289,15 @@ class LiveViewModel(
         playbackToken += 1
         val token = playbackToken
         voiceTimeoutJob?.cancel()
-        container.voiceOutput.speak(text) { onPlaybackFinished(token) }
-        val estimatedMs = (2_000L + text.length * 150L).coerceAtMost(20_000L)
+        val speakable = text.trim()
+            .lineSequence()
+            .firstOrNull()
+            ?.trim()
+            .orEmpty()
+            .take(60)
+        container.sessionLogger.log("tts", mapOf("text" to speakable))
+        container.voiceOutput.speak(speakable) { onPlaybackFinished(token) }
+        val estimatedMs = (2_000L + speakable.length * 150L).coerceAtMost(12_000L)
         voiceTimeoutJob = viewModelScope.launch {
             delay(estimatedMs)
             onPlaybackFinished(token)
@@ -1164,31 +1331,91 @@ class LiveViewModel(
         }
     }
 
+    fun confirmCurrentStep() {
+        confirmCurrentStepInternal(announce = true)
+    }
+
+    private fun confirmCurrentStepInternal(announce: Boolean) {
+        confirmedAnalysisFrameId = engine.state.value.liveResultContext?.frameId
+        directorStepPolicy.completeCurrent()
+        lastSpokenAtMs = 0L
+        _ui.update {
+            it.copy(
+                directorAdvice = null,
+                statusMessage = if (announce) "已确认当前步骤，正在生成下一步建议" else it.statusMessage
+            )
+        }
+        maybeProactiveAdvice(engine.state.value)
+    }
+
     private fun maybeProactiveAdvice(director: DirectorState) {
+        if (director.shotId != trackedDirectorShotId) {
+            trackedDirectorShotId = director.shotId
+            directorStepPolicy.reset()
+            confirmedAnalysisFrameId = null
+            lastSpokenAdvice = null
+            lastSpokenAtMs = 0L
+        }
+        val analysis = director.liveAnalysis
+        val analysisFrameId = director.liveResultContext?.frameId
+        if (confirmedAnalysisFrameId != null && analysisFrameId != confirmedAnalysisFrameId) {
+            confirmedAnalysisFrameId = null
+        }
+        val suppressConfirmed = analysis != null &&
+            confirmedAnalysisFrameId != null &&
+            analysisFrameId == confirmedAnalysisFrameId
+        val stepAdvice = if (suppressConfirmed) null else directorStepPolicy.onAnalysis(analysis)
+        val horizon = DirectorAdvicePolicy.horizonCorrection(imuSensor.latest ?: _ui.value.imuAttitude)
+        _ui.update { it.copy(directorAdvice = stepAdvice, horizonAdvice = horizon) }
+        val signature = listOf(
+            director.shotId,
+            director.liveStatus.name,
+            director.liveErrorCode,
+            analysis?.directorDecision?.instruction,
+            analysis?.directorDecision?.stepCompleted,
+            stepAdvice,
+            horizon
+        ).joinToString("|")
+        if (signature != lastLoggedAdviceSignature) {
+            lastLoggedAdviceSignature = signature
+            container.sessionLogger.log(
+                "advice",
+                mapOf(
+                    "shotId" to director.shotId,
+                    "liveStatus" to director.liveStatus.name,
+                    "liveError" to director.liveErrorCode,
+                    "providerId" to director.liveAnalysisProviderId,
+                    "frameId" to analysisFrameId,
+                    "rawInstruction" to analysis?.directorDecision?.instruction,
+                    "action" to analysis?.directorDecision?.action?.name,
+                    "stepCompleted" to analysis?.directorDecision?.stepCompleted,
+                    "directorAdvice" to stepAdvice,
+                    "horizonAdvice" to horizon,
+                    "confirmedFrameId" to confirmedAnalysisFrameId
+                )
+            )
+        }
+
         if (!director.directorModeEnabled) return
         if (director.liveStatus != LiveStatus.READY) return
+        val activeAnalysis = analysis ?: return
+        if (activeAnalysis.analysisStatus == AnalysisStatus.UNABLE ||
+            activeAnalysis.analysisStatus == AnalysisStatus.LOW_CONFIDENCE ||
+            activeAnalysis.confidence < 0.4f
+        ) {
+            return
+        }
         val interaction = _ui.value.interaction
         if (interaction.channel != InputChannel.VOICE) return
-        if (interaction.state != InputInteractionState.VOICE_EXPANDED &&
-            interaction.state != InputInteractionState.VOICE_LISTENING
-        ) {
-            return
-        }
+        if (interaction.state != InputInteractionState.VOICE_EXPANDED) return
         if (_ui.value.dialogueSending) return
-        val analysis = director.liveAnalysis ?: return
-        if (analysis.analysisStatus == AnalysisStatus.UNABLE ||
-            analysis.analysisStatus == AnalysisStatus.LOW_CONFIDENCE ||
-            analysis.confidence < 0.4f
-        ) {
-            return
-        }
-        val advice = analysis.directorDecision.instruction.trim()
-        if (advice.isEmpty()) return
+        val advice = stepAdvice?.takeIf { it.isNotBlank() } ?: return
         if (advice == lastSpokenAdvice) return
         val now = System.currentTimeMillis()
         if (now - lastSpokenAtMs < PROACTIVE_ADVICE_MIN_INTERVAL_MS) return
         lastSpokenAdvice = advice
         lastSpokenAtMs = now
+        stopVoiceJob()
         val spokenText = if (com.scenecue.domain.live.isMockProviderId(director.liveAnalysisProviderId)) {
             "模拟建议：$advice"
         } else {
@@ -1213,10 +1440,15 @@ class LiveViewModel(
         historySnapshot: List<DialogueTurn>
     ): DialogueReply {
         val current = _ui.value
+        val intent = DialogueIntentRouter.route(text)
+        if (intent == DialogueIntent.CONFIRM_READY) {
+            confirmCurrentStepInternal(announce = false)
+            return DialogueReply("收到，已确认，准备下一步。")
+        }
         val project = current.project ?: return createPlanFromDialogue(text)
         val settings = settingsStore.load()
         _ui.update { it.copy(dialogueProviderIsMock = settings.isMockEffective) }
-        return when (DialogueIntentRouter.route(text)) {
+        return when (intent) {
             DialogueIntent.ENABLE_DIRECTOR_MODE -> {
                 engine.setDirectorModeEnabled(true)
                 DialogueReply("导演模式已开启。")
@@ -1228,6 +1460,7 @@ class LiveViewModel(
             DialogueIntent.NEXT_SHOT -> switchShotByDialogue(offset = 1)
             DialogueIntent.PREVIOUS_SHOT -> switchShotByDialogue(offset = -1)
             DialogueIntent.SHOT_DONE -> DialogueReply("完成拍摄将在 G1.4 接入。")
+            DialogueIntent.CONFIRM_READY -> DialogueReply("收到，已确认，准备下一步。")
             DialogueIntent.UNKNOWN -> {
                 val state = engine.state.value
                 val shotItem = _ui.value.currentShot
@@ -1239,7 +1472,8 @@ class LiveViewModel(
                     latestAnalysis = state.liveAnalysis,
                     localMetricsSummary = _ui.value.localMetrics?.toSummary(),
                     history = historySnapshot,
-                    userText = text
+                    userText = text,
+                    currentDirectorStep = _ui.value.directorAdvice
                 )
                 val provider = container.createDialogueProvider(settings)
                 when (val outcome = provider.reply(request)) {
@@ -1271,6 +1505,10 @@ class LiveViewModel(
         engine.startLive()
         val items = project.toShotItems()
         val settings = settingsStore.load()
+        val timeline = RoughCutPlanner.buildTimeline(project, emptyList())
+        val gaps = RoughCutPlanner.analyzeStoryGaps(project, timeline)
+        analysisGate.reset()
+        lastAcceptedFingerprint = null
         _ui.update { current ->
             current.copy(
                 generatingPlan = false,
@@ -1284,6 +1522,12 @@ class LiveViewModel(
                 dialogueProviderIsMock = settings.isMockEffective,
                 takes = emptyList(),
                 coverage = null,
+                roughCutTimeline = timeline,
+                storyGaps = gaps,
+                roughCutMessage = null,
+                roughCutBusy = false,
+                continuityReport = null,
+                microCue = null,
                 reviewTake = null,
                 reviewVideoPath = null,
                 captureRecording = false,
@@ -1345,6 +1589,7 @@ class LiveViewModel(
     }
 
     private fun appendDialogueTurn(role: DialogueRole, text: String) {
+        container.sessionLogger.log("dialogue", mapOf("role" to role.name, "text" to text))
         val turn = DialogueTurn(role, text, System.currentTimeMillis())
         dialogueHistory += turn
         while (dialogueHistory.size > MAX_DIALOGUE_TURNS) {
@@ -1941,10 +2186,13 @@ class LiveViewModel(
         }
         closeSession()
         playbackToken += 1
-        cancelVoiceSimulation()
+        stopVoiceJob()
         cancelDialogueWork()
         beatJob?.cancel()
         beatJob = null
+        beatSyncDirector.reset()
+        analysisGate.reset()
+        lastAcceptedFingerprint = null
         container.voiceOutput.stop()
         val projectId = current.project?.id
         engine.reset()
@@ -1976,6 +2224,14 @@ class LiveViewModel(
                 subjects2D = emptyList(),
                 composition = null,
                 selectedSubjectId = null,
+                roughCutTimeline = null,
+                storyGaps = emptyList(),
+                roughCutBusy = false,
+                roughCutMessage = null,
+                continuityReport = null,
+                microCue = null,
+                beatSync = BeatSyncState(enabled = false, preset = it.beatSync.preset),
+                exportMessage = null,
                 statusMessage = "已清除当前项目，请输入新的拍摄目标",
                 errorMessage = null
             )
@@ -2163,6 +2419,20 @@ class LiveViewModel(
         val subjectNames = shot.targetSubjectIds.mapNotNull { id ->
             project.subjects.firstOrNull { it.id == id }?.name
         }
+        val guidance = _ui.value.spatialGuidance
+        val spatialSummary = guidance.navigation?.primaryActionText
+            ?.takeIf { it.isNotBlank() }
+            ?.let { action ->
+                val candidate = guidance.activeCandidate
+                buildString {
+                    append("phase=${guidance.phase.name}; action=$action")
+                    if (candidate != null) {
+                        append("; candidate=${candidate.candidateId}")
+                        append("; score=${"%.2f".format(candidate.score)}")
+                        append("; visibility=${(candidate.visibility * 100).toInt()}%")
+                    }
+                }
+            }
         return LiveShotContext(
             projectId = state.projectId ?: project.id,
             planVersion = state.planVersion ?: project.planVersion,
@@ -2188,7 +2458,9 @@ class LiveViewModel(
             framing = shot.framing,
             durationRange = shot.durationRange,
             acceptanceNotes = shot.acceptanceNotes,
-            localMetricsSummary = metrics?.toSummary()
+            localMetricsSummary = metrics?.toSummary(),
+            lockedStepInstruction = _ui.value.directorAdvice,
+            spatialGuidanceSummary = spatialSummary
         )
     }
 
@@ -2220,7 +2492,7 @@ class LiveViewModel(
         closeSession()
         engine.stopLive()
         playbackToken += 1
-        cancelVoiceSimulation()
+        stopVoiceJob()
         cancelDialogueWork()
         beatJob?.cancel()
         beatJob = null
@@ -2252,8 +2524,6 @@ class LiveViewModel(
         const val FRAME_INTERVAL_MS = 1_000L
         private const val FRAME_CACHE_LIMIT = 30
         private const val MAX_DIALOGUE_TURNS = 60
-        private const val PROACTIVE_ADVICE_MIN_INTERVAL_MS = 15_000L
-        private const val VOICE_PROTOTYPE_LISTEN_MS = 1_200L
-        private const val VOICE_PROTOTYPE_PROCESS_MS = 600L
+        private const val PROACTIVE_ADVICE_MIN_INTERVAL_MS = 3_000L
     }
 }

@@ -12,9 +12,12 @@ android {
         applicationId = "com.scenecue"
         minSdk = 24
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3-g1.4"
+        versionCode = 4
+        versionName = "0.4-g1.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -43,6 +46,7 @@ android {
     }
     androidResources {
         noCompress += "mp4"
+        noCompress += "onnx"
     }
     packaging {
         resources {
@@ -67,6 +71,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(files("libs/sherpa-onnx-2.0.4.aar"))
+    implementation(project(":spatial-core"))
 
     val arCoreVersion = "1.45.0"
     implementation("com.google.ar:core:$arCoreVersion")

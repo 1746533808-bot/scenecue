@@ -71,6 +71,8 @@ class LocalSpatialEngine(
 
     // Incremental spatial proxy
     private var estimatedSubjectWorld: Vec3? = null
+    private var plannedSubjectWorld: Vec3? = null
+    private var needsReplan: Boolean = true
     private var subjectConfidence: Float = 0f
     private var latestPlanes: List<DetectedPlane> = emptyList()
     private var latestCameraPose: Pose? = null
@@ -86,6 +88,8 @@ class LocalSpatialEngine(
             qualityGate.reset()
             mapVersion = 0L
             estimatedSubjectWorld = null
+            plannedSubjectWorld = null
+            needsReplan = true
             subjectConfidence = 0f
             latestPlanes = emptyList()
             latestCameraPose = null
@@ -121,6 +125,8 @@ class LocalSpatialEngine(
                 rejectedCandidateIds.clear()
                 activeCandidateId = null
                 candidates = emptyList()
+                plannedSubjectWorld = null
+                needsReplan = true
                 val cam = latestCameraPose
                 if (cam != null && estimatedSubjectWorld != null) {
                     replanLocked(cam, frameConfidence = subjectConfidence)
@@ -141,24 +147,17 @@ class LocalSpatialEngine(
             }
 
             // 1. Confidence-aware quality circuit breaker
-            val verdict = if (frame.quality != null) {
-                qualityGate.evaluate(frame.quality)
-            } else if (frame.tracking != TrackingStatus.TRACKING) {
-                qualityGate.evaluate(null)
-            } else {
-                null
-            }
-
-            if (frame.tracking != TrackingStatus.TRACKING ||
-                verdict?.tier == SpatialOperatingTier.DEGRADED_2D_FALLBACK
-            ) {
+            val verdict = qualityGate.evaluate(frame.quality)
+            if (frame.tracking != TrackingStatus.TRACKING || verdict.reason != null) {
+                needsReplan = true
                 _guidanceState.value = _guidanceState.value.copy(
                     mapVersion = mapVersion,
                     tracking = frame.tracking,
                     phase = GuidancePhase.DEGRADED_TRACKING_LOST,
-                    mapCoverageConfidence = verdict?.confidence ?: 0f,
+                    mapCoverageConfidence = verdict.confidence,
                     navigation = null,
-                    degradeReason = verdict?.reason ?: "AR 跟踪丢失，已冻结旧机位并切回 2D 引导"
+                    degradeReason = verdict.reason
+                        ?: "AR 跟踪丢失，已冻结旧机位并切回 2D 引导"
                 )
                 return
             }
@@ -190,6 +189,18 @@ class LocalSpatialEngine(
                 } ?: projected.first
                 subjectConfidence = projected.second
                 mapVersion += 1
+                val planned = plannedSubjectWorld
+                val currentSubject = estimatedSubjectWorld
+                if (planned == null || currentSubject == null) {
+                    needsReplan = true
+                } else {
+                    val moved = sqrt(
+                        (currentSubject.x - planned.x) * (currentSubject.x - planned.x) +
+                            (currentSubject.y - planned.y) * (currentSubject.y - planned.y) +
+                            (currentSubject.z - planned.z) * (currentSubject.z - planned.z)
+                    )
+                    if (moved > SUBJECT_REPLAN_DISTANCE_M) needsReplan = true
+                }
             }
 
             if (estimatedSubjectWorld == null) {
@@ -197,14 +208,14 @@ class LocalSpatialEngine(
                     mapVersion = mapVersion,
                     tracking = frame.tracking,
                     phase = GuidancePhase.NEEDS_MORE_OBSERVATION,
-                    mapCoverageConfidence = verdict?.confidence ?: 0.2f,
+                    mapCoverageConfidence = verdict.confidence,
                     degradeReason = "请将镜头对准主体或缓慢移动以建立局部空间代理"
                 )
                 return
             }
 
-            val frameConf = (verdict?.confidence ?: subjectConfidence).coerceIn(0.1f, 1f)
-            if (candidates.isEmpty() || activeCandidateId == null) {
+            val frameConf = verdict.confidence.coerceIn(0.1f, 1f)
+            if (candidates.isEmpty() || activeCandidateId == null || needsReplan) {
                 replanLocked(camPose, frameConf)
             } else {
                 updateNavigationLocked(camPose, frameConf)
@@ -249,6 +260,7 @@ class LocalSpatialEngine(
         orderedCandidateIds: List<String>
     ) {
         synchronized(lock) {
+            if (mapVersion != this.mapVersion) return
             if (currentGoal?.shotId != null && currentGoal?.shotId != shotId) return
             if (orderedCandidateIds.isEmpty() || candidates.isEmpty()) return
             val byId = candidates.associateBy { it.candidateId }
@@ -358,6 +370,8 @@ class LocalSpatialEngine(
         val ranked = generated.sortedByDescending { it.score }.take(5)
         candidates = ranked
         activeCandidateId = ranked.firstOrNull()?.candidateId
+        plannedSubjectWorld = subject
+        needsReplan = false
         if (activeCandidateId == null) {
             _guidanceState.value = SpatialGuidanceState(
                 mapVersion = mapVersion,
@@ -384,7 +398,9 @@ class LocalSpatialEngine(
         }
 
         val nav = computeNavigationCommand(camPose, active.pose)
-        val arrived = nav.distanceMeters <= ARRIVAL_DISTANCE_M && abs(nav.yawDeltaDeg) <= ARRIVAL_YAW_DEG
+        val arrived = nav.distanceMeters <= ARRIVAL_DISTANCE_M &&
+            abs(nav.yawDeltaDeg) <= ARRIVAL_YAW_DEG &&
+            abs(nav.upMeters) <= ARRIVAL_HEIGHT_M
         val phase = if (arrived) GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE else GuidancePhase.NAVIGATING
 
         _guidanceState.value = SpatialGuidanceState(
@@ -403,49 +419,32 @@ class LocalSpatialEngine(
         frame: SpatialObservationFrame,
         camPose: Pose
     ): Pair<Vec3, Float>? {
-        val primary: ObservedSubject2D? = frame.subjects2D.firstOrNull { it.isUserSelected }
-            ?: frame.subjects2D.maxByOrNull { (it.box.right - it.box.left) * (it.box.bottom - it.box.top) * it.confidence }
-
-        val uNorm = primary?.let { (it.box.left + it.box.right) / 2f } ?: 0.5f
-        val vNorm = primary?.let { (it.box.top + it.box.bottom) / 2f } ?: 0.5f
-
-        val depthMeters: Float
-        val conf: Float
-        val depthBuf = frame.depth
-        if (depthBuf != null && depthBuf.width > 0 && depthBuf.height > 0) {
-            val px = (uNorm * (depthBuf.width - 1)).toInt().coerceIn(0, depthBuf.width - 1)
-            val py = (vNorm * (depthBuf.height - 1)).toInt().coerceIn(0, depthBuf.height - 1)
-            val sampled = samplePatchMedianDepth(depthBuf, px, py)
-            if (sampled != null) {
-                depthMeters = sampled.first
-                conf = sampled.second
-            } else {
-                if (primary == null) return null
-                depthMeters = FALLBACK_SUBJECT_DEPTH_M
-                conf = 0.45f
+        val primary: ObservedSubject2D = frame.subjects2D.firstOrNull { it.isUserSelected }
+            ?: frame.subjects2D.maxByOrNull {
+                (it.box.right - it.box.left) * (it.box.bottom - it.box.top) * it.confidence
             }
-        } else {
-            if (primary == null) return null
-            depthMeters = FALLBACK_SUBJECT_DEPTH_M
-            conf = 0.50f
-        }
+            ?: return null
 
-        val intr: CameraIntrinsics? = frame.intrinsics
-        val pCam = if (intr != null && intr.fx > 1f && intr.fy > 1f) {
-            val uPx = uNorm * intr.width
-            val vPx = vNorm * intr.height
-            Vec3(
-                x = (uPx - intr.cx) * depthMeters / intr.fx,
-                y = (vPx - intr.cy) * depthMeters / intr.fy,
-                z = depthMeters
-            )
-        } else {
-            Vec3(
-                x = (uNorm - 0.5f) * depthMeters,
-                y = (vNorm - 0.5f) * depthMeters,
-                z = depthMeters
-            )
-        }
+        val uNorm = (primary.box.left + primary.box.right) / 2f
+        val vNorm = (primary.box.top + primary.box.bottom) / 2f
+
+        val depthBuf = frame.depth ?: return null
+        if (depthBuf.width <= 0 || depthBuf.height <= 0) return null
+        val px = (uNorm * (depthBuf.width - 1)).toInt().coerceIn(0, depthBuf.width - 1)
+        val py = (vNorm * (depthBuf.height - 1)).toInt().coerceIn(0, depthBuf.height - 1)
+        val sampled = samplePatchMedianDepth(depthBuf, px, py) ?: return null
+        val depthMeters = sampled.first
+        val conf = sampled.second
+
+        val intr: CameraIntrinsics = frame.intrinsics
+        if (intr.fx <= 1f || intr.fy <= 1f) return null
+        val uPx = uNorm * intr.width
+        val vPx = vNorm * intr.height
+        val pCam = Vec3(
+            x = (uPx - intr.cx) * depthMeters / intr.fx,
+            y = (vPx - intr.cy) * depthMeters / intr.fy,
+            z = depthMeters
+        )
 
         val rot = ArCoreCoordinateMath.rotateVectorByQuaternion(
             pCam.x, pCam.y, pCam.z,
@@ -500,11 +499,12 @@ class LocalSpatialEngine(
 
     companion object {
         private const val DEFAULT_EYE_HEIGHT_M = 1.45f
-        private const val FALLBACK_SUBJECT_DEPTH_M = 2.2f
         private const val MIN_DEPTH_MM = 300
         private const val MAX_DEPTH_MM = 8_000
         private const val ARRIVAL_DISTANCE_M = 0.30f
         private const val ARRIVAL_YAW_DEG = 15f
+        private const val ARRIVAL_HEIGHT_M = 0.25f
+        private const val SUBJECT_REPLAN_DISTANCE_M = 0.40f
 
         /**
          * Gravity-aligned SE(3) relative navigation command from current camera pose [cam]
@@ -578,17 +578,32 @@ class LocalSpatialEngine(
                     return "${dir}约 ${abs(yawDeltaDeg).toInt()}° 对准主体"
                 }
                 if (abs(upMeters) > 0.25f) {
-                    return if (upMeters > 0f) "稍微抬高手机" else "稍微放低手机"
+                    return when {
+                        upMeters >= 0.35f -> "抬高手机并微调构图"
+                        upMeters <= -0.35f -> "蹲下或放低手机并微调构图"
+                        upMeters > 0f -> "稍微抬高手机"
+                        else -> "稍微放低手机"
+                    }
                 }
                 return "已到达推荐机位，进入 2D 精细构图"
             }
 
-            return if (abs(rightMeters) >= abs(forwardMeters)) {
+            val horizontal = if (abs(rightMeters) >= abs(forwardMeters)) {
                 val dir = if (rightMeters > 0f) "向右移动" else "向左移动"
                 "$dir ${fmtM(abs(rightMeters))} 米"
             } else {
                 val dir = if (forwardMeters > 0f) "向前推进" else "向后退"
                 "$dir ${fmtM(abs(forwardMeters))} 米"
+            }
+            val vertical = when {
+                upMeters >= 0.35f -> "抬高手机"
+                upMeters <= -0.35f -> "蹲下"
+                else -> null
+            }
+            return if (vertical != null && abs(upMeters) >= 0.25f) {
+                "${horizontal}并$vertical"
+            } else {
+                horizontal
             }
         }
 

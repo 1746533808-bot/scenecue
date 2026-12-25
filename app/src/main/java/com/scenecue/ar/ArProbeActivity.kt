@@ -20,12 +20,21 @@ import android.view.Gravity
 import android.view.Surface
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import com.scenecue.SceneCueApp
+import com.scenecue.domain.model.ShotAngle
+import com.scenecue.domain.model.ShotType
+import com.scenecue.spatial.contract.GuidancePhase
+import com.scenecue.spatial.contract.NormalizedBox
+import com.scenecue.spatial.contract.ShotSpatialGoal
+import com.scenecue.spatial.contract.SpatialGuidanceState
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.CameraConfig
 import com.google.ar.core.Config
@@ -50,11 +59,24 @@ import com.scenecue.platform.perception.MlKitSubjectDetector
 import com.scenecue.platform.sensor.ImuSensorController
 import com.scenecue.spatial.contract.CalibrationMetadata
 import com.scenecue.spatial.contract.DepthAlignmentMetadata
+import com.scenecue.spatial.contract.DepthBuffer
 import com.scenecue.spatial.contract.ImuAttitude
 import com.scenecue.spatial.contract.ObservedSubject2D
 import com.scenecue.spatial.contract.RgbFrameMetadata
 import com.scenecue.spatial.contract.SpatialObservationFrame
 import com.scenecue.spatial.contract.SpatialSessionState
+import com.scenecue.spatial.core.CameraModel
+import com.scenecue.spatial.core.CloudAccumulator
+import com.scenecue.spatial.core.CloudPoint
+import com.scenecue.spatial.core.ColoredPointCloud
+import com.scenecue.spatial.core.DepthLayerSplitter
+import com.scenecue.spatial.core.FramingTarget
+import com.scenecue.spatial.core.OcclusionDecisionKind
+import com.scenecue.spatial.core.OcclusionDecisionRunner
+import com.scenecue.spatial.core.PoseWC
+import com.scenecue.spatial.core.RenderOptions
+import com.scenecue.spatial.core.RgbdFrame
+import com.scenecue.spatial.core.Vec3
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -63,6 +85,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -101,6 +124,8 @@ class ArProbeActivity : ComponentActivity() {
 
     private val arController by lazy { ArCoreSessionController(this) }
     private val capabilityProbe by lazy { ArCoreCapabilityProbe(this) }
+    private val appContainer by lazy { (application as SceneCueApp).container }
+    private val spatialEngine by lazy { appContainer.spatialEngine }
     private val imuSensor by lazy { ImuSensorController(this) }
     private val recordingController by lazy { ArCoreRecordingController(this) }
     private val subjectDetector by lazy { MlKitSubjectDetector() }
@@ -121,12 +146,23 @@ class ArProbeActivity : ComponentActivity() {
     private var lastSavedAt = 0L
     private var arRecordTestStatus: String = "not run"
     private var concurrentCameraStatus: String = "not run"
+    private var occlusionDecisionStatus: String = "not run"
+    private val occlusionDecisionLock = Any()
+    private val occlusionDecisionInFlight = AtomicBoolean(false)
+    private val recentObservationFrames = ArrayDeque<SpatialObservationFrame>()
+    private var decisionMode: Boolean = false
+    private var decisionHud: TextView? = null
+    private var lastAutoDecisionAtMs: Long = 0L
     private var arRecordStopRunnable: Runnable? = null
     private val reportFile: File by lazy { File(filesDir, "ar_probe_report.txt") }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        title = "ARCore 空间探针"
+        decisionMode = intent.getBooleanExtra(EXTRA_DECISION_MODE, false)
+        title = if (decisionMode) "空间决策" else "ARCore 空间探针"
+        if (decisionMode) {
+            setupSpatialDecision()
+        }
         renderer = ArProbeRenderer(
             onUpdate = { frame ->
                 runOnUiThread {
@@ -138,6 +174,17 @@ class ArProbeActivity : ComponentActivity() {
             },
             onObservation = { observation ->
                 dumpRecorder?.enqueue(observation)
+                if (decisionMode) {
+                    spatialEngine.onObservation(observation)
+                }
+                if (observation.tracking == TrackingStatus.TRACKING && observation.depth != null) {
+                    synchronized(occlusionDecisionLock) {
+                        recentObservationFrames.addLast(observation)
+                        while (recentObservationFrames.size > OCCLUSION_MAX_FRAMES) {
+                            recentObservationFrames.removeFirst()
+                        }
+                    }
+                }
                 val jpeg = observation.keyframeRgbJpeg
                 if (observation.tracking == TrackingStatus.TRACKING && jpeg != null) {
                     if (detectInFlight.compareAndSet(false, true)) {
@@ -156,15 +203,17 @@ class ArProbeActivity : ComponentActivity() {
                 }
             },
             imuProvider = { imuSensor.latest },
-            subjectsProvider = { latestSubjects },
+            subjectsProvider = {
+                if (decisionMode && latestSubjects.isEmpty()) {
+                    listOf(defaultCenterSubject())
+                } else {
+                    latestSubjects
+                }
+            },
             onError = { message ->
                 runOnUiThread { updateStaticStatus("ARCore 运行错误：$message") }
             }
         )
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-        }
         glView = GLSurfaceView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -175,14 +224,6 @@ class ArProbeActivity : ComponentActivity() {
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         }
-        root.addView(glView)
-
-        val scroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(220)
-            )
-        }
         statusView = TextView(this).apply {
             setTextColor(Color.WHITE)
             setBackgroundColor(0xCC111111.toInt())
@@ -191,23 +232,160 @@ class ArProbeActivity : ComponentActivity() {
             setPadding(18, 12, 18, 12)
             setTextIsSelectable(true)
         }
-        scroll.addView(statusView)
-        root.addView(scroll)
-
-        val buttons = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setPadding(8, 6, 8, 8)
-            setBackgroundColor(0xFF111111.toInt())
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
         }
-        buttons.addView(probeButton("保存报告") { saveReport(force = true) })
-        buttons.addView(probeButton("重新检测") { restartProbe() })
-        buttons.addView(probeButton("AR录5s") { startArRecordingTest() })
-        buttons.addView(probeButton("并发相机") { testConcurrentCameraOpen() })
-        buttons.addView(probeButton("关闭") { finish() })
-        root.addView(buttons)
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        column.addView(glView)
+        if (!decisionMode) {
+            val scroll = ScrollView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(220)
+                )
+            }
+            scroll.addView(statusView)
+            column.addView(scroll)
+            val buttons = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(8, 6, 8, 8)
+                setBackgroundColor(0xFF111111.toInt())
+            }
+            buttons.addView(probeButton("保存报告") { saveReport(force = true) })
+            buttons.addView(probeButton("重新检测") { restartProbe() })
+            buttons.addView(probeButton("AR录5s") { startArRecordingTest() })
+            buttons.addView(probeButton("遮挡决策") { startOcclusionDecisionTest() })
+            buttons.addView(probeButton("关闭") { finish() })
+            column.addView(buttons)
+        }
+        root.addView(
+            column,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        if (decisionMode) {
+            val hud = TextView(this).apply {
+                setTextColor(Color.WHITE)
+                setBackgroundColor(0xDD111111.toInt())
+                textSize = 14f
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                text = "空间决策：正在建立局部空间模型…\n请缓慢移动手机扫过主体、地面与周边；按返回键退出。"
+            }
+            decisionHud = hud
+            root.addView(
+                hud,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM
+                ).apply {
+                    marginStart = dp(10)
+                    marginEnd = dp(10)
+                    bottomMargin = dp(18)
+                }
+            )
+        }
         setContentView(root)
         updateStaticStatus("正在检测 ARCore 能力…")
+    }
+
+    private fun setupSpatialDecision() {
+        spatialEngine.resetSession(capabilityProbe.probeAvailability())
+        lifecycleScope.launch {
+            val project = withContext(Dispatchers.IO) {
+                runCatching { appContainer.projectStore.loadLatestProject() }.getOrNull()
+            }
+            val shot = project?.scenes?.sortedBy { it.order }
+                ?.flatMap { scene -> scene.shots.sortedBy { it.order } }
+                ?.firstOrNull()
+            spatialEngine.updateShotGoal(
+                ShotSpatialGoal(
+                    projectId = project?.id ?: "ar-probe",
+                    planVersion = project?.planVersion ?: 1,
+                    shotId = shot?.id ?: "spatial-probe",
+                    shotType = shot?.shotType ?: ShotType.MEDIUM,
+                    angle = shot?.angle ?: ShotAngle.EYE_LEVEL,
+                    targetSubjectIds = shot?.targetSubjectIds ?: emptyList()
+                )
+            )
+        }
+        lifecycleScope.launch {
+            spatialEngine.guidanceState.collect { guidance ->
+                if (decisionMode) updateDecisionHud(formatSpatialGuidance(guidance))
+            }
+        }
+    }
+
+    private fun defaultCenterSubject(): ObservedSubject2D = ObservedSubject2D(
+        subjectId = "spatial-center",
+        label = "画面中心主体",
+        box = NormalizedBox(0.30f, 0.25f, 0.70f, 0.75f),
+        confidence = 0.6f,
+        isUserSelected = true
+    )
+
+    private fun formatSpatialGuidance(guidance: SpatialGuidanceState): String {
+        val head = when (guidance.phase) {
+            GuidancePhase.NAVIGATING -> guidance.navigation?.primaryActionText
+                ?.takeIf { it.isNotBlank() }
+                ?.let { "空间建议：$it" }
+                ?: "空间决策：正在计算推荐机位…"
+            GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE -> "已到达推荐机位，进入 2D 精细构图"
+            GuidancePhase.SEARCHING_CANDIDATE, GuidancePhase.NEEDS_MORE_OBSERVATION ->
+                "空间决策：正在建立局部空间模型…\n请缓慢移动手机扫过主体、地面与周边"
+            GuidancePhase.NO_VALID_CANDIDATE -> "空间决策：未找到安全候选机位，切回 2D 构图"
+            GuidancePhase.DEGRADED_TRACKING_LOST ->
+                "空间跟踪丢失：${guidance.degradeReason ?: "请保持手机稳定"}"
+            GuidancePhase.INACTIVE -> guidance.degradeReason ?: "空间决策未启用"
+        }
+        val candidate = guidance.activeCandidate?.let {
+            "候选 ${it.candidateId} · 评分 ${"%.2f".format(it.score)} · " +
+                "可见 ${(it.visibility * 100).toInt()}% · 构图 ${(it.framingScore * 100).toInt()}%"
+        }
+        val nav = guidance.navigation?.let {
+            val forwardText = if (it.forwardMeters >= 0f) {
+                "前进 ${"%.1f".format(it.forwardMeters)}m"
+            } else {
+                "后退 ${"%.1f".format(-it.forwardMeters)}m"
+            }
+            val rightText = if (it.rightMeters >= 0f) {
+                "右移 ${"%.1f".format(it.rightMeters)}m"
+            } else {
+                "左移 ${"%.1f".format(-it.rightMeters)}m"
+            }
+            val upText = if (it.upMeters >= 0f) {
+                "抬高 ${"%.1f".format(it.upMeters)}m"
+            } else {
+                "降低 ${"%.1f".format(-it.upMeters)}m"
+            }
+            "$forwardText · $rightText · $upText · 转向 ${"%.0f".format(it.yawDeltaDeg)}°"
+        }
+        return buildString {
+            appendLine(head)
+            if (!candidate.isNullOrBlank()) appendLine(candidate)
+            if (!nav.isNullOrBlank()) appendLine(nav)
+            append("按返回键退出空间决策")
+        }
+    }
+
+    private fun maybeAutoOcclusionDecision() {
+        if (!decisionMode) return
+        val now = System.currentTimeMillis()
+        if (now - lastAutoDecisionAtMs < OCCLUSION_AUTO_INTERVAL_MS) return
+        val count = synchronized(occlusionDecisionLock) { recentObservationFrames.size }
+        if (count < OCCLUSION_AUTO_MIN_FRAMES) return
+        if (occlusionDecisionInFlight.get()) return
+        lastAutoDecisionAtMs = now
+        startOcclusionDecisionTest()
+    }
+
+    private fun updateDecisionHud(text: String) {
+        decisionHud?.post { decisionHud?.text = text }
     }
 
     private fun probeButton(label: String, onClick: () -> Unit): Button {
@@ -271,7 +449,14 @@ class ArProbeActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        renderer.setDisplayRotation(displayRotation())
+        val rotation = displayRotation()
+        renderer.setDisplayRotation(rotation)
+        glView.requestLayout()
+        // Some devices update Display rotation one frame after config change; re-apply safely.
+        mainHandler.postDelayed({
+            renderer.setDisplayRotation(displayRotation())
+            glView.requestLayout()
+        }, 120L)
     }
 
     override fun onDestroy() {
@@ -281,7 +466,15 @@ class ArProbeActivity : ComponentActivity() {
     }
 
     @Suppress("DEPRECATION")
-    private fun displayRotation(): Int = windowManager.defaultDisplay.rotation
+    private fun displayRotation(): Int {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.rotation
+            } else {
+                windowManager.defaultDisplay.rotation
+            }
+        }.getOrNull() ?: windowManager.defaultDisplay.rotation
+    }
 
     private fun startArRecordingTest() {
         val s = session
@@ -328,6 +521,317 @@ class ArProbeActivity : ComponentActivity() {
             arRecordTestStatus = "start failed: ${e.javaClass.simpleName}: ${e.message}"
             updateStaticStatus("AR 录制测试失败：$arRecordTestStatus")
         }
+    }
+
+    private fun startOcclusionDecisionTest() {
+        val snapshot = synchronized(occlusionDecisionLock) { recentObservationFrames.toList() }
+        if (snapshot.size < 3) {
+            occlusionDecisionStatus = "failed: insufficient frames (${snapshot.size}/3)"
+            updateStaticStatus("遮挡决策：有效 AR 深度帧不足（${snapshot.size}/3），请等画面稳定后重试")
+            updateDecisionHud("空间决策：正在收集 AR 观测（${snapshot.size}/3）…\n保持手机稳定。")
+            return
+        }
+        if (!occlusionDecisionInFlight.compareAndSet(false, true)) return
+        val showProgress = !occlusionDecisionStatus.startsWith("kind=")
+        occlusionDecisionStatus = "computing frames=${snapshot.size}"
+        updateStaticStatus("遮挡决策计算中（${snapshot.size} 帧）…")
+        if (showProgress) updateDecisionHud("空间决策：分析中…（${snapshot.size} 帧）")
+        detectScope.launch {
+            val result = runCatching { computeOcclusionDecision(snapshot) }
+                .getOrElse { e -> "failed: ${e.javaClass.simpleName}: ${e.message}" }
+            occlusionDecisionInFlight.set(false)
+            mainHandler.post {
+                occlusionDecisionStatus = result
+                updateStaticStatus("遮挡决策：$result")
+                updateDecisionHud(formatDecisionForHud(result))
+                maybeSaveReport(force = true)
+            }
+        }
+    }
+
+    private fun formatDecisionForHud(result: String): String {
+        val pretty = when {
+            result.startsWith("kind=MOVE；") -> "建议换机位：" + result.removePrefix("kind=MOVE；")
+            result.startsWith("kind=KEEP_POSITION；") -> "保持原位：" + result.removePrefix("kind=KEEP_POSITION；")
+            result.startsWith("kind=NO_SOLUTION；") -> "无法给出可靠机位：" + result.removePrefix("kind=NO_SOLUTION；")
+            result.startsWith("failed:") -> "暂无法决策：" + result.removePrefix("failed:").trim()
+            else -> result
+        }
+        return pretty + "\n按返回键退出空间决策"
+    }
+
+    /**
+     * Temporary scene-specific occlusion test:
+     * target = laptop screen (raw image ROI x 165..340, y 195..480, depth 0.52..0.85m);
+     * occluder = foreground cup (x 185..640, y 0..230, depth 0.22..0.50m).
+     */
+    private data class DepthStats(
+        val validCount: Int,
+        val totalCount: Int,
+        val nearCount: Int,
+        val medianMeters: Float?,
+        val p10Meters: Float?,
+        val p90Meters: Float?
+    )
+
+    private fun depthStats(depth: DepthBuffer): DepthStats {
+        val w = depth.width
+        val h = depth.height
+        val data = depth.copyDepthMm()
+        val values = ArrayList<Float>()
+        var valid = 0
+        var near = 0
+        var total = 0
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                total++
+                val mm = data[y * w + x].toInt() and 0xFFFF
+                if (mm in 120..6000) {
+                    valid++
+                    values += mm * 0.001f
+                    if (mm < 450) near++
+                }
+                x += 2
+            }
+            y += 2
+        }
+        if (values.isEmpty()) return DepthStats(0, total, 0, null, null, null)
+        values.sort()
+        return DepthStats(
+            validCount = valid,
+            totalCount = total,
+            nearCount = near,
+            medianMeters = values[values.size / 2],
+            p10Meters = values[(values.size * 0.10f).toInt().coerceIn(0, values.lastIndex)],
+            p90Meters = values[(values.size * 0.90f).toInt().coerceIn(0, values.lastIndex)]
+        )
+    }
+
+    private fun computeOcclusionDecision(frames: List<SpatialObservationFrame>): String {
+        val usableEntries = frames.mapNotNull { frame ->
+            val depth = frame.depth ?: return@mapNotNull null
+            if (depth.width <= 0 || depth.height <= 0) return@mapNotNull null
+            val stats = depthStats(depth)
+            if (stats.validCount < 200) return@mapNotNull null
+            frame to stats
+        }
+        val alignedEntries = usableEntries.filter { (frame, _) ->
+            val quality = frame.quality ?: return@filter false
+            quality.depthAvailable &&
+                quality.depthValidRatio >= 0.02f &&
+                quality.depthToRgbAligned &&
+                quality.timestampsAligned
+        }
+        val chosenEntries = if (alignedEntries.size >= 2) alignedEntries else usableEntries
+        if (chosenEntries.size < 2) {
+            val bestStats = usableEntries.maxByOrNull { it.second.validCount }?.second
+            val bestValid = bestStats?.validCount ?: 0
+            val nearText = bestStats?.let {
+                val near = it.nearCount.toFloat() / it.validCount.coerceAtLeast(1).toFloat()
+                "nearRatio=${(near * 100f).toInt()}% median=${it.medianMeters}m"
+            }.orEmpty()
+            return "kind=MOVE；无法获取足够有效 AR 深度（可用帧=${usableEntries.size}，最佳有效点=$bestValid，$nearText）：" +
+                "镜头前方可能被手/杯子等近景物体遮挡，或距离过近/画面过暗；请先移开遮挡物或后退 30–50cm 再试"
+        }
+        val chosen = chosenEntries.map { it.first }
+        var usedConfidenceFrames = 0
+        val rgbd = chosen.mapNotNull { frame ->
+            val depth = frame.depth ?: return@mapNotNull null
+            val pose = PoseWC.fromQuaternion(
+                tx = frame.cameraPose.tx,
+                ty = frame.cameraPose.ty,
+                tz = frame.cameraPose.tz,
+                qx = frame.cameraPose.qx,
+                qy = frame.cameraPose.qy,
+                qz = frame.cameraPose.qz,
+                qw = frame.cameraPose.qw
+            )
+            val camera = CameraModel(
+                fx = frame.intrinsics.fx,
+                fy = frame.intrinsics.fy,
+                cx = frame.intrinsics.cx,
+                cy = frame.intrinsics.cy,
+                width = frame.intrinsics.width,
+                height = frame.intrinsics.height
+            )
+            val sourceW = frame.depthAlignment?.sourceWidth?.takeIf { it > 0 } ?: depth.width
+            val sourceH = frame.depthAlignment?.sourceHeight?.takeIf { it > 0 } ?: depth.height
+            val conf = depth.copyConfidence()
+            val hasUsableConfidence = conf != null &&
+                (frame.quality?.depthConfidenceMean ?: 0f) >= OCCLUSION_MIN_DEPTH_CONFIDENCE
+            if (hasUsableConfidence) usedConfidenceFrames++
+            RgbdFrame(
+                frameId = frame.frameId,
+                pose = pose,
+                intrinsics = camera,
+                depthWidth = depth.width,
+                depthHeight = depth.height,
+                depthMm = depth.copyDepthMm(),
+                confidence = if (hasUsableConfidence) conf else null,
+                rgbArgb = null,
+                rgbWidth = 0,
+                rgbHeight = 0,
+                sourceDepthWidth = sourceW,
+                sourceDepthHeight = sourceH,
+                minConfidence = if (hasUsableConfidence) OCCLUSION_MIN_DEPTH_CONFIDENCE else 0f
+            )
+        }
+        if (rgbd.size < 2) return "failed: no usable RGB-D frames"
+        val rawCloud = CloudAccumulator(voxelSizeMeters = 0.025f, maxPoints = 90_000)
+            .fuse(rgbd, sampleStride = 1)
+        val ref = rgbd.last()
+        val refInv = ref.pose.inverse()
+        val refCamera = ref.intrinsics
+        val refSource = chosen.last()
+        // Generic center-subject target: keep the desired subject in the middle of the frame.
+        val roiX0 = refCamera.width * 0.33f
+        val roiX1 = refCamera.width * 0.67f
+        val roiY0 = refCamera.height * 0.27f
+        val roiY1 = refCamera.height * 0.73f
+        val targetDepthRange = refSource.depth?.let {
+            targetBackgroundDepthRangeForRoi(it, roiX0, roiY0, roiX1, roiY1)
+        }
+        var targetCount = 0
+        val labeled = rawCloud.points.map { point ->
+            val pc = refInv.transformPoint(point.position)
+            var objectId = 0
+            if (pc.z > 0.10f) {
+                val u = refCamera.fx * pc.x / pc.z + refCamera.cx
+                val v = refCamera.fy * pc.y / pc.z + refCamera.cy
+                val inTarget = u in roiX0..roiX1 && v in roiY0..roiY1 &&
+                    targetDepthRange?.contains(pc.z) == true
+                if (inTarget) {
+                    objectId = OCCLUSION_TARGET_OBJECT_ID
+                    targetCount++
+                }
+            }
+            CloudPoint(
+                position = point.position,
+                rgb = point.rgb,
+                confidence = point.confidence,
+                sourceFrameId = point.sourceFrameId,
+                objectId = objectId,
+                splatScale = point.splatScale,
+                viewScore = point.viewScore
+            )
+        }
+        if (targetCount < 100) {
+            val refStats = chosenEntries.last().second
+            val valid = refStats.validCount.coerceAtLeast(1)
+            val nearRatio = refStats.nearCount.toFloat() / valid.toFloat()
+            val statsText = "rawPoints=${rawCloud.size} targetPoints=$targetCount " +
+                "targetRange=$targetDepthRange " +
+                "usable=${usableEntries.size} aligned=${alignedEntries.size} usedFrames=${rgbd.size} " +
+                "validDepth=${refStats.validCount}/${refStats.totalCount} " +
+                "nearRatio=${(nearRatio * 100f).toInt()}% median=${refStats.medianMeters}m " +
+                "p10=${refStats.p10Meters}m p90=${refStats.p90Meters}m"
+            if (nearRatio >= 0.45f || (refStats.medianMeters ?: 99f) < 0.45f) {
+                return "kind=MOVE；镜头被近景遮挡物（手/杯子等）大面积挡住：" +
+                    "近景(<0.45m)占有效深度 ${(nearRatio * 100f).toInt()}%，" +
+                    "中位深度 ${refStats.medianMeters}m，p10-p90=${refStats.p10Meters}..${refStats.p90Meters}m；" +
+                    "请先移开遮挡物或后退 30–50cm 重新取景；$statsText"
+            }
+            return "failed: $statsText (need target>=100; keep the subject in the center of the frame)"
+        }
+        val cloud = ColoredPointCloud(
+            points = labeled,
+            pointSizeMeters = rawCloud.pointSizeMeters,
+            sourceFrameIds = rawCloud.sourceFrameIds
+        )
+        val targetPoints = labeled.filter { it.objectId == OCCLUSION_TARGET_OBJECT_ID }
+        var sx = 0.0
+        var sy = 0.0
+        var sz = 0.0
+        for (point in targetPoints) {
+            sx += point.position.x
+            sy += point.position.y
+            sz += point.position.z
+        }
+        val n = targetPoints.size.toDouble().coerceAtLeast(1.0)
+        val targetWorld = Vec3((sx / n).toFloat(), (sy / n).toFloat(), (sz / n).toFloat())
+        val decision = OcclusionDecisionRunner.decide(
+            sceneCloud = cloud,
+            targetObjectIds = setOf(OCCLUSION_TARGET_OBJECT_ID),
+            targetWorld = targetWorld,
+            currentPose = ref.pose,
+            sourceCamera = refCamera,
+            framing = FramingTarget(),
+            renderWidth = 160,
+            renderHeight = 120,
+            minScoreGain = 0.03f,
+            renderOptions = RenderOptions(
+                lowConfidenceThreshold = OCCLUSION_MIN_DEPTH_CONFIDENCE,
+                maxSplatRadiusPx = 3
+            )
+        )
+        return "kind=${decision.kind}；${decision.summary}；" +
+            "usable=${usableEntries.size} aligned=${alignedEntries.size} usedFrames=${rgbd.size} " +
+            "confFrames=$usedConfidenceFrames rawPoints=${rawCloud.size} targetPoints=$targetCount"
+    }
+
+    private fun targetBackgroundDepthRangeForRoi(
+        depth: DepthBuffer,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float
+    ): ClosedFloatingPointRange<Float>? {
+        val w = depth.width
+        val h = depth.height
+        if (w <= 0 || h <= 0) return null
+        val data = depth.copyDepthMm()
+        val xs0 = x0.toInt().coerceIn(0, w - 1)
+        val xs1 = x1.toInt().coerceIn(0, w - 1)
+        val ys0 = y0.toInt().coerceIn(0, h - 1)
+        val ys1 = y1.toInt().coerceIn(0, h - 1)
+        val values = ArrayList<Float>()
+        var y = ys0
+        while (y <= ys1) {
+            var x = xs0
+            while (x <= xs1) {
+                val mm = data[y * w + x].toInt() and 0xFFFF
+                if (mm in 120..6000) values += mm * 0.001f
+                x += 2
+            }
+            y += 2
+        }
+        val band = DepthLayerSplitter.backgroundTargetBand(values) ?: return null
+        return band.minMeters..band.maxMeters
+    }
+
+    private fun depthRangeForRoi(
+        depth: DepthBuffer,
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float
+    ): ClosedFloatingPointRange<Float>? {
+        val w = depth.width
+        val h = depth.height
+        if (w <= 0 || h <= 0) return null
+        val data = depth.copyDepthMm()
+        val xs0 = x0.toInt().coerceIn(0, w - 1)
+        val xs1 = x1.toInt().coerceIn(0, w - 1)
+        val ys0 = y0.toInt().coerceIn(0, h - 1)
+        val ys1 = y1.toInt().coerceIn(0, h - 1)
+        val values = ArrayList<Float>()
+        var y = ys0
+        while (y <= ys1) {
+            var x = xs0
+            while (x <= xs1) {
+                val mm = data[y * w + x].toInt() and 0xFFFF
+                if (mm in 120..6000) values += mm * 0.001f
+                x += 2
+            }
+            y += 2
+        }
+        if (values.size < 20) return null
+        values.sort()
+        val p10 = values[(values.size * 0.10f).toInt().coerceIn(0, values.lastIndex)]
+        val p90 = values[(values.size * 0.90f).toInt().coerceIn(0, values.lastIndex)]
+        return (p10 - 0.15f).coerceAtLeast(0.2f)..(p90 + 0.15f)
     }
 
     private fun testConcurrentCameraOpen() {
@@ -382,6 +886,8 @@ class ArProbeActivity : ComponentActivity() {
         staticInfo = ""
         lastRuntime = ""
         lastFrame = null
+        occlusionDecisionStatus = "not run"
+        synchronized(occlusionDecisionLock) { recentObservationFrames.clear() }
         updateStaticStatus("正在重新检测 ARCore 能力…")
         startProbeWhenReady()
     }
@@ -597,6 +1103,7 @@ class ArProbeActivity : ComponentActivity() {
             appendLine(staticInfo.trim())
             appendLine("observationDump=$dumpStatus")
             appendLine("arRecordingTest=$arRecordTestStatus")
+            appendLine("occlusionDecisionTest=$occlusionDecisionStatus")
             appendLine("concurrentCameraTest=$concurrentCameraStatus")
             lastFrame?.let { frame ->
                 appendLine("--- runtime ---")
@@ -643,7 +1150,14 @@ class ArProbeActivity : ComponentActivity() {
     }.getOrDefault(-1L)
 
     companion object {
+        const val EXTRA_DECISION_MODE = "decision_mode"
         private const val TAG = "SceneCueArProbe"
+        private const val OCCLUSION_MAX_FRAMES = 8
+        private const val OCCLUSION_AUTO_MIN_FRAMES = 5
+        private const val OCCLUSION_AUTO_INTERVAL_MS = 1500L
+        private const val OCCLUSION_TARGET_OBJECT_ID = 1
+        private const val OCCLUSION_OCCLUDER_OBJECT_ID = 2
+        private const val OCCLUSION_MIN_DEPTH_CONFIDENCE = 0.05f
     }
 }
 

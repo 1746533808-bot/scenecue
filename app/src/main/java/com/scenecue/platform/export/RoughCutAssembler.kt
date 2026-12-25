@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.scenecue.domain.edit.RoughCutClip
 import com.scenecue.domain.edit.RoughCutTimeline
 import java.io.File
 import java.nio.ByteBuffer
@@ -64,17 +65,60 @@ class RoughCutAssembler(private val context: Context) {
             )
         }
 
+        val warnings = mutableListOf<String>()
+        val probed = files.map { (clip, file) ->
+            ProbedClip(clip, file, runCatching { probeTracks(file) }.getOrNull())
+        }
+        val reference = probed.firstOrNull { it.probe?.videoFormat != null }
+        val referenceProbe = reference?.probe
+        val refVideo = referenceProbe?.videoFormat
+        if (reference == null || referenceProbe == null || refVideo == null) {
+            return RoughCutExportResult(
+                success = false,
+                error = "素材均缺少可读取的视频轨，无法合成粗剪"
+            )
+        }
+        val refRotation = referenceProbe.rotationDegrees ?: 0
+        val compatible = mutableListOf<ProbedClip>()
+        for (item in probed) {
+            val video = item.probe?.videoFormat
+            if (video == null) {
+                warnings += "跳过无法读取视频轨的片段：${item.clip.shotTitle}"
+                continue
+            }
+            if (!sameVideoFormat(refVideo, video) ||
+                (item.probe.rotationDegrees ?: 0) != refRotation
+            ) {
+                warnings += "跳过分辨率/编码/方向不兼容的片段：${item.clip.shotTitle}"
+                continue
+            }
+            compatible += item
+        }
+        if (compatible.isEmpty()) {
+            return RoughCutExportResult(
+                success = false,
+                error = "没有与首段视频格式兼容的片段，无法直接拼接"
+            )
+        }
+
+        val audioFormats = compatible.map { it.probe?.audioFormat }
+        val refAudio = audioFormats.firstOrNull { it != null }
+        val includeAudio = if (refAudio == null) {
+            false
+        } else {
+            audioFormats.all { it != null && sameAudioFormat(refAudio, it) }
+        }
+        if (!includeAudio && audioFormats.any { it != null }) {
+            warnings += "部分片段无音轨或音频格式不一致，粗剪已自动降级为纯视频合成"
+        }
+
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val outDir = File(context.getExternalFilesDir(null) ?: context.filesDir, "rough_cuts").apply { mkdirs() }
         val outFile = File(outDir, "${sanitize(timeline.projectTitle)}_roughcut_$stamp.mp4")
 
-        val warnings = mutableListOf<String>()
         var muxer: MediaMuxer? = null
         var muxerStarted = false
-        var videoTrackIndex = -1
-        var audioTrackIndex = -1
         var videoPtsOffsetUs = 0L
-        var audioPtsOffsetUs = 0L
         var appendedClips = 0
 
         try {
@@ -83,23 +127,21 @@ class RoughCutAssembler(private val context: Context) {
             val buffer = ByteBuffer.allocate(BUFFER_SIZE_BYTES)
             val bufferInfo = MediaCodec.BufferInfo()
 
-            // Probe first clip to configure muxer tracks.
-            val firstProbe = probeTracks(files.first().second)
-            if (firstProbe.videoFormat == null) {
-                return RoughCutExportResult(success = false, error = "首段素材缺少视频轨，无法合成粗剪")
+            val videoTrackIndex = activeMuxer.addTrack(refVideo)
+            val audioTrackIndex = if (includeAudio && refAudio != null) {
+                activeMuxer.addTrack(refAudio)
+            } else {
+                -1
             }
-            videoTrackIndex = activeMuxer.addTrack(firstProbe.videoFormat)
-            val allHaveAudio = files.all { probeTracks(it.second).audioFormat != null }
-            if (firstProbe.audioFormat != null && allHaveAudio) {
-                audioTrackIndex = activeMuxer.addTrack(firstProbe.audioFormat)
-            } else if (firstProbe.audioFormat != null) {
-                warnings += "部分片段不含音轨，粗剪已自动降级为纯视频合成"
+            if (refRotation != 0) {
+                runCatching { activeMuxer.setOrientationHint(refRotation) }
             }
-            firstProbe.rotationDegrees?.let { runCatching { activeMuxer.setOrientationHint(it) } }
             activeMuxer.start()
             muxerStarted = true
 
-            for ((clip, file) in files) {
+            for (item in compatible) {
+                val clip = item.clip
+                val file = item.file
                 val clipVideoDurationUs = copyTrack(
                     file = file,
                     mimePrefix = "video/",
@@ -114,16 +156,15 @@ class RoughCutAssembler(private val context: Context) {
                     continue
                 }
                 if (audioTrackIndex >= 0) {
-                    val clipAudioDurationUs = copyTrack(
+                    copyTrack(
                         file = file,
                         mimePrefix = "audio/",
                         muxer = activeMuxer,
                         dstTrackIndex = audioTrackIndex,
-                        ptsOffsetUs = audioPtsOffsetUs,
+                        ptsOffsetUs = videoPtsOffsetUs,
                         buffer = buffer,
                         bufferInfo = bufferInfo
                     )
-                    audioPtsOffsetUs += maxOf(clipVideoDurationUs, clipAudioDurationUs)
                 }
                 videoPtsOffsetUs += clipVideoDurationUs + FRAME_GAP_US
                 appendedClips += 1
@@ -146,7 +187,7 @@ class RoughCutAssembler(private val context: Context) {
                 success = true,
                 outputPath = outFile.absolutePath,
                 clipCount = appendedClips,
-                totalDurationMs = videoPtsOffsetUs / 1_000L,
+                totalDurationMs = (videoPtsOffsetUs - FRAME_GAP_US).coerceAtLeast(0L) / 1_000L,
                 savedToGallery = savedToGallery,
                 warnings = warnings
             )
@@ -160,6 +201,32 @@ class RoughCutAssembler(private val context: Context) {
             )
         }
     }
+
+    private data class ProbedClip(
+        val clip: RoughCutClip,
+        val file: File,
+        val probe: TrackProbe?
+    )
+
+    private fun sameVideoFormat(a: MediaFormat, b: MediaFormat): Boolean =
+        mimeOf(a) == mimeOf(b) &&
+            intOf(a, MediaFormat.KEY_WIDTH) == intOf(b, MediaFormat.KEY_WIDTH) &&
+            intOf(a, MediaFormat.KEY_HEIGHT) == intOf(b, MediaFormat.KEY_HEIGHT)
+
+    private fun sameAudioFormat(a: MediaFormat, b: MediaFormat): Boolean =
+        mimeOf(a) == mimeOf(b) &&
+            intOf(a, MediaFormat.KEY_SAMPLE_RATE) == intOf(b, MediaFormat.KEY_SAMPLE_RATE) &&
+            intOf(a, MediaFormat.KEY_CHANNEL_COUNT) == intOf(b, MediaFormat.KEY_CHANNEL_COUNT)
+
+    private fun mimeOf(format: MediaFormat): String =
+        runCatching { format.getString(MediaFormat.KEY_MIME) }.getOrNull().orEmpty()
+
+    private fun intOf(format: MediaFormat, key: String): Int =
+        if (format.containsKey(key)) {
+            runCatching { format.getInteger(key) }.getOrDefault(-1)
+        } else {
+            -1
+        }
 
     private data class TrackProbe(
         val videoFormat: MediaFormat?,
