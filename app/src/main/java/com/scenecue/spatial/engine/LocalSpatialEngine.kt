@@ -23,11 +23,16 @@ import com.scenecue.spatial.contract.SpatialObservationFrame
 import com.scenecue.spatial.contract.SpatialTier
 import com.scenecue.spatial.contract.VirtualPreviewPacket
 import com.scenecue.spatial.core.CameraModel
+import com.scenecue.spatial.core.CloudPoint
 import com.scenecue.spatial.core.ColoredPointCloud
 import com.scenecue.spatial.core.DepthBackprojector
+import com.scenecue.spatial.core.FramingTarget
+import com.scenecue.spatial.core.OcclusionDecisionKind
+import com.scenecue.spatial.core.OcclusionDecisionRunner
 import com.scenecue.spatial.core.PoseWC
 import com.scenecue.spatial.core.RenderOptions
 import com.scenecue.spatial.core.RgbdFrame
+import com.scenecue.spatial.core.Vec3 as CoreVec3
 import com.scenecue.spatial.core.VirtualViewRenderer
 import java.util.Locale
 import kotlinx.coroutines.flow.Flow
@@ -184,14 +189,7 @@ class LocalSpatialEngine(
                 return
             }
 
-            val camPose = frame.cameraPose ?: run {
-                _guidanceState.value = _guidanceState.value.copy(
-                    tracking = frame.tracking,
-                    phase = GuidancePhase.NEEDS_MORE_OBSERVATION,
-                    degradeReason = "等待有效相机位姿"
-                )
-                return
-            }
+            val camPose = frame.cameraPose
 
             latestCameraPose = camPose
             if (frame.planes.isNotEmpty()) {
@@ -252,7 +250,7 @@ class LocalSpatialEngine(
     ) {
         if (loadDegradeLevel >= 2) return
         val depthBuf = frame.depth ?: return
-        val intr = frame.intrinsics ?: return
+        val intr = frame.intrinsics
         if (candidates.isEmpty() || depthBuf.width <= 0 || depthBuf.height <= 0) return
 
         val decodedRgb = frame.keyframeRgbJpeg?.let { bytes ->
@@ -283,17 +281,116 @@ class LocalSpatialEngine(
             rgbHeight = decodedRgb?.height ?: 0
         )
         val stride = if (depthBuf.width >= 320) 2 else 1
-        val points = DepthBackprojector.backproject(rgbd, sampleStride = stride)
-        if (points.isEmpty()) return
+        val rawPoints = DepthBackprojector.backproject(rgbd, sampleStride = stride)
+        if (rawPoints.isEmpty()) return
+
+        // Tag points whose 2D projection lies inside the primary subject box as TARGET_OBJECT_ID
+        val primarySubject = frame.subjects2D.firstOrNull { it.isUserSelected }
+            ?: frame.subjects2D.maxByOrNull { (it.box.right - it.box.left) * (it.box.bottom - it.box.top) * it.confidence }
+        val invSourcePose = sourcePoseWc.inverse()
+        val taggedPoints: List<CloudPoint> = if (primarySubject != null) {
+            val box = primarySubject.box
+            rawPoints.map { pt ->
+                val pc = invSourcePose.transformPoint(pt.position)
+                val proj = cameraModel.project(pc)
+                val inBox = proj != null &&
+                    (proj.u / cameraModel.width) in box.left..box.right &&
+                    (proj.v / cameraModel.height) in box.top..box.bottom
+                if (inBox) pt.copy(objectId = TARGET_OBJECT_ID) else pt
+            }
+        } else {
+            rawPoints
+        }
 
         val cloud = ColoredPointCloud(
-            points = points,
+            points = taggedPoints,
             pointSizeMeters = 0.04f,
             sourceFrameIds = listOf(frame.frameId)
         )
 
         val previewW = PREVIEW_WIDTH
         val previewH = PREVIEW_HEIGHT
+        val subjectWorld = estimatedSubjectWorld
+
+        // Try deterministic :spatial-core OcclusionDecisionRunner (V/O/U visibility + keep-position baseline)
+        if (primarySubject != null && subjectWorld != null && taggedPoints.any { it.objectId == TARGET_OBJECT_ID }) {
+            val decision = runCatching {
+                OcclusionDecisionRunner.decide(
+                    sceneCloud = cloud,
+                    targetObjectIds = setOf(TARGET_OBJECT_ID),
+                    targetWorld = CoreVec3(subjectWorld.x, subjectWorld.y, subjectWorld.z),
+                    currentPose = sourcePoseWc,
+                    sourceCamera = cameraModel,
+                    framing = FramingTarget(minTargetPixels = 12, minConservativeVisibility = 0.45f),
+                    renderWidth = previewW,
+                    renderHeight = previewH,
+                    renderOptions = RenderOptions(maxSplatRadiusPx = 2)
+                )
+            }.getOrNull()
+
+            if (decision != null && decision.kind != OcclusionDecisionKind.NO_SOLUTION &&
+                decision.plan.accepted.isNotEmpty()
+            ) {
+                val evaluatedTop = decision.plan.accepted.take(3)
+                val newCandidates = mutableListOf<CandidateSummary>()
+                val rendered = mutableListOf<RenderedCandidate>()
+                for (eval in evaluatedTop) {
+                    val pose = poseWcToContractPose(eval.pose)
+                    val summary = CandidateSummary(
+                        candidateId = eval.id,
+                        pose = pose,
+                        score = eval.score.coerceIn(0f, 1f),
+                        visibility = eval.visibility.conservativeVisibility.coerceIn(0f, 1f),
+                        framingScore = (eval.framing?.framingScore ?: 0.7f).coerceIn(0f, 1f),
+                        confidence = eval.render.sceneView.previewConfidence.coerceIn(0f, 1f),
+                        movementCost = eval.movementCost.coerceIn(0f, 1f),
+                        unknownRatio = eval.visibility.unknownRatio.coerceIn(0f, 1f)
+                    )
+                    newCandidates += summary
+                    val jpegBytes = previewJpegEncoder?.let { encoder ->
+                        runCatching { encoder(eval.render.sceneView.exportDebugArgb(), previewW, previewH) }.getOrNull()
+                    } ?: ByteArray(0)
+                    rendered += RenderedCandidate(
+                        summary = summary,
+                        previewJpeg = jpegBytes,
+                        width = previewW,
+                        height = previewH
+                    )
+                }
+                if (newCandidates.isNotEmpty()) {
+                    candidates = newCandidates
+                    activeCandidateId = decision.recommendedCandidate?.id ?: newCandidates.first().candidateId
+                    if (decision.kind == OcclusionDecisionKind.KEEP_POSITION) {
+                        val active = newCandidates.firstOrNull { it.candidateId == activeCandidateId } ?: newCandidates.first()
+                        _guidanceState.value = SpatialGuidanceState(
+                            mapVersion = mapVersion,
+                            tracking = TrackingStatus.TRACKING,
+                            phase = GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE,
+                            mapCoverageConfidence = active.confidence,
+                            activeCandidate = active,
+                            alternatives = newCandidates.filterNot { it.candidateId == active.candidateId },
+                            navigation = computeNavigationCommand(camPose, active.pose).copy(
+                                primaryActionText = "原位已满足（可见 ${(active.visibility * 100).toInt()}%），无需移动"
+                            ),
+                            degradeReason = null
+                        )
+                    } else {
+                        updateNavigationLocked(camPose, _guidanceState.value.mapCoverageConfidence.coerceAtLeast(0.1f))
+                    }
+                    _previewPackets.tryEmit(
+                        VirtualPreviewPacket(
+                            mapVersion = mapVersion,
+                            shotId = currentGoal?.shotId ?: "default",
+                            isSimulatedPreview = true,
+                            candidates = rendered
+                        )
+                    )
+                    return
+                }
+            }
+        }
+
+        // Fallback: render top heuristic candidates with :spatial-core VirtualViewRenderer
         val topCandidates = candidates.take(3)
         val updatedById = LinkedHashMap<String, CandidateSummary>()
         val rendered = mutableListOf<RenderedCandidate>()
@@ -621,6 +718,25 @@ class LocalSpatialEngine(
         private const val ARRIVAL_YAW_DEG = 15f
         private const val PREVIEW_WIDTH = 160
         private const val PREVIEW_HEIGHT = 120
+        private const val TARGET_OBJECT_ID = 1
+
+        private fun poseWcToContractPose(pose: PoseWC): Pose {
+            val m = pose.rotation
+            val q = rotationMatrixToQuaternion(
+                m.m00, m.m01, m.m02,
+                m.m10, m.m11, m.m12,
+                m.m20, m.m21, m.m22
+            )
+            return Pose(
+                tx = pose.translation.x,
+                ty = pose.translation.y,
+                tz = pose.translation.z,
+                qx = q[0],
+                qy = q[1],
+                qz = q[2],
+                qw = q[3]
+            )
+        }
         private const val ARRIVAL_HEIGHT_M = 0.25f
         private const val SUBJECT_REPLAN_DISTANCE_M = 0.40f
 

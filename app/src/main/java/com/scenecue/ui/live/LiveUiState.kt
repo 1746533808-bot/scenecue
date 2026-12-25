@@ -86,6 +86,8 @@ data class LiveUiState(
     val roughCutBusy: Boolean = false,
     val roughCutMessage: String? = null,
     val lastRoughCutPath: String? = null,
+    val roughCutBgmUri: String? = null,
+    val roughCutBgmLabel: String? = null,
     val beatSync: BeatSyncState = BeatSyncState(),
     val virtualPreviewPacket: VirtualPreviewPacket? = null
 )

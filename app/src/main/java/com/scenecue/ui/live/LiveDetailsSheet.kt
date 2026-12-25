@@ -177,6 +177,7 @@ internal fun DetailsSheet(
     onSelectSpatialCandidate: (String) -> Unit = {},
     onRejectSpatialCandidate: () -> Unit = {},
     onImportGalleryVideos: (List<String>) -> Unit = {},
+    onSelectRoughCutBgm: (String?) -> Unit = {},
     onAddShotFromGap: (StoryGapSuggestion) -> Unit = {}
 ) {
     var showClearConfirm by remember { mutableStateOf(false) }
@@ -266,6 +267,7 @@ internal fun DetailsSheet(
                             onToggleClip = onToggleRoughCutClip,
                             onRetakeShot = onRetakeShot,
                             onImportGalleryVideos = onImportGalleryVideos,
+                            onSelectRoughCutBgm = onSelectRoughCutBgm,
                             onAddShotFromGap = onAddShotFromGap
                         )
                         OutlinedButton(
@@ -325,6 +327,7 @@ internal fun DetailsSheet(
                             onToggleClip = onToggleRoughCutClip,
                             onRetakeShot = onRetakeShot,
                             onImportGalleryVideos = onImportGalleryVideos,
+                            onSelectRoughCutBgm = onSelectRoughCutBgm,
                             onAddShotFromGap = onAddShotFromGap
                         )
                     }
@@ -1523,6 +1526,7 @@ private fun RoughCutAndGapsCard(
     onToggleClip: (String, Boolean) -> Unit,
     onRetakeShot: (String) -> Unit,
     onImportGalleryVideos: (List<String>) -> Unit,
+    onSelectRoughCutBgm: (String?) -> Unit,
     onAddShotFromGap: (StoryGapSuggestion) -> Unit
 ) {
     val timeline = uiState.roughCutTimeline
@@ -1533,6 +1537,11 @@ private fun RoughCutAndGapsCard(
         if (uris.isNotEmpty()) {
             onImportGalleryVideos(uris.map { it.toString() })
         }
+    }
+    val bgmPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        uri?.let { onSelectRoughCutBgm(it.toString()) }
     }
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1604,6 +1613,27 @@ private fun RoughCutAndGapsCard(
                                 onClick = { onRetakeShot(clip.shotId) },
                                 contentPadding = PaddingValues(horizontal = 6.dp)
                             ) { Text("补拍") }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = { bgmPicker.launch("audio/*") },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = uiState.roughCutBgmLabel?.let { "配乐：$it" } ?: "选择配乐 BGM（可选）",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (uiState.roughCutBgmUri != null) {
+                        TextButton(onClick = { onSelectRoughCutBgm(null) }) {
+                            Text("清除")
                         }
                     }
                 }

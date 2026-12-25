@@ -2012,16 +2012,31 @@ class LiveViewModel(
         }
     }
 
+    fun setRoughCutBgm(uriString: String?) {
+        val label = uriString?.let { str ->
+            val uri = runCatching { android.net.Uri.parse(str) }.getOrNull()
+            uri?.lastPathSegment?.substringAfterLast('/')?.take(28) ?: "已选配乐"
+        }
+        _ui.update {
+            it.copy(
+                roughCutBgmUri = uriString,
+                roughCutBgmLabel = label,
+                roughCutMessage = if (label != null) "已选配乐：$label（合成粗剪时自动混入）" else "已清除配乐"
+            )
+        }
+    }
+
     fun assembleRoughCut() {
         val project = _ui.value.project ?: return
         val timeline = _ui.value.roughCutTimeline
             ?: RoughCutPlanner.buildTimeline(project, _ui.value.takes)
+        val bgmUri = _ui.value.roughCutBgmUri
         if (_ui.value.roughCutBusy) return
         viewModelScope.launch {
             _ui.update { it.copy(roughCutBusy = true, roughCutMessage = "正在按镜头计划合成粗剪成片…") }
             try {
                 val result = withContext(Dispatchers.IO) {
-                    container.roughCutAssembler.assemble(timeline)
+                    container.roughCutAssembler.assemble(timeline, bgmContentUri = bgmUri)
                 }
                 _ui.update {
                     it.copy(
