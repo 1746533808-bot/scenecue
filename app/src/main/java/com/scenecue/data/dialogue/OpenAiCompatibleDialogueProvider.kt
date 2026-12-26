@@ -151,6 +151,9 @@ class OpenAiCompatibleDialogueProvider(
         request.currentDirectorStep?.takeIf { it.isNotBlank() }?.let {
             appendLine("- currentDirectorStep: $it")
         }
+        request.deviceOrientation?.takeIf { it.isNotBlank() }?.let {
+            appendLine("- deviceOrientation: $it")
+        }
         request.localMetricsSummary?.takeIf { it.isNotBlank() }
             ?.let { appendLine("- on-device localMetrics (rough estimate): $it") }
         appendLine()
@@ -161,7 +164,10 @@ class OpenAiCompatibleDialogueProvider(
                 "Treat short follow-ups as adjustments to the current shot. Never claim you moved the " +
                 "camera or took a photo; do not output metric distances. Prefer framing, zoom/focal-length " +
                 "and small pan/tilt/left-right/up-down adjustments. Never suggest a tripod, going downstairs, " +
-                "changing floors, leaving a high vantage point, or walking a long distance unless the user explicitly asks."
+                "changing floors, leaving a high vantage point, or walking a long distance unless the user explicitly asks. " +
+                "Respect deviceOrientation as the current capture orientation; never ask to rotate to portrait/" +
+                "竖着拿/竖握/转正手机 when deviceOrientation is landscape, and do not force portrait for horizontal " +
+                "subjects such as bicycles."
         )
     }
 
@@ -241,12 +247,14 @@ class OpenAiCompatibleDialogueProvider(
                 "For high-place/window/large-distant landscapes, prefer staying in place and adjusting " +
                 "zoom/focal length or small framing/pan/tilt changes; do not tell the photographer to use " +
                 "a tripod, go downstairs, change floors or walk far unless explicitly requested. " +
-                "When currentDirectorStep is provided, treat it as the active plan: when asked about the " +
-                "current frame, answer consistently with it; when the photographer proposes a change or asks " +
-                "a question, think through their proposal against the shot and give a concrete decision or " +
-                "next action instead of parroting the step. Never contradict currentDirectorStep silently. " +
+                "When currentDirectorStep is provided, treat it as the active plan: when asked what to do " +
+                "next or about the current frame, answer with that step (minimal paraphrase); never invent a " +
+                "different movement or reverse direction while the step is active. Only propose another action " +
+                "when the user explicitly rejects the current step or reports it done, and then explain why. " +
+                "Never contradict currentDirectorStep silently. " +
                 "Always phrase advice as a concrete camera action (e.g. 后退两步并蹲下, 向左横移一步, 抬高手机, " +
                 "焦距拉近一点), never just a framing goal like '把主体拍全' without telling how to move. " +
-                "Reply in Simplified Chinese."
+                "Respect deviceOrientation; do not ask to rotate the phone between portrait and landscape unless " +
+                "the user explicitly asks. Reply in Simplified Chinese."
     }
 }

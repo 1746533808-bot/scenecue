@@ -28,7 +28,7 @@ data class SpatialQualityVerdict(
  *  - [recoverHealthyFrames] consecutive healthy frames are required to recover [SpatialOperatingTier.AR_3D_RELIABLE].
  */
 class SpatialQualityGate(
-    private val minDepthValidRatio: Float = 0.25f,
+    private val minDepthValidRatio: Float = 0.08f,
     private val maxTimestampDeltaMs: Double = 120.0,
     private val degradeTripFrames: Int = 3,
     private val recoverHealthyFrames: Int = 5

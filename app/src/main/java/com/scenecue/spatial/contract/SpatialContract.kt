@@ -1,6 +1,8 @@
 package com.scenecue.spatial.contract
 
 import com.scenecue.domain.model.CameraIntrinsics
+import com.scenecue.domain.model.CameraRequirements
+import com.scenecue.domain.model.FramingSpec
 import com.scenecue.domain.model.Pose
 import com.scenecue.domain.model.ShotAngle
 import com.scenecue.domain.model.ShotType
@@ -135,7 +137,9 @@ data class DetectedPlane(
 data class ImuAttitude(
     val rollDeg: Float,
     val pitchDeg: Float,
-    val yawDeg: Float
+    val yawDeg: Float,
+    val screenRollDeg: Float? = null,
+    val physicalOrientation: String? = null
 )
 
 data class NormalizedBox(
@@ -194,7 +198,9 @@ data class ShotSpatialGoal(
     val shotType: ShotType,
     val angle: ShotAngle,
     val targetSubjectIds: List<String>,
-    val capturedPoses: List<Pose> = emptyList()
+    val capturedPoses: List<Pose> = emptyList(),
+    val framing: FramingSpec = FramingSpec(),
+    val camera: CameraRequirements = CameraRequirements()
 )
 
 enum class GuidancePhase {

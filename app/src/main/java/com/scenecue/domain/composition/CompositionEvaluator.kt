@@ -10,7 +10,7 @@ data class CompositionTarget(
     val minHeadroomRatio: Float = 0.03f,
     val centerTolerance: Float = 0.20f,
     val thirdsTolerance: Float = 0.12f,
-    val horizonToleranceDeg: Float = 4f
+    val horizonToleranceDeg: Float = 8f
 )
 
 data class CompositionIssue(
@@ -52,7 +52,7 @@ object CompositionEvaluator {
                 headroomRatio = null,
                 centerOffset = null,
                 thirdsOffset = null,
-                horizonRollDeg = imu?.rollDeg,
+                horizonRollDeg = imu?.screenRollDeg ?: imu?.rollDeg,
                 issues = issues
             )
         }
@@ -79,11 +79,12 @@ object CompositionEvaluator {
             }
         }
         imu?.let {
-            val roll = abs(it.rollDeg)
+            val rollValue = it.screenRollDeg ?: it.rollDeg
+            val roll = abs(rollValue)
             if (roll > target.horizonToleranceDeg) {
                 issues += CompositionIssue(
                     "HORIZON_TILT",
-                    if (it.rollDeg > 0f) "画面向右倾斜，稍微向左回正" else "画面向左倾斜，稍微向右回正"
+                    if (rollValue > 0f) "画面向右倾斜，稍微向左回正" else "画面向左倾斜，稍微向右回正"
                 )
             }
         }
@@ -94,7 +95,7 @@ object CompositionEvaluator {
             headroomRatio = headroom,
             centerOffset = centerOffset,
             thirdsOffset = thirdsOffset,
-            horizonRollDeg = imu?.rollDeg,
+            horizonRollDeg = imu?.screenRollDeg ?: imu?.rollDeg,
             issues = issues
         )
     }

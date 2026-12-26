@@ -37,7 +37,8 @@ data class LiveShotContext(
     val acceptanceNotes: List<String> = emptyList(),
     val localMetricsSummary: String? = null,
     val lockedStepInstruction: String? = null,
-    val spatialGuidanceSummary: String? = null
+    val spatialGuidanceSummary: String? = null,
+    val deviceOrientation: String? = null
 )
 
 /** True when both contexts refer to the same project version, scene and shot. */

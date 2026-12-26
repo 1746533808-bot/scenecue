@@ -196,6 +196,7 @@ class SherpaOnnxSpeechInput(context: Context) : StreamingSpeechInput {
             var lastVoiceAt = 0L
             var noiseFloor = 0f
             var speechThreshold = 500f
+            var speechPeak = 0f
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val read = recorder.read(buffer, 0, buffer.size)
@@ -218,11 +219,17 @@ class SherpaOnnxSpeechInput(context: Context) : StreamingSpeechInput {
                         speechStarted = true
                         speechStartedAt = now
                         lastVoiceAt = now
+                        speechPeak = rms
                     } else if (now - startedAt > MAX_WAIT_SPEECH_MS) {
                         return null
                     }
                 } else {
-                    val silenceThreshold = maxOf(300f, noiseFloor * 2.0f + 80f)
+                    if (rms > speechPeak) speechPeak = rms
+                    val silenceThreshold = maxOf(
+                        240f,
+                        noiseFloor * 1.5f + 60f,
+                        speechPeak * 0.12f
+                    )
                     if (rms > silenceThreshold) lastVoiceAt = now
                     val silenceMs = now - lastVoiceAt
                     val duration = now - speechStartedAt
@@ -248,9 +255,9 @@ class SherpaOnnxSpeechInput(context: Context) : StreamingSpeechInput {
         private const val TOKENS_FILE_NAME = "tokens.txt"
         private const val MODEL_BYTES = 81_828_675L
         private const val SAMPLE_RATE = 16_000
-        private const val END_SILENCE_MS = 700L
-        private const val MAX_WAIT_SPEECH_MS = 10_000L
-        private const val MAX_UTTERANCE_MS = 8_000L
+        private const val END_SILENCE_MS = 650L
+        private const val MAX_WAIT_SPEECH_MS = 8_000L
+        private const val MAX_UTTERANCE_MS = 6_000L
         private const val MIN_PCM_BYTES = 3200
     }
 }

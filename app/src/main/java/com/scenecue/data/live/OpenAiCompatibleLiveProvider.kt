@@ -110,7 +110,10 @@ class OpenAiCompatibleLiveProvider(
                 )
             }
             try {
-                val analysis = DirectorAdvicePolicy.sanitize(LiveAnalysisParser.parse(content))
+                val analysis = DirectorAdvicePolicy.sanitize(
+                    LiveAnalysisParser.parse(content),
+                    request.context.deviceOrientation
+                )
                 ProviderOutcome.Success(analysis)
             } catch (e: LiveAnalysisParseException) {
                 failure(
@@ -251,6 +254,7 @@ class OpenAiCompatibleLiveProvider(
         }
         appendLine()
         appendLine("Frame: frameId=${context.frameId}, frameTimestampMs=${context.frameTimestampMs}")
+        appendLine("- deviceOrientation: ${context.deviceOrientation ?: "unknown (keep current orientation)"}")
         context.localMetricsSummary?.takeIf { it.isNotBlank() }?.let {
             appendLine("- on-device localMetrics (rough estimate, not a substitute for your visual judgment): $it")
         }
@@ -339,6 +343,7 @@ class OpenAiCompatibleLiveProvider(
             |- directorDecision.instruction MUST be ONE short Simplified Chinese action, <=24 Chinese characters, no lists and no multiple steps (e.g. "稍微向左转动手机" or "焦距拉近一点").
             |- instruction must tell the photographer HOW to move or adjust the camera (e.g. "向后退两步并蹲下", "向左横移一步", "抬高手机", "焦距拉近一点") when a camera adjustment is needed, not merely restate a framing goal such as "把自行车拍全" or "让主体居中". If the frame already matches the shot, KEEP_FRAMING/SHOOT_NOW is fine.
             |- If spatialGuidance is provided, it comes from the on-device 3D spatial planner and is authoritative for camera movement: keep direction/distance/height consistent with it instead of inventing a different movement.
+            |- Respect deviceOrientation as the current capture orientation. Never tell the photographer to rotate the phone upright/portrait ("竖着拿/竖握/竖屏/转正手机") when deviceOrientation is landscape; horizontal subjects such as bicycles, streets and broad landscapes should stay landscape. Do not ask to switch between portrait and landscape unless the user explicitly asks.
             |- Prefer framing/zoom/focal-length and small pan/tilt/left-right/up-down adjustments over walking. Never tell the photographer to use a tripod, go downstairs, change floors, leave a high vantage point, go outside, or walk a long distance unless the user explicitly requested it.
             |- For a high-place/window/large distant landscape, camera movement usually has near-zero payoff: use KEEP_FRAMING or ADJUST_FRAMING and suggest zoom/focal length or small screen-axis adjustments; never use the words 三脚架, 下楼, 换楼层, 走到远处.
             |- Output valid JSON only.

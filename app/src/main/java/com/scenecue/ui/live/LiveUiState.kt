@@ -57,6 +57,7 @@ data class LiveUiState(
     val voiceRecognitionText: String? = null,
     val directorAdvice: String? = null,
     val horizonAdvice: String? = null,
+    val spatialPositionPending: Boolean = false,
     val cameraReady: Boolean = false,
     val audioPermissionGranted: Boolean = false,
     val captureRecording: Boolean = false,

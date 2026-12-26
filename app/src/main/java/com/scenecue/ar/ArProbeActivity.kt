@@ -31,6 +31,8 @@ import androidx.lifecycle.lifecycleScope
 import com.scenecue.SceneCueApp
 import com.scenecue.domain.model.ShotAngle
 import com.scenecue.domain.model.ShotType
+import com.scenecue.domain.model.CameraRequirements
+import com.scenecue.domain.model.FramingSpec
 import com.scenecue.spatial.contract.GuidancePhase
 import com.scenecue.spatial.contract.NormalizedBox
 import com.scenecue.spatial.contract.ShotSpatialGoal
@@ -131,8 +133,17 @@ class ArProbeActivity : ComponentActivity() {
     private val subjectDetector by lazy { MlKitSubjectDetector() }
     private val detectScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val detectInFlight = AtomicBoolean(false)
+    private val spatialObservationInFlight = AtomicBoolean(false)
+    @Volatile
+    private var pendingSpatialObservation: SpatialObservationFrame? = null
     @Volatile
     private var latestSubjects: List<ObservedSubject2D> = emptyList()
+    @Volatile
+    private var spatialTargetSubjectIds: List<String> = emptyList()
+    @Volatile
+    private var spatialTargetNames: List<String> = emptyList()
+    @Volatile
+    private var spatialTargetShotId: String? = null
     private var dumpRecorder: ObservationDumpRecorder? = null
     private var dumpStatus: String = "not started"
     private var session: Session? = null
@@ -159,7 +170,7 @@ class ArProbeActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         decisionMode = intent.getBooleanExtra(EXTRA_DECISION_MODE, false)
-        title = if (decisionMode) "空间决策" else "ARCore 空间探针"
+        title = if (decisionMode) "AR 实景走位" else "ARCore 空间探针"
         if (decisionMode) {
             setupSpatialDecision()
         }
@@ -175,7 +186,7 @@ class ArProbeActivity : ComponentActivity() {
             onObservation = { observation ->
                 dumpRecorder?.enqueue(observation)
                 if (decisionMode) {
-                    spatialEngine.onObservation(observation)
+                    submitSpatialObservation(observation)
                 }
                 if (observation.tracking == TrackingStatus.TRACKING && observation.depth != null) {
                     synchronized(occlusionDecisionLock) {
@@ -203,13 +214,7 @@ class ArProbeActivity : ComponentActivity() {
                 }
             },
             imuProvider = { imuSensor.latest },
-            subjectsProvider = {
-                if (decisionMode && latestSubjects.isEmpty()) {
-                    listOf(defaultCenterSubject())
-                } else {
-                    latestSubjects
-                }
-            },
+            subjectsProvider = { spatialSubjectsForDecision() },
             onError = { message ->
                 runOnUiThread { updateStaticStatus("ARCore 运行错误：$message") }
             }
@@ -274,7 +279,7 @@ class ArProbeActivity : ComponentActivity() {
                 setBackgroundColor(0xDD111111.toInt())
                 textSize = 14f
                 setPadding(dp(14), dp(12), dp(14), dp(12))
-                text = "空间决策：正在建立局部空间模型…\n请缓慢移动手机扫过主体、地面与周边；按返回键退出。"
+                text = "AR 实景走位：正在建立局部空间模型…\n请缓慢移动手机扫过主体、地面与周边；到位后按返回键进入构图。"
             }
             decisionHud = hud
             root.addView(
@@ -297,12 +302,25 @@ class ArProbeActivity : ComponentActivity() {
     private fun setupSpatialDecision() {
         spatialEngine.resetSession(capabilityProbe.probeAvailability())
         lifecycleScope.launch {
+            val requestedProjectId = intent.getStringExtra(EXTRA_PROJECT_ID)
+            val requestedSceneId = intent.getStringExtra(EXTRA_SCENE_ID)
+            val requestedShotId = intent.getStringExtra(EXTRA_SHOT_ID)
+            spatialTargetShotId = requestedShotId
             val project = withContext(Dispatchers.IO) {
-                runCatching { appContainer.projectStore.loadLatestProject() }.getOrNull()
+                runCatching {
+                    requestedProjectId?.let { appContainer.projectStore.load(it) }
+                        ?: appContainer.projectStore.loadLatestProject()
+                }.getOrNull()
             }
-            val shot = project?.scenes?.sortedBy { it.order }
-                ?.flatMap { scene -> scene.shots.sortedBy { it.order } }
-                ?.firstOrNull()
+            val scene = project?.scenes?.firstOrNull { it.id == requestedSceneId }
+                ?: project?.scenes?.sortedBy { it.order }?.firstOrNull()
+            val shot = scene?.shots?.firstOrNull { it.id == requestedShotId }
+                ?: project?.scenes?.sortedBy { it.order }
+                    ?.flatMap { it.shots.sortedBy { shot -> shot.order } }
+                    ?.firstOrNull()
+            spatialTargetSubjectIds = shot?.targetSubjectIds.orEmpty()
+            val subjectsById = project?.subjects?.associateBy { it.id }.orEmpty()
+            spatialTargetNames = spatialTargetSubjectIds.mapNotNull { subjectsById[it]?.name }
             spatialEngine.updateShotGoal(
                 ShotSpatialGoal(
                     projectId = project?.id ?: "ar-probe",
@@ -310,13 +328,32 @@ class ArProbeActivity : ComponentActivity() {
                     shotId = shot?.id ?: "spatial-probe",
                     shotType = shot?.shotType ?: ShotType.MEDIUM,
                     angle = shot?.angle ?: ShotAngle.EYE_LEVEL,
-                    targetSubjectIds = shot?.targetSubjectIds ?: emptyList()
+                    targetSubjectIds = shot?.targetSubjectIds ?: emptyList(),
+                    framing = shot?.framing ?: FramingSpec(),
+                    camera = shot?.camera ?: CameraRequirements()
                 )
             )
         }
         lifecycleScope.launch {
             spatialEngine.guidanceState.collect { guidance ->
                 if (decisionMode) updateDecisionHud(formatSpatialGuidance(guidance))
+            }
+        }
+    }
+
+    private fun submitSpatialObservation(observation: SpatialObservationFrame) {
+        pendingSpatialObservation = observation
+        if (!spatialObservationInFlight.compareAndSet(false, true)) return
+        detectScope.launch {
+            try {
+                while (true) {
+                    val next = pendingSpatialObservation ?: break
+                    pendingSpatialObservation = null
+                    spatialEngine.onObservation(next)
+                }
+            } finally {
+                spatialObservationInFlight.set(false)
+                pendingSpatialObservation?.let(::submitSpatialObservation)
             }
         }
     }
@@ -329,16 +366,68 @@ class ArProbeActivity : ComponentActivity() {
         isUserSelected = true
     )
 
+    private fun spatialSubjectsForDecision(): List<ObservedSubject2D> {
+        if (!decisionMode) return emptyList()
+        val director = appContainer.directorEngine.state.value
+        val analysis = director.liveAnalysis
+        val contextMatchesShot = spatialTargetShotId == null ||
+            director.liveResultContext?.shotId == spatialTargetShotId
+        if (analysis != null && contextMatchesShot && analysis.subjects.isNotEmpty()) {
+            val requested = spatialTargetSubjectIds
+            val matched = analysis.subjects.filter { subject ->
+                (subject.planSubjectId != null && subject.planSubjectId in requested) ||
+                    spatialTargetNames.any { name ->
+                        name.isNotBlank() &&
+                            (subject.label.contains(name, ignoreCase = true) ||
+                                name.contains(subject.label, ignoreCase = true))
+                    }
+            }
+            val mappedMatches = matched.mapNotNull { subject ->
+                val box = subject.approximateBox ?: return@mapNotNull null
+                val targetIndex = subject.planSubjectId?.let(requested::indexOf)?.takeIf { it >= 0 }
+                    ?: spatialTargetNames.indexOfFirst { name ->
+                        name.isNotBlank() &&
+                            (subject.label.contains(name, ignoreCase = true) ||
+                                name.contains(subject.label, ignoreCase = true))
+                    }.takeIf { it >= 0 }
+                val linkedTargetId = targetIndex?.let { requested.getOrNull(it) }
+                ObservedSubject2D(
+                    subjectId = linkedTargetId ?: subject.planSubjectId ?: "vlm-${subject.label}",
+                    label = subject.label,
+                    box = NormalizedBox(box.left, box.top, box.right, box.bottom),
+                    confidence = subject.confidence ?: 0.55f,
+                    isUserSelected = true
+                )
+            }
+            if (mappedMatches.isNotEmpty()) return mappedMatches
+            if (latestSubjects.isEmpty()) {
+                val mappedSemantic = analysis.subjects.mapNotNull { subject ->
+                    val box = subject.approximateBox ?: return@mapNotNull null
+                    ObservedSubject2D(
+                        subjectId = subject.planSubjectId ?: "vlm-${subject.label}",
+                        label = subject.label,
+                        box = NormalizedBox(box.left, box.top, box.right, box.bottom),
+                        confidence = subject.confidence ?: 0.55f,
+                        isUserSelected = false
+                    )
+                }
+                if (mappedSemantic.isNotEmpty()) return mappedSemantic
+            }
+        }
+        if (latestSubjects.isNotEmpty()) return latestSubjects
+        return listOf(defaultCenterSubject())
+    }
+
     private fun formatSpatialGuidance(guidance: SpatialGuidanceState): String {
         val head = when (guidance.phase) {
             GuidancePhase.NAVIGATING -> guidance.navigation?.primaryActionText
                 ?.takeIf { it.isNotBlank() }
                 ?.let { "空间建议：$it" }
-                ?: "空间决策：正在计算推荐机位…"
-            GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE -> "已到达推荐机位，进入 2D 精细构图"
+                ?: "AR 实景走位：正在计算推荐机位…"
+            GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE -> "已到达推荐机位，按返回键进入 2D 精细构图"
             GuidancePhase.SEARCHING_CANDIDATE, GuidancePhase.NEEDS_MORE_OBSERVATION ->
-                "空间决策：正在建立局部空间模型…\n请缓慢移动手机扫过主体、地面与周边"
-            GuidancePhase.NO_VALID_CANDIDATE -> "空间决策：未找到安全候选机位，切回 2D 构图"
+                "AR 实景走位：正在建立局部空间模型…\n请缓慢移动手机扫过主体、地面与周边"
+            GuidancePhase.NO_VALID_CANDIDATE -> "AR 实景走位：未找到安全候选机位，切回 2D 构图"
             GuidancePhase.DEGRADED_TRACKING_LOST ->
                 "空间跟踪丢失：${guidance.degradeReason ?: "请保持手机稳定"}"
             GuidancePhase.INACTIVE -> guidance.degradeReason ?: "空间决策未启用"
@@ -369,7 +458,7 @@ class ArProbeActivity : ComponentActivity() {
             appendLine(head)
             if (!candidate.isNullOrBlank()) appendLine(candidate)
             if (!nav.isNullOrBlank()) appendLine(nav)
-            append("按返回键退出空间决策")
+            append("到位后按返回键进入 2D 构图")
         }
     }
 
@@ -1151,6 +1240,9 @@ class ArProbeActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_DECISION_MODE = "decision_mode"
+        const val EXTRA_PROJECT_ID = "spatial_project_id"
+        const val EXTRA_SCENE_ID = "spatial_scene_id"
+        const val EXTRA_SHOT_ID = "spatial_shot_id"
         private const val TAG = "SceneCueArProbe"
         private const val OCCLUSION_MAX_FRAMES = 8
         private const val OCCLUSION_AUTO_MIN_FRAMES = 5

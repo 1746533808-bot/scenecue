@@ -33,6 +33,7 @@ import com.scenecue.spatial.contract.SpatialSessionState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -208,6 +209,8 @@ class StrategyEnginesTest {
         assertNotNull(SpatialQualityGate().evaluate(healthy.copy(depthToRgbAligned = false)).reason)
         assertNotNull(SpatialQualityGate().evaluate(healthy.copy(timestampsAligned = false)).reason)
         assertTrue(SpatialQualityGate().evaluate(healthy).confidence > 0.7f)
+        // Sparse outdoor ARCore depth can still be useful; 10% valid pixels must not trip the gate.
+        assertNull(SpatialQualityGate().evaluate(healthy.copy(depthValidRatio = 0.10f)).reason)
     }
 
     @Test

@@ -20,7 +20,8 @@ data class DialogueRequest(
     val localMetricsSummary: String?,
     val history: List<DialogueTurn>,
     val userText: String,
-    val currentDirectorStep: String? = null
+    val currentDirectorStep: String? = null,
+    val deviceOrientation: String? = null
 )
 
 sealed interface DialogueOutcome {

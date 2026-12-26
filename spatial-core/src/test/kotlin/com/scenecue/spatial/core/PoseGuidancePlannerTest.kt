@@ -68,6 +68,22 @@ class PoseGuidancePlannerTest {
     }
 
     @Test
+    fun movementGuidanceCombinesHorizontalMoveWithHeightCorrection() {
+        val current = PoseWC.lookAt(Vec3.ZERO, Vec3(0f, 0f, 4f))
+        val target = current.copy(translation = Vec3(0f, -0.55f, -1.0f))
+        val result = PoseGuidancePlanner.plan(current, target)
+        assertTrue(result.primaryActionText.contains("向后退"))
+        assertTrue(result.primaryActionText.contains("蹲下"))
+
+        val slightCrouch = PoseGuidancePlanner.plan(
+            current,
+            current.copy(translation = Vec3(0f, -0.25f, -0.8f))
+        )
+        assertTrue(slightCrouch.primaryActionText.contains("向后退"))
+        assertTrue(slightCrouch.primaryActionText.contains("蹲下"))
+    }
+
+    @Test
     fun yawAndPitchSignsMatchActionTextConvention() {
         val current = PoseWC.lookAt(Vec3.ZERO, Vec3(0f, 0f, 4f))
         // Target faces camera-right (-X): positive yaw delta must mean "turn right".

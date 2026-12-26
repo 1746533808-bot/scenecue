@@ -54,7 +54,7 @@ class SpatialAndBeatEngineTest {
                 DetectedPlane(
                     planeId = "floor-1",
                     orientation = PlaneOrientation.HORIZONTAL_UPWARD,
-                    centerPose = Pose(0f, 0f, -2f, 0f, 0f, 0f, 1f),
+                    centerPose = Pose(0f, 0f, 0f, 0f, 0f, 0f, 1f),
                     extentX = 4f,
                     extentZ = 4f
                 )
@@ -85,7 +85,7 @@ class SpatialAndBeatEngineTest {
     }
 
     @Test
-    fun localSpatialEngineBackProjectsSubjectGeneratesCandidatesAndNavigates() {
+    fun localSpatialEngineBackProjectsSubjectGeneratesCandidatesAndAcceptsRealViewEarly() {
         val engine = LocalSpatialEngine()
         engine.resetSession(
             SpatialCapabilities(
@@ -111,7 +111,10 @@ class SpatialAndBeatEngineTest {
         engine.onObservation(healthyObservation(1L, camPose, depthMmValue = 3000))
 
         val state = engine.guidanceState.value
-        assertEquals(GuidancePhase.NAVIGATING, state.phase)
+        assertTrue(
+            state.phase == GuidancePhase.NAVIGATING ||
+                state.phase == GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE
+        )
         assertNotNull(state.activeCandidate)
         assertNotNull(state.navigation)
         assertTrue(state.alternatives.isNotEmpty())
@@ -130,6 +133,86 @@ class SpatialAndBeatEngineTest {
         // Rejecting active candidate advances to another candidate
         engine.rejectActiveCandidate()
         assertTrue(engine.guidanceState.value.activeCandidate?.candidateId != altId)
+    }
+
+    @Test
+    fun cameraAngleControlsPreferredCandidateHeight() {
+        fun goal(angle: ShotAngle) = ShotSpatialGoal(
+            projectId = "p1",
+            planVersion = 1,
+            shotId = "sh-angle",
+            shotType = ShotType.CLOSE_UP,
+            angle = angle,
+            targetSubjectIds = listOf("person-1")
+        )
+        val floorY = 0f
+        val currentY = 1.45f
+        assertEquals(
+            0.95f,
+            LocalSpatialEngine.desiredCameraHeightFor(goal(ShotAngle.LOW_ANGLE), floorY, currentY)!!
+        )
+        assertEquals(
+            1.85f,
+            LocalSpatialEngine.desiredCameraHeightFor(goal(ShotAngle.HIGH_ANGLE), floorY, currentY)!!
+        )
+        assertEquals(
+            2.10f,
+            LocalSpatialEngine.desiredCameraHeightFor(goal(ShotAngle.OVERHEAD), floorY, currentY)!!
+        )
+        assertEquals(
+            currentY,
+            LocalSpatialEngine.desiredCameraHeightFor(goal(ShotAngle.EYE_LEVEL), floorY, currentY)!!
+        )
+        val preferred = goal(ShotAngle.LOW_ANGLE).copy(
+            camera = com.scenecue.domain.model.CameraRequirements(preferredCameraHeightM = 1.20f)
+        )
+        assertEquals(
+            1.20f,
+            LocalSpatialEngine.desiredCameraHeightFor(preferred, floorY, currentY)!!
+        )
+    }
+
+    @Test
+    fun twoSubjectShotUsesToricCandidatesOrKeepsSafeCurrentBaseline() {
+        val engine = readyEngine()
+        engine.updateShotGoal(
+            ShotSpatialGoal(
+                projectId = "p1",
+                planVersion = 2,
+                shotId = "two-shot",
+                shotType = ShotType.TWO_SHOT,
+                angle = ShotAngle.EYE_LEVEL,
+                targetSubjectIds = listOf("left-person", "right-person")
+            )
+        )
+        val cam = Pose(0f, 1.45f, 0f, 0f, 0f, 0f, 1f)
+        val base = healthyObservation(1L, cam, depthMmValue = 3000)
+        val subjects = listOf(
+            ObservedSubject2D(
+                subjectId = "left-person",
+                label = "left",
+                box = NormalizedBox(0.10f, 0.25f, 0.35f, 0.75f),
+                confidence = 0.9f,
+                isUserSelected = true
+            ),
+            ObservedSubject2D(
+                subjectId = "right-person",
+                label = "right",
+                box = NormalizedBox(0.65f, 0.25f, 0.90f, 0.75f),
+                confidence = 0.9f,
+                isUserSelected = true
+            )
+        )
+
+        engine.onObservation(recreate(base, subjects = subjects))
+
+        val state = engine.guidanceState.value
+        assertNotNull(state.activeCandidate)
+        assertTrue(state.navigation != null)
+        assertTrue(
+            state.activeCandidate!!.candidateId.contains("toric") ||
+                state.activeCandidate!!.candidateId.contains("current")
+        )
     }
 
     private fun recreate(
@@ -197,6 +280,44 @@ class SpatialAndBeatEngineTest {
         )
         assertEquals(GuidancePhase.DEGRADED_TRACKING_LOST, unalignedEngine.guidanceState.value.phase)
         assertNull(unalignedEngine.guidanceState.value.navigation)
+    }
+
+    @Test
+    fun localSpatialEngineIgnoresUnreliableConfidenceChannelButKeepsValidDepth() {
+        val engine = readyEngine()
+        val camPose = Pose(0f, 1.45f, 0f, 0f, 0f, 0f, 1f)
+        val base = healthyObservation(1L, camPose, depthMmValue = 3000)
+        val baseDepth = base.depth!!
+        val lowConfidence = DepthBuffer(
+            baseDepth.width,
+            baseDepth.height,
+            baseDepth.copyDepthMm(),
+            ByteArray(baseDepth.depthCount) { 5 })
+        val frame = SpatialObservationFrame(
+            frameId = base.frameId,
+            timestampNs = base.timestampNs,
+            tracking = base.tracking,
+            cameraPose = base.cameraPose,
+            intrinsics = base.intrinsics,
+            depth = lowConfidence,
+            planes = base.planes,
+            subjects2D = base.subjects2D,
+            sessionState = base.sessionState,
+            quality = base.quality!!.copy(
+                depthValidRatio = 0.99f,
+                depthConfidenceMean = 0.025f,
+                depthConfidenceHighRatio = 0f
+            )
+        )
+
+        engine.onObservation(frame)
+
+        val state = engine.guidanceState.value
+        assertTrue(
+            state.phase == GuidancePhase.NAVIGATING ||
+                state.phase == GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE
+        )
+        assertNotNull(state.activeCandidate)
     }
 
     @Test

@@ -85,7 +85,7 @@ class CameraXController(private val context: Context) {
     private var baseFocal35mm: Int? = null
     private var frameCounter = 0L
     private var lastEmitMs = 0L
-    private val frameIntervalMs = 300L
+    private val frameIntervalMs = 500L
     private var currentRotation: Int = Surface.ROTATION_0
     private var sessionStartElapsedMs: Long = 0L
 

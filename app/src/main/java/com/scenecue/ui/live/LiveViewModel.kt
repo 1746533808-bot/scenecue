@@ -29,6 +29,7 @@ import com.scenecue.domain.live.DirectorAction
 import com.scenecue.domain.live.DirectorAdvicePolicy
 import com.scenecue.domain.live.DirectorStepPolicy
 import com.scenecue.domain.live.GoalMatchStatus
+import com.scenecue.domain.live.LiveAnalysis
 import com.scenecue.domain.live.LiveAnalysisCoordinator
 import com.scenecue.domain.live.LiveAnalysisGate
 import com.scenecue.domain.live.LiveFrame
@@ -90,6 +91,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -148,7 +150,14 @@ class LiveViewModel(
     private val directorStepPolicy = DirectorStepPolicy()
     private var trackedDirectorShotId: String? = null
     private var lastLoggedAdviceSignature: String? = null
-    private var confirmedAnalysisFrameId: Long? = null
+    private var lastLoggedSpatialSignature: String? = null
+    private var suppressedAnalysis: LiveAnalysis? = null
+    private var spatialPositionConfirmed: Boolean = false
+    private var userPreferredOrientation: String? = null
+    private var currentDisplayRotation: Int = Surface.ROTATION_0
+    private val horizonReminderTracker = DirectorAdvicePolicy.HorizonReminderTracker()
+    private var voiceListenStartedAtMs: Long = 0L
+    private var dialogueStartedAtMs: Long = 0L
 
     private val initialSettings = settingsStore.load()
     private val _ui = MutableStateFlow(
@@ -207,6 +216,62 @@ class LiveViewModel(
         viewModelScope.launch {
             container.spatialEngine.guidanceState.collect { guidance ->
                 _ui.update { it.copy(spatialGuidance = guidance) }
+                val active = guidance.activeCandidate
+                val navigation = guidance.navigation
+                val signature = listOf(
+                    guidance.mapVersion,
+                    guidance.phase.name,
+                    active?.candidateId,
+                    navigation?.primaryActionText,
+                    guidance.degradeReason
+                ).joinToString("|")
+                if (signature != lastLoggedSpatialSignature) {
+                    lastLoggedSpatialSignature = signature
+                    container.sessionLogger.log(
+                        "spatial_guidance",
+                        mapOf(
+                            "mapVersion" to guidance.mapVersion,
+                            "phase" to guidance.phase.name,
+                            "tracking" to guidance.tracking.name,
+                            "candidateId" to active?.candidateId,
+                            "candidateScore" to active?.score,
+                            "visibility" to active?.visibility,
+                            "framingScore" to active?.framingScore,
+                            "movementCost" to active?.movementCost,
+                            "unknownRatio" to active?.unknownRatio,
+                            "action" to navigation?.primaryActionText,
+                            "forwardMeters" to navigation?.forwardMeters,
+                            "rightMeters" to navigation?.rightMeters,
+                            "upMeters" to navigation?.upMeters,
+                            "yawDeltaDeg" to navigation?.yawDeltaDeg,
+                            "waypointCount" to navigation?.waypointsWorld?.size,
+                            "waypoints" to navigation?.waypointsWorld?.map {
+                                listOf(it.tx, it.ty, it.tz)
+                            },
+                            "degradeReason" to guidance.degradeReason
+                        )
+                    )
+                }
+                if (!spatialPositionConfirmed &&
+                    (guidance.phase == GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE ||
+                        guidance.phase == GuidancePhase.NO_VALID_CANDIDATE)
+                ) {
+                    spatialPositionConfirmed = true
+                    _ui.update { it.copy(spatialPositionPending = false) }
+                    container.sessionLogger.log(
+                        if (guidance.phase == GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE) {
+                            "spatial_position_arrived"
+                        } else {
+                            "spatial_fallback_2d"
+                        },
+                        mapOf(
+                            "mapVersion" to guidance.mapVersion,
+                            "phase" to guidance.phase.name,
+                            "reason" to guidance.degradeReason
+                        )
+                    )
+                    maybeProactiveAdvice(engine.state.value)
+                }
                 applySpatialGuidanceToDirector(guidance)
             }
         }
@@ -400,6 +465,9 @@ class LiveViewModel(
                 beatJob?.cancel()
                 beatJob = null
                 beatSyncDirector.reset()
+                spatialPositionConfirmed = false
+                suppressedAnalysis = null
+                directorStepPolicy.reset()
                 analysisGate.reset()
                 lastAcceptedFingerprint = null
                 _ui.update {
@@ -659,7 +727,33 @@ class LiveViewModel(
     }
 
     fun updateCameraRotation(rotation: Int) {
+        currentDisplayRotation = rotation
+        runCatching { imuSensor.setDisplayRotation(rotation) }
         container.cameraController.updateTargetRotation(rotation)
+    }
+
+    private fun currentOrientation(): String {
+        userPreferredOrientation?.let { return it }
+        if (currentDisplayRotation == Surface.ROTATION_90 ||
+            currentDisplayRotation == Surface.ROTATION_270
+        ) {
+            return "landscape"
+        }
+        val physical = imuSensor.latest?.physicalOrientation
+            ?: _ui.value.imuAttitude?.physicalOrientation
+        return physical ?: "portrait"
+    }
+
+    private fun updateOrientationPreference(text: String) {
+        val normalized = text.trim().lowercase(Locale.ROOT)
+        val wantsLandscape = listOf("横屏", "横着拍", "横着拿", "横向拍").any { normalized.contains(it) } &&
+            !listOf("不要横", "别横", "不想横").any { normalized.contains(it) }
+        val wantsPortrait = listOf("竖屏", "竖着拍", "竖着拿").any { normalized.contains(it) } &&
+            !listOf("不要竖", "别竖", "不想竖").any { normalized.contains(it) }
+        when {
+            wantsLandscape -> userPreferredOrientation = "landscape"
+            wantsPortrait -> userPreferredOrientation = "portrait"
+        }
     }
 
     fun detachCamera() {
@@ -995,6 +1089,10 @@ class LiveViewModel(
             cancelDialogueWork()
             container.voiceOutput.stop()
         }
+        analysisGate.reset()
+        coordinator?.onContextChanged()
+        dialogueStartedAtMs = System.currentTimeMillis()
+        container.sessionLogger.log("dialogue_request", mapOf("channel" to "TEXT", "text" to text))
         _ui.update {
             it.copy(
                 interaction = InputInteractionReducer.reduce(
@@ -1016,7 +1114,19 @@ class LiveViewModel(
                 ) {
                     return@launch
                 }
-                appendDialogueTurn(DialogueRole.DIRECTOR, result.reply)
+                container.sessionLogger.log(
+                    "dialogue_latency",
+                    mapOf(
+                        "channel" to "TEXT",
+                        "elapsedMs" to (System.currentTimeMillis() - dialogueStartedAtMs),
+                        "error" to result.error
+                    )
+                )
+                val safeReply = DirectorAdvicePolicy.sanitizeDialogueReply(
+                    result.reply,
+                    currentOrientation()
+                )
+                appendDialogueTurn(DialogueRole.DIRECTOR, safeReply)
                 _ui.update { it.copy(dialogueSending = false, dialogueError = result.error) }
                 finishResponse()
             } catch (e: CancellationException) {
@@ -1065,6 +1175,8 @@ class LiveViewModel(
         stopVoiceJob()
         cancelDialogueWork()
         container.voiceOutput.stop()
+        voiceListenStartedAtMs = System.currentTimeMillis()
+        container.sessionLogger.log("asr_listen_start", mapOf("elapsedMs" to 0L))
         _ui.update {
             it.copy(
                 interaction = InputInteractionReducer.reduce(
@@ -1093,6 +1205,10 @@ class LiveViewModel(
                         }
                     },
                     onRecordingEnd = {
+                        container.sessionLogger.log(
+                            "asr_recording_end",
+                            mapOf("elapsedMs" to (System.currentTimeMillis() - voiceListenStartedAtMs))
+                        )
                         _ui.update { current ->
                             if (current.interaction.channel == InputChannel.VOICE &&
                                 current.interaction.state == InputInteractionState.VOICE_LISTENING
@@ -1150,11 +1266,21 @@ class LiveViewModel(
 
     private suspend fun handleVoiceRecognized(rawText: String) {
         val utterance = rawText.trim()
-        container.sessionLogger.log("asr_success", mapOf("text" to utterance))
+        container.sessionLogger.log(
+            "asr_success",
+            mapOf(
+                "text" to utterance,
+                "elapsedMs" to (System.currentTimeMillis() - voiceListenStartedAtMs)
+            )
+        )
         if (utterance.isEmpty()) {
             handleVoiceFailure("EMPTY_RESULT", "识别结果为空")
             return
         }
+        analysisGate.reset()
+        coordinator?.onContextChanged()
+        dialogueStartedAtMs = System.currentTimeMillis()
+        container.sessionLogger.log("dialogue_request", mapOf("channel" to "VOICE", "text" to utterance))
         _ui.update {
             var interaction = it.interaction
             interaction = InputInteractionReducer.reduce(
@@ -1182,9 +1308,21 @@ class LiveViewModel(
             ) {
                 return
             }
-            appendDialogueTurn(DialogueRole.DIRECTOR, result.reply)
+            container.sessionLogger.log(
+                "dialogue_latency",
+                mapOf(
+                    "channel" to "VOICE",
+                    "elapsedMs" to (System.currentTimeMillis() - dialogueStartedAtMs),
+                    "error" to result.error
+                )
+            )
+            val safeReply = DirectorAdvicePolicy.sanitizeDialogueReply(
+                result.reply,
+                currentOrientation()
+            )
+            appendDialogueTurn(DialogueRole.DIRECTOR, safeReply)
             _ui.update { it.copy(dialogueSending = false, dialogueError = result.error) }
-            speakReply(result.reply)
+            speakReply(safeReply)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1207,7 +1345,11 @@ class LiveViewModel(
     private fun handleVoiceFailure(code: String, message: String) {
         container.sessionLogger.log(
             "asr_failure",
-            mapOf("code" to code, "message" to message)
+            mapOf(
+                "code" to code,
+                "message" to message,
+                "elapsedMs" to (System.currentTimeMillis() - voiceListenStartedAtMs)
+            )
         )
         _ui.update {
             var interaction = it.interaction
@@ -1231,7 +1373,7 @@ class LiveViewModel(
             "没有检测到说话声，请点击“开始说话”重试"
         code == "PERMISSION" -> "没有麦克风权限，请在系统设置中允许录音"
         code == "NETWORK" || code == "EXCEPTION" ->
-            "本地 ASR 服务不可达，请确认电脑服务已启动并执行 adb reverse tcp:8010 tcp:8010"
+            "语音识别异常：$message"
         code == "MODEL_INIT" -> "本地语音模型加载失败：$message"
         code == "DECODE" || code == "STREAM_INIT" -> "本地语音识别失败：$message"
         code == "UNAVAILABLE" -> "语音识别不可用，请使用键盘输入"
@@ -1301,37 +1443,129 @@ class LiveViewModel(
     }
 
     private fun confirmCurrentStepInternal(announce: Boolean) {
-        confirmedAnalysisFrameId = engine.state.value.liveResultContext?.frameId
+        val spatialStage = !spatialPositionConfirmed
+        container.sessionLogger.log(
+            if (spatialStage) "confirm_step_rejected_spatial" else "confirm_step",
+            mapOf(
+                "spatialStage" to spatialStage,
+                "currentAdvice" to _ui.value.directorAdvice
+            )
+        )
+        if (spatialStage) {
+            if (announce) {
+                _ui.update {
+                    it.copy(
+                        statusMessage = "还在 AR 实景走位阶段，请按建议走位；算法确认到位后自动进入构图",
+                        directorAdvice = "先完成 AR 实景走位，再回来构图",
+                        spatialPositionPending = true
+                    )
+                }
+            } else {
+                _ui.update {
+                    it.copy(
+                        directorAdvice = "先完成 AR 实景走位，再回来构图",
+                        spatialPositionPending = true
+                    )
+                }
+            }
+            return
+        }
+        suppressedAnalysis = engine.state.value.liveAnalysis
         directorStepPolicy.completeCurrent()
         lastSpokenAtMs = 0L
         _ui.update {
             it.copy(
-                directorAdvice = null,
-                statusMessage = if (announce) "已确认当前步骤，正在生成下一步建议" else it.statusMessage
+                statusMessage = when {
+                    announce && spatialStage -> "已确认走位，开始构图"
+                    announce -> "已确认，正在重新分析下一步…"
+                    else -> it.statusMessage
+                }
             )
         }
         maybeProactiveAdvice(engine.state.value)
+        requestImmediateAnalysis()
+    }
+
+    private fun requestImmediateAnalysis() {
+        val project = _ui.value.project ?: return
+        val frame = _ui.value.previewFrame ?: frameCache.values.lastOrNull() ?: return
+        val metrics = _ui.value.localMetrics
+        analysisGate.reset()
+        coordinator?.onContextChanged()
+        val context = buildLiveContext(project, engine.state.value, frame, metrics) ?: return
+        coordinator?.submit(frame, context)
     }
 
     private fun maybeProactiveAdvice(director: DirectorState) {
         if (director.shotId != trackedDirectorShotId) {
             trackedDirectorShotId = director.shotId
             directorStepPolicy.reset()
-            confirmedAnalysisFrameId = null
+            suppressedAnalysis = null
+            spatialPositionConfirmed = false
+            horizonReminderTracker.reset()
             lastSpokenAdvice = null
             lastSpokenAtMs = 0L
         }
         val analysis = director.liveAnalysis
         val analysisFrameId = director.liveResultContext?.frameId
-        if (confirmedAnalysisFrameId != null && analysisFrameId != confirmedAnalysisFrameId) {
-            confirmedAnalysisFrameId = null
+        if (suppressedAnalysis != null && analysis != null && analysis !== suppressedAnalysis) {
+            suppressedAnalysis = null
         }
-        val suppressConfirmed = analysis != null &&
-            confirmedAnalysisFrameId != null &&
-            analysisFrameId == confirmedAnalysisFrameId
-        val stepAdvice = if (suppressConfirmed) null else directorStepPolicy.onAnalysis(analysis)
-        val horizon = DirectorAdvicePolicy.horizonCorrection(imuSensor.latest ?: _ui.value.imuAttitude)
-        _ui.update { it.copy(directorAdvice = stepAdvice, horizonAdvice = horizon) }
+        val suppressConfirmed = analysis != null && analysis === suppressedAnalysis
+        val imuForAdvice = imuSensor.latest ?: _ui.value.imuAttitude
+        if (_ui.value.project != null && director.shotId != null &&
+            !spatialPositionConfirmed && !suppressConfirmed
+        ) {
+            val spatialAdvice = "先完成 AR 实景走位，再回来构图"
+            _ui.update {
+                it.copy(
+                    directorAdvice = spatialAdvice,
+                    horizonAdvice = null,
+                    spatialPositionPending = true
+                )
+            }
+            horizonReminderTracker.reset()
+            val signature = "spatial-gate|${director.shotId}|${currentOrientation()}"
+            if (signature != lastLoggedAdviceSignature) {
+                lastLoggedAdviceSignature = signature
+                container.sessionLogger.log(
+                    "advice",
+                    mapOf(
+                        "shotId" to director.shotId,
+                        "liveStatus" to director.liveStatus.name,
+                        "rawInstruction" to analysis?.directorDecision?.instruction,
+                        "directorAdvice" to spatialAdvice,
+                        "deviceOrientation" to currentOrientation(),
+                        "physicalOrientation" to imuForAdvice?.physicalOrientation,
+                        "displayRotation" to currentDisplayRotation
+                    )
+                )
+            }
+            return
+        }
+        val stepAdvice = if (suppressConfirmed) {
+            "已确认，正在重新分析下一步…"
+        } else {
+            directorStepPolicy.onAnalysis(analysis)
+        }
+        val readyForShooting = !suppressConfirmed && analysis != null && (
+            analysis.directorDecision.action == DirectorAction.KEEP_FRAMING ||
+                analysis.directorDecision.action == DirectorAction.SHOOT_NOW ||
+                analysis.shotGoalMatch.status == GoalMatchStatus.MATCH
+            )
+        val horizon = if (readyForShooting) {
+            horizonReminderTracker.update(imuForAdvice)
+        } else {
+            horizonReminderTracker.reset()
+            null
+        }
+        _ui.update {
+            it.copy(
+                directorAdvice = stepAdvice,
+                horizonAdvice = horizon,
+                spatialPositionPending = false
+            )
+        }
         val signature = listOf(
             director.shotId,
             director.liveStatus.name,
@@ -1339,7 +1573,8 @@ class LiveViewModel(
             analysis?.directorDecision?.instruction,
             analysis?.directorDecision?.stepCompleted,
             stepAdvice,
-            horizon
+            horizon,
+            suppressConfirmed
         ).joinToString("|")
         if (signature != lastLoggedAdviceSignature) {
             lastLoggedAdviceSignature = signature
@@ -1356,10 +1591,17 @@ class LiveViewModel(
                     "stepCompleted" to analysis?.directorDecision?.stepCompleted,
                     "directorAdvice" to stepAdvice,
                     "horizonAdvice" to horizon,
-                    "confirmedFrameId" to confirmedAnalysisFrameId
+                    "suppressConfirmed" to suppressConfirmed,
+                    "deviceOrientation" to currentOrientation(),
+                    "physicalOrientation" to imuForAdvice?.physicalOrientation,
+                    "displayRotation" to currentDisplayRotation,
+                    "imuRollDeg" to imuForAdvice?.rollDeg,
+                    "imuPitchDeg" to imuForAdvice?.pitchDeg,
+                    "imuScreenRollDeg" to imuForAdvice?.screenRollDeg
                 )
             )
         }
+        if (suppressConfirmed) return
 
         if (!director.directorModeEnabled) return
         if (director.liveStatus != LiveStatus.READY) return
@@ -1406,11 +1648,37 @@ class LiveViewModel(
     ): DialogueReply {
         val current = _ui.value
         val intent = DialogueIntentRouter.route(text)
+        updateOrientationPreference(text)
         if (intent == DialogueIntent.CONFIRM_READY) {
+            val wasSpatialStage = !spatialPositionConfirmed
             confirmCurrentStepInternal(announce = false)
-            return DialogueReply("收到，已确认，准备下一步。")
+            return DialogueReply(
+                if (wasSpatialStage) {
+                    "还没有到位，先按空间建议继续走位，算法确认到位后再构图。"
+                } else {
+                    "收到，已确认，准备下一步。"
+                }
+            )
         }
         val project = current.project ?: return createPlanFromDialogue(text)
+        if (intent == DialogueIntent.UNKNOWN && isNextStepQuery(text)) {
+            if (!spatialPositionConfirmed) {
+                return DialogueReply("先完成 AR 实景走位，再回来构图。")
+            }
+            if (suppressedAnalysis != null) {
+                return DialogueReply("正在根据最新画面判断下一步，请稍等。")
+            }
+            val step = _ui.value.directorAdvice?.takeIf { it.isNotBlank() }
+            if (step != null) {
+                return DialogueReply("当前先${step}，完成后告诉我继续。")
+            }
+            val latestStep = engine.state.value.liveAnalysis?.let {
+                DirectorAdvicePolicy.speechText(it.directorDecision.instruction)
+            }?.takeIf { it.isNotBlank() }
+            if (latestStep != null) {
+                return DialogueReply("当前先${latestStep}，完成后告诉我继续。")
+            }
+        }
         val settings = settingsStore.load()
         _ui.update { it.copy(dialogueProviderIsMock = settings.isMockEffective) }
         return when (intent) {
@@ -1438,7 +1706,8 @@ class LiveViewModel(
                     localMetricsSummary = _ui.value.localMetrics?.toSummary(),
                     history = historySnapshot,
                     userText = text,
-                    currentDirectorStep = _ui.value.directorAdvice
+                    currentDirectorStep = if (spatialPositionConfirmed) _ui.value.directorAdvice else null,
+                    deviceOrientation = currentOrientation()
                 )
                 val provider = container.createDialogueProvider(settings)
                 when (val outcome = provider.reply(request)) {
@@ -1450,6 +1719,21 @@ class LiveViewModel(
                 }
             }
         }
+    }
+
+    private fun isNextStepQuery(text: String): Boolean {
+        val normalized = text.trim().lowercase(Locale.ROOT)
+            .replace(" ", "")
+            .replace("?", "")
+            .replace(",", "")
+            .replace("?", "")
+            .replace("?", "")
+            .replace("?", "")
+        if (normalized.isEmpty()) return false
+        return listOf(
+            "下一步", "接下来", "然后呢", "然后怎么", "怎么做", "怎么拍",
+            "怎么办", "如何拍", "该怎么拍", "该怎么调"
+        ).any { normalized.contains(it) } && !normalized.contains("为什么")
     }
 
     private suspend fun createPlanFromDialogue(text: String): DialogueReply {
@@ -1472,6 +1756,9 @@ class LiveViewModel(
         val settings = settingsStore.load()
         val timeline = RoughCutPlanner.buildTimeline(project, emptyList())
         val gaps = RoughCutPlanner.analyzeStoryGaps(project, timeline)
+        spatialPositionConfirmed = false
+        suppressedAnalysis = null
+        directorStepPolicy.reset()
         analysisGate.reset()
         lastAcceptedFingerprint = null
         _ui.update { current ->
@@ -1630,6 +1917,10 @@ class LiveViewModel(
                 ).frames()
             }
             flow.collect { frame ->
+                if (_ui.value.dialogueSending) {
+                    rememberFrame(frame)
+                    return@collect
+                }
                 val metrics = withContext(Dispatchers.Default) {
                     metricsExtractor.extract(frame.jpeg)
                 }
@@ -2285,7 +2576,8 @@ class LiveViewModel(
             acceptanceNotes = shot.acceptanceNotes,
             localMetricsSummary = metrics?.toSummary(),
             lockedStepInstruction = _ui.value.directorAdvice,
-            spatialGuidanceSummary = spatialSummary
+            spatialGuidanceSummary = spatialSummary,
+            deviceOrientation = currentOrientation()
         )
     }
 
