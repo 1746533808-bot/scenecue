@@ -13,6 +13,8 @@ import com.scenecue.data.live.PrefsLiveSettingsStore
 import com.scenecue.data.local.JsonProjectStore
 import com.scenecue.data.local.ProjectStore
 import com.scenecue.data.plan.SceneCuePlanService
+import com.scenecue.data.spatial.PairwisePreviewReranker
+import com.scenecue.data.spatial.SpatialPreviewReranker
 import com.scenecue.domain.dialogue.DialogueProvider
 import com.scenecue.domain.engine.DirectorEngine
 import com.scenecue.domain.live.LiveAnalysisCoordinator
@@ -91,6 +93,10 @@ class AppContainer(context: Context) {
     val projectExporter: ProjectExporter = ProjectExporter(appContext)
     val roughCutAssembler: RoughCutAssembler = RoughCutAssembler(appContext)
     val galleryImporter: GalleryTakeImporter = GalleryTakeImporter(appContext)
+    val previewReranker: SpatialPreviewReranker = PairwisePreviewReranker(
+        settingsStore = liveSettingsStore,
+        client = liveHttpClient
+    )
     val sessionLogger: SessionEventLogger = SessionEventLogger(appContext)
 
     fun createLiveProvider(settings: LiveSettings): LiveAnalysisProvider =

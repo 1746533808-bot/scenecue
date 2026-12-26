@@ -485,6 +485,7 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 },
                 onSelectSpatialCandidate = viewModel::selectSpatialCandidate,
                 onRejectSpatialCandidate = viewModel::rejectSpatialCandidate,
+                onRerankVirtualPreviews = viewModel::rerankVirtualPreviews,
                 onImportGalleryVideos = viewModel::importGalleryVideos,
                 onSelectRoughCutBgm = viewModel::setRoughCutBgm,
                 onAddShotFromGap = { gap ->

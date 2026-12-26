@@ -113,6 +113,38 @@ class LiveViewModel(
     private val beatSyncDirector = BeatSyncDirector()
     private var beatJob: Job? = null
     private var beatStartedAtMs: Long = 0L
+
+    private val spatialController by lazy {
+        SpatialGuidanceController(
+            context = context,
+            container = container,
+            engine = engine,
+            ui = _ui,
+            scope = viewModelScope
+        )
+    }
+    private val roughCutController by lazy {
+        RoughCutWorkflowController(
+            container = container,
+            store = store,
+            engine = engine,
+            ui = _ui,
+            scope = viewModelScope,
+            computeCoverage = ::computeCoverage,
+            refreshProjects = ::refreshProjectsInternal,
+            applyEditedProject = ::applyEditedProject,
+            onRetakeShot = ::retakeShotFromRoughCut
+        )
+    }
+    private val settingsController by lazy {
+        LiveSettingsController(
+            container = container,
+            settingsStore = settingsStore,
+            ui = _ui,
+            scope = viewModelScope,
+            onRestartLiveWithSettings = ::restartLiveSessionWithNewSettings
+        )
+    }
     private val directorStepPolicy = DirectorStepPolicy()
     private var trackedDirectorShotId: String? = null
     private var lastLoggedAdviceSignature: String? = null
@@ -194,69 +226,10 @@ class LiveViewModel(
         }
     }
 
-    private fun resetSpatialSession() {
-        runCatching {
-            val availability = ArCoreCapabilityProbe(context).probeAvailability()
-            val capabilities = availability.copy(
-                tier = SpatialTier.UNSUPPORTED,
-                depthSupported = false,
-                concurrentVideoSupported = false,
-                reason = "主拍摄为 CameraX 2D 模式，AR 空间观测尚未接入；保持 2D 导演闭环"
-            )
-            container.spatialEngine.resetSession(capabilities)
-        }.onFailure { error ->
-            _ui.update {
-                it.copy(
-                    spatialGuidance = it.spatialGuidance.copy(
-                        degradeReason = "spatial reset failed: ${error.message ?: error::class.java.simpleName}"
-                    )
-                )
-            }
-        }
-    }
+    private fun resetSpatialSession() = spatialController.resetSpatialSession()
 
-    private fun applySpatialGuidanceToDirector(guidance: SpatialGuidanceState) {
-        val director = engine.state.value
-        if (director.phase != DirectorPhase.POSITIONING &&
-            director.phase != DirectorPhase.READY_TO_CAPTURE
-        ) {
-            return
-        }
-        when (guidance.phase) {
-            GuidancePhase.NAVIGATING, GuidancePhase.SEARCHING_CANDIDATE -> {
-                if (guidance.tracking == TrackingStatus.TRACKING &&
-                    director.runtimeMode != RuntimeMode.AR_3D
-                ) {
-                    engine.enterAr3D()
-                }
-            }
-            GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE -> {
-                if (director.runtimeMode == RuntimeMode.AR_3D) {
-                    if (director.phase == DirectorPhase.POSITIONING) {
-                        engine.onEvent(
-                            DirectorEvent.TargetReached(
-                                guidance.activeCandidate?.candidateId ?: "spatial-candidate"
-                            )
-                        )
-                    }
-                    if (engine.state.value.phase == DirectorPhase.READY_TO_CAPTURE) {
-                        engine.enter2DFineTune("arrived_for_2d_fine_tune")
-                    }
-                }
-            }
-            GuidancePhase.DEGRADED_TRACKING_LOST -> {
-                if (director.runtimeMode == RuntimeMode.AR_3D) {
-                    engine.onEvent(DirectorEvent.TrackingLost)
-                }
-            }
-            GuidancePhase.NO_VALID_CANDIDATE -> {
-                if (director.runtimeMode == RuntimeMode.AR_3D) {
-                    engine.enter2DFineTune("no_valid_candidate")
-                }
-            }
-            else -> Unit
-        }
-    }
+    private fun applySpatialGuidanceToDirector(guidance: SpatialGuidanceState) =
+        spatialController.applyGuidanceToDirector(guidance)
 
     fun refreshProjects() {
         viewModelScope.launch { refreshProjectsInternal() }
@@ -597,25 +570,7 @@ class LiveViewModel(
         }
     }
 
-    fun exportAcceptedTakes() {
-        val project = _ui.value.project ?: return
-        val takes = _ui.value.takes
-        viewModelScope.launch {
-            _ui.update { it.copy(exportMessage = "正在导出已接受素材…") }
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    container.projectExporter.export(project, takes)
-                }
-                _ui.update { it.copy(exportMessage = result.summary()) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _ui.update {
-                    it.copy(exportMessage = "导出失败：${e.message ?: e::class.java.simpleName}")
-                }
-            }
-        }
-    }
+    fun exportAcceptedTakes() = roughCutController.exportAcceptedTakes()
 
     fun toggleBeatSync() {
         val current = _ui.value.beatSync
@@ -1988,234 +1943,24 @@ class LiveViewModel(
         }
     }
 
-    fun moveRoughCutClip(clipId: String, delta: Int) {
-        val project = _ui.value.project ?: return
-        val current = _ui.value.roughCutTimeline ?: return
-        val updated = RoughCutPlanner.moveClip(current, clipId, delta)
-        _ui.update {
-            it.copy(
-                roughCutTimeline = updated,
-                storyGaps = RoughCutPlanner.analyzeStoryGaps(project, updated)
-            )
-        }
-    }
+    fun moveRoughCutClip(clipId: String, delta: Int) = roughCutController.moveClip(clipId, delta)
 
-    fun toggleRoughCutClip(clipId: String, included: Boolean) {
-        val project = _ui.value.project ?: return
-        val current = _ui.value.roughCutTimeline ?: return
-        val updated = RoughCutPlanner.setClipIncluded(current, clipId, included)
-        _ui.update {
-            it.copy(
-                roughCutTimeline = updated,
-                storyGaps = RoughCutPlanner.analyzeStoryGaps(project, updated)
-            )
-        }
-    }
+    fun toggleRoughCutClip(clipId: String, included: Boolean) =
+        roughCutController.toggleClip(clipId, included)
 
-    fun setRoughCutBgm(uriString: String?) {
-        val label = uriString?.let { str ->
-            val uri = runCatching { android.net.Uri.parse(str) }.getOrNull()
-            uri?.lastPathSegment?.substringAfterLast('/')?.take(28) ?: "已选配乐"
-        }
-        _ui.update {
-            it.copy(
-                roughCutBgmUri = uriString,
-                roughCutBgmLabel = label,
-                roughCutMessage = if (label != null) "已选配乐：$label（合成粗剪时自动混入）" else "已清除配乐"
-            )
-        }
-    }
+    fun setRoughCutBgm(uriString: String?) = roughCutController.setBgm(uriString)
 
-    fun assembleRoughCut() {
-        val project = _ui.value.project ?: return
-        val timeline = _ui.value.roughCutTimeline
-            ?: RoughCutPlanner.buildTimeline(project, _ui.value.takes)
-        val bgmUri = _ui.value.roughCutBgmUri
-        if (_ui.value.roughCutBusy) return
-        viewModelScope.launch {
-            _ui.update { it.copy(roughCutBusy = true, roughCutMessage = "正在按镜头计划合成粗剪成片…") }
-            try {
-                val result = withContext(Dispatchers.IO) {
-                    container.roughCutAssembler.assemble(timeline, bgmContentUri = bgmUri)
-                }
-                _ui.update {
-                    it.copy(
-                        roughCutBusy = false,
-                        roughCutMessage = result.summary(),
-                        lastRoughCutPath = if (result.success) result.outputPath else it.lastRoughCutPath
-                    )
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _ui.update {
-                    it.copy(
-                        roughCutBusy = false,
-                        roughCutMessage = "粗剪合成失败：${e.message ?: e::class.java.simpleName}"
-                    )
-                }
-            }
-        }
-    }
+    fun assembleRoughCut() = roughCutController.assembleRoughCut()
 
-    fun importGalleryVideos(uris: List<String>) {
-        if (uris.isEmpty()) return
-        viewModelScope.launch {
-            _ui.update { it.copy(roughCutMessage = "正在从相册导入 ${uris.size} 段素材并分析叙事缺口…") }
-            try {
-                val existingProject = _ui.value.project
-                val now = System.currentTimeMillis()
-                val baseProject = existingProject ?: Project(
-                    id = "project-${UUID.randomUUID()}",
-                    title = "相册素材补拍项目",
-                    brief = "基于已有相册素材反推叙事缺口并补拍成片",
-                    goal = "将导入素材与现场补拍镜头合成完整短片",
-                    targetDurationSec = 25,
-                    planVersion = 1,
-                    createdAt = now,
-                    updatedAt = now,
-                    scenes = listOf(
-                        Scene(
-                            id = "scene-imported-1",
-                            projectId = "",
-                            order = 1,
-                            title = "主场景",
-                            shots = emptyList()
-                        )
-                    )
-                ).let { p ->
-                    p.copy(scenes = p.scenes.map { s -> s.copy(projectId = p.id) })
-                }
+    fun importGalleryVideos(uris: List<String>) = roughCutController.importGalleryVideos(uris)
 
-                val targetScene = baseProject.scenes.first()
-                val newShots = targetScene.shots.toMutableList()
-                val importedTakes = mutableListOf<Take>()
-                var importedCount = 0
+    fun addShotFromStoryGap(gap: StoryGapSuggestion) = roughCutController.addShotFromStoryGap(gap)
 
-                withContext(Dispatchers.IO) {
-                    for (uriStr in uris) {
-                        val imported = container.galleryImporter.importVideo(baseProject.id, uriStr) ?: continue
-                        val shotId = "shot-imp-${UUID.randomUUID().toString().take(8)}"
-                        newShots += Shot(
-                            id = shotId,
-                            sceneId = targetScene.id,
-                            order = newShots.size + 1,
-                            title = "导入：${imported.displayName.take(18)}",
-                            mediaType = ShotMediaType.VIDEO,
-                            required = true,
-                            shotType = ShotType.MEDIUM,
-                            angle = ShotAngle.EYE_LEVEL
-                        )
-                        importedTakes += container.galleryImporter.toAcceptedTake(
-                            projectId = baseProject.id,
-                            planVersion = baseProject.planVersion + if (existingProject != null) 1 else 0,
-                            sceneId = targetScene.id,
-                            shotId = shotId,
-                            imported = imported,
-                            nowMs = now + importedCount
-                        )
-                        importedCount += 1
-                    }
-                }
+    fun rerankVirtualPreviews() = spatialController.rerankVirtualPreviews()
 
-                if (importedCount == 0) {
-                    _ui.update { it.copy(roughCutMessage = "未能读取所选相册视频，请重试") }
-                    return@launch
-                }
+    fun selectSpatialCandidate(candidateId: String) = spatialController.selectCandidate(candidateId)
 
-                val updatedProject = baseProject.copy(
-                    planVersion = baseProject.planVersion + if (existingProject != null) 1 else 0,
-                    updatedAt = System.currentTimeMillis(),
-                    scenes = baseProject.scenes.mapIndexed { idx, s ->
-                        if (idx == 0) s.copy(shots = newShots) else s
-                    }
-                )
-                val allTakes = _ui.value.takes + importedTakes
-                withContext(Dispatchers.IO) {
-                    store.save(updatedProject)
-                    store.saveSnapshot(updatedProject)
-                    importedTakes.forEach { store.saveTake(it) }
-                }
-
-                val coverage = computeCoverage(updatedProject, allTakes)
-                val timeline = RoughCutPlanner.buildTimeline(updatedProject, allTakes)
-                val gaps = RoughCutPlanner.analyzeStoryGaps(updatedProject, timeline)
-                val items = updatedProject.toShotItems()
-
-                engine.bindPlan(updatedProject)
-                engine.bindCoverage(coverage)
-                if (existingProject == null) {
-                    engine.startLive()
-                }
-                _ui.update {
-                    it.copy(
-                        project = updatedProject,
-                        shots = items,
-                        currentShot = items.firstOrNull { s -> s.shot.id == engine.state.value.shotId } ?: items.lastOrNull(),
-                        takes = allTakes,
-                        coverage = coverage,
-                        roughCutTimeline = timeline,
-                        storyGaps = gaps,
-                        planSourceLabel = if (existingProject == null) "相册素材导入计划" else it.planSourceLabel,
-                        roughCutMessage = "已导入 $importedCount 段相册视频，检测到 ${gaps.size} 项叙事缺口"
-                    )
-                }
-                refreshProjectsInternal()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                _ui.update {
-                    it.copy(roughCutMessage = "导入失败：${e.message ?: e::class.java.simpleName}")
-                }
-            }
-        }
-    }
-
-    fun addShotFromStoryGap(gap: StoryGapSuggestion) {
-        val project = _ui.value.project ?: return
-        val currentShotId = _ui.value.currentShot?.shot?.id
-        val updatedBase = PlanEditor.addShot(
-            project = project,
-            afterShotId = currentShotId,
-            title = gap.title
-        )
-        val addedShot = updatedBase.scenes.flatMap { it.shots }
-            .firstOrNull { s -> project.scenes.flatMap { it.shots }.none { it.id == s.id } }
-        val updated = if (addedShot != null) {
-            updatedBase.copy(
-                scenes = updatedBase.scenes.map { scene ->
-                    scene.copy(
-                        shots = scene.shots.map { shot ->
-                            if (shot.id == addedShot.id) {
-                                shot.copy(
-                                    shotType = gap.recommendedShotType,
-                                    purpose = gap.reason
-                                )
-                            } else {
-                                shot
-                            }
-                        }
-                    )
-                }
-            )
-        } else {
-            updatedBase
-        }
-        viewModelScope.launch {
-            applyEditedProject(updated, "已追加补拍镜头：${gap.title}")
-            addedShot?.let { retakeShotFromRoughCut(it.id) }
-        }
-    }
-
-    fun selectSpatialCandidate(candidateId: String) {
-        container.spatialEngine.selectCandidate(candidateId)
-        _ui.update { it.copy(statusMessage = "已切换推荐机位：$candidateId") }
-    }
-
-    fun rejectSpatialCandidate() {
-        container.spatialEngine.rejectActiveCandidate()
-        _ui.update { it.copy(statusMessage = "已跳过当前推荐机位") }
-    }
+    fun rejectSpatialCandidate() = spatialController.rejectActiveCandidate()
 
     fun retakeShotFromRoughCut(shotId: String) {
         if (_ui.value.project == null) return
@@ -2430,20 +2175,9 @@ class LiveViewModel(
         }
     }
 
-    fun openSettings() {
-        _ui.update {
-            it.copy(
-                showSettings = true,
-                settings = settingsStore.load(),
-                apiTesting = false,
-                apiTestMessage = null
-            )
-        }
-    }
+    fun openSettings() = settingsController.openSettings()
 
-    fun closeSettings() {
-        _ui.update { it.copy(showSettings = false, apiTesting = false) }
-    }
+    fun closeSettings() = settingsController.closeSettings()
 
     fun saveSettings(
         baseUrl: String,
@@ -2451,107 +2185,13 @@ class LiveViewModel(
         planningModel: String = "",
         apiKeyInput: String,
         useMock: Boolean
-    ) {
-        val existing = settingsStore.load()
-        val merged = LiveSettings(
-            baseUrl = baseUrl.trim().ifBlank { LiveSettings.DEFAULT_BASE_URL },
-            model = model.trim().ifBlank { LiveSettings.DEFAULT_MODEL },
-            planningModel = planningModel.trim(),
-            apiKey = apiKeyInput.trim().ifBlank { existing.apiKey },
-            useMock = useMock
-        )
-        settingsStore.save(merged)
-        _ui.update {
-            it.copy(
-                settings = merged,
-                showSettings = false,
-                apiTesting = false,
-                apiTestMessage = null,
-                dialogueProviderIsMock = merged.isMockEffective
-            )
-        }
-        applyProviderSettings(merged)
-    }
+    ) = settingsController.saveSettings(baseUrl, model, planningModel, apiKeyInput, useMock)
 
-    fun clearApiKey() {
-        val existing = settingsStore.load()
-        val cleared = existing.copy(apiKey = "", useMock = true)
-        settingsStore.save(cleared)
-        _ui.update {
-            it.copy(
-                settings = cleared,
-                apiTestMessage = null,
-                apiTesting = false,
-                dialogueProviderIsMock = true
-            )
-        }
-        applyProviderSettings(cleared)
-    }
+    fun clearApiKey() = settingsController.clearApiKey()
 
     /** Test direct API connectivity using the current dialog values (existing key if input is blank). */
-    fun testApiConnection(baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) {
-        if (_ui.value.apiTesting) return
-        val existing = settingsStore.load()
-        val merged = LiveSettings(
-            baseUrl = baseUrl.trim().ifBlank { LiveSettings.DEFAULT_BASE_URL },
-            model = model.trim().ifBlank { LiveSettings.DEFAULT_MODEL },
-            apiKey = apiKeyInput.trim().ifBlank { existing.apiKey },
-            useMock = useMock
-        )
-        if (merged.isMockEffective) {
-            _ui.update {
-                it.copy(apiTestMessage = "当前为离线模拟或未配置 API Key，不会调用真实 API。")
-            }
-            return
-        }
-        _ui.update { it.copy(apiTesting = true, apiTestMessage = "正在测试连接…") }
-        viewModelScope.launch {
-            val startedAt = System.currentTimeMillis()
-            val provider = container.createDialogueProvider(merged)
-            val outcome = try {
-                provider.reply(
-                    DialogueRequest(
-                        project = null,
-                        sceneTitle = null,
-                        shot = null,
-                        latestAnalysis = null,
-                        localMetricsSummary = null,
-                        history = emptyList(),
-                        userText = "连接测试：请只回复 OK"
-                    )
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                DialogueOutcome.Failure(
-                    DialogueErrorCode.UNKNOWN,
-                    e.message ?: e::class.java.simpleName
-                )
-            }
-            val elapsedMs = System.currentTimeMillis() - startedAt
-            val message = when (outcome) {
-                is DialogueOutcome.Success ->
-                    "连接成功（${elapsedMs}ms）：${outcome.reply.take(40)}"
-                is DialogueOutcome.Failure ->
-                    "连接失败（${outcome.code}，${elapsedMs}ms）：${outcome.message.take(80)}"
-            }
-            _ui.update { it.copy(apiTesting = false, apiTestMessage = message) }
-        }
-    }
-
-    private fun applyProviderSettings(updated: LiveSettings) {
-        if (_ui.value.liveRunning && _ui.value.project != null) {
-            restartLiveSessionWithNewSettings(updated)
-        } else {
-            _ui.update { current ->
-                current.copy(
-                    settings = updated,
-                    activeProviderIsMock = updated.isMockEffective,
-                    activeProviderLabel = providerLabel(updated)
-                )
-            }
-        }
-    }
+    fun testApiConnection(baseUrl: String, model: String, apiKeyInput: String, useMock: Boolean) =
+        settingsController.testApiConnection(baseUrl, model, apiKeyInput, useMock)
 
     private fun restartLiveSessionWithNewSettings(settings: LiveSettings) {
         val project = _ui.value.project ?: return

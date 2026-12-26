@@ -89,7 +89,9 @@ data class LiveUiState(
     val roughCutBgmUri: String? = null,
     val roughCutBgmLabel: String? = null,
     val beatSync: BeatSyncState = BeatSyncState(),
-    val virtualPreviewPacket: VirtualPreviewPacket? = null
+    val virtualPreviewPacket: VirtualPreviewPacket? = null,
+    val rerankingPreviews: Boolean = false,
+    val virtualPreviewRerankReason: String? = null
 )
 
 fun Project.toShotItems(): List<ShotItem> =

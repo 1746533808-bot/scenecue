@@ -176,6 +176,7 @@ internal fun DetailsSheet(
     onRetakeShot: (String) -> Unit = {},
     onSelectSpatialCandidate: (String) -> Unit = {},
     onRejectSpatialCandidate: () -> Unit = {},
+    onRerankVirtualPreviews: () -> Unit = {},
     onImportGalleryVideos: (List<String>) -> Unit = {},
     onSelectRoughCutBgm: (String?) -> Unit = {},
     onAddShotFromGap: (StoryGapSuggestion) -> Unit = {}
@@ -299,8 +300,11 @@ internal fun DetailsSheet(
                         VirtualPreviewComparisonCard(
                             packet = packet,
                             activeCandidateId = uiState.spatialGuidance.activeCandidate?.candidateId,
+                            reranking = uiState.rerankingPreviews,
+                            rerankReason = uiState.virtualPreviewRerankReason,
                             onSelectCandidate = onSelectSpatialCandidate,
-                            onRejectActive = onRejectSpatialCandidate
+                            onRejectActive = onRejectSpatialCandidate,
+                            onRerank = onRerankVirtualPreviews
                         )
                     }
                     analysis?.let {
@@ -1708,8 +1712,11 @@ private fun formatScore(value: Float): String =
 private fun VirtualPreviewComparisonCard(
     packet: VirtualPreviewPacket,
     activeCandidateId: String?,
+    reranking: Boolean,
+    rerankReason: String?,
     onSelectCandidate: (String) -> Unit,
-    onRejectActive: () -> Unit
+    onRejectActive: () -> Unit,
+    onRerank: () -> Unit
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1727,11 +1734,25 @@ private fun VirtualPreviewComparisonCard(
                 Text(
                     text = "虚拟试拍候选对比（模拟示意）",
                     style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
                 )
-                TextButton(onClick = onRejectActive) {
-                    Text("跳过当前机位")
+                TextButton(
+                    onClick = onRerank,
+                    enabled = !reranking && packet.candidates.size >= 2
+                ) {
+                    Text(if (reranking) "评审中…" else "AI 评审重排")
                 }
+                TextButton(onClick = onRejectActive) {
+                    Text("跳过")
+                }
+            }
+            rerankReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                Text(
+                    text = reason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
             Text(
                 text = "地图版本 v${packet.mapVersion} · 深度重投影预演，未知区域以暗格标注，非实拍画面",
