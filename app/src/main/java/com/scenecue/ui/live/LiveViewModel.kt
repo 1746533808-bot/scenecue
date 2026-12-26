@@ -105,16 +105,27 @@ class LiveViewModel(
     private val settingsStore = container.liveSettingsStore
     private val store = container.projectStore
     private val planService = container.projectPlanService
-    private val subjectDetector = MlKitSubjectDetector()
-    private val imuSensor = ImuSensorController(context)
-    private val detectionInFlight = AtomicBoolean(false)
-    private var selectedSubjectId: String? = null
     private val analysisGate = LiveAnalysisGate()
     @Volatile
     private var lastAcceptedFingerprint: ShotVisualFingerprint? = null
-    private val beatSyncDirector = BeatSyncDirector()
-    private var beatJob: Job? = null
-    private var beatStartedAtMs: Long = 0L
+
+    private val perceptionController by lazy {
+        PerceptionController(
+            context = context,
+            engine = engine,
+            ui = _ui,
+            scope = viewModelScope,
+            getLastAcceptedFingerprint = { lastAcceptedFingerprint },
+            onPerceptionUpdated = { maybeProactiveAdvice(engine.state.value) }
+        )
+    }
+    private val beatSyncController by lazy {
+        BeatSyncController(
+            ui = _ui,
+            scope = viewModelScope,
+            latestImu = { perceptionController.latestImu }
+        )
+    }
 
     private val spatialController by lazy {
         SpatialGuidanceController(
@@ -211,7 +222,7 @@ class LiveViewModel(
             )
         )
         runCatching { container.warmUpSpeechInput() }
-        runCatching { imuSensor.start() }
+        perceptionController.startSensors()
         resetSpatialSession()
         viewModelScope.launch {
             container.spatialEngine.guidanceState.collect { guidance ->
@@ -382,7 +393,7 @@ class LiveViewModel(
             val timeline = RoughCutPlanner.buildTimeline(updated, takes)
             val gaps = RoughCutPlanner.analyzeStoryGaps(updated, timeline)
             analysisGate.reset()
-            lastAcceptedFingerprint = null
+            lastAcceptedFingerprint = ContinuityGuard.latestAcceptedFingerprint(takes)
             _ui.update {
                 it.copy(
                     project = updated,
@@ -438,7 +449,7 @@ class LiveViewModel(
                 frameCache.clear()
                 dialogueHistory.clear()
                 metricsExtractor.reset()
-                selectedSubjectId = null
+                perceptionController.clearSelection()
                 val project = withContext(Dispatchers.IO) { store.load(projectId) }
                     ?: run {
                         _ui.update { it.copy(errorMessage = "项目不存在：$projectId") }
@@ -462,14 +473,12 @@ class LiveViewModel(
                     ?: items.firstOrNull()
                 val timeline = RoughCutPlanner.buildTimeline(touched, takes)
                 val gaps = RoughCutPlanner.analyzeStoryGaps(touched, timeline)
-                beatJob?.cancel()
-                beatJob = null
-                beatSyncDirector.reset()
+                beatSyncController.stopAndReset()
                 spatialPositionConfirmed = false
                 suppressedAnalysis = null
                 directorStepPolicy.reset()
                 analysisGate.reset()
-                lastAcceptedFingerprint = null
+                lastAcceptedFingerprint = ContinuityGuard.latestAcceptedFingerprint(takes)
                 _ui.update {
                     it.copy(
                         project = touched,
@@ -561,127 +570,16 @@ class LiveViewModel(
         }
     }
 
-    fun selectSubjectAt(normalizedX: Float, normalizedY: Float): Boolean {
-        val current = _ui.value
-        val hit = current.subjects2D.firstOrNull { subject ->
-            normalizedX in subject.box.left..subject.box.right &&
-                normalizedY in subject.box.top..subject.box.bottom
-        } ?: return false
-        selectedSubjectId = hit.subjectId
-        val updated = applySelection(current.subjects2D, selectedSubjectId)
-        val composition = CompositionEvaluator.evaluate(updated, imuSensor.latest ?: current.imuAttitude)
-        _ui.update {
-            it.copy(
-                subjects2D = updated,
-                selectedSubjectId = selectedSubjectId,
-                composition = composition,
-                imuAttitude = imuSensor.latest ?: it.imuAttitude
-            )
-        }
-        return true
-    }
+    fun selectSubjectAt(normalizedX: Float, normalizedY: Float): Boolean =
+        perceptionController.selectSubjectAt(normalizedX, normalizedY)
 
-    private fun applySelection(
-        subjects: List<ObservedSubject2D>,
-        selectedId: String?
-    ): List<ObservedSubject2D> = subjects.map { subject ->
-        subject.copy(isUserSelected = selectedId != null && subject.subjectId == selectedId)
-    }
-
-    private fun launchPerception(frame: LiveFrame) {
-        if (!detectionInFlight.compareAndSet(false, true)) return
-        viewModelScope.launch(Dispatchers.Default) {
-            try {
-                val detected = subjectDetector.detect(frame.jpeg)
-                val imu = imuSensor.latest
-                val merged = applySelection(detected, selectedSubjectId)
-                val composition = CompositionEvaluator.evaluate(merged, imu)
-                val snapshot = _ui.value
-                val currentShot = snapshot.currentShot?.shot
-                val continuity = if (currentShot != null) {
-                    ContinuityGuard.evaluate(
-                        previous = lastAcceptedFingerprint,
-                        currentShotId = currentShot.id,
-                        currentShotType = currentShot.shotType,
-                        currentMetrics = snapshot.localMetrics,
-                        currentComposition = composition,
-                        currentImu = imu
-                    )
-                } else {
-                    null
-                }
-                val microCue = MicroCueArbitrator.selectBestCue(
-                    spatial = snapshot.spatialGuidance,
-                    continuity = continuity,
-                    composition = composition,
-                    vlmAdvice = snapshot.director.liveAnalysis?.directorDecision?.instruction
-                )
-                withContext(Dispatchers.Main) {
-                    _ui.update {
-                        it.copy(
-                            subjects2D = merged,
-                            composition = composition,
-                            imuAttitude = imu,
-                            selectedSubjectId = selectedSubjectId,
-                            continuityReport = continuity,
-                            microCue = microCue
-                        )
-                    }
-                    maybeProactiveAdvice(engine.state.value)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-            } finally {
-                detectionInFlight.set(false)
-            }
-        }
-    }
+    private fun launchPerception(frame: LiveFrame) = perceptionController.launchPerception(frame)
 
     fun exportAcceptedTakes() = roughCutController.exportAcceptedTakes()
 
-    fun toggleBeatSync() {
-        val current = _ui.value.beatSync
-        if (current.enabled) {
-            beatJob?.cancel()
-            beatJob = null
-            beatSyncDirector.reset()
-            _ui.update { it.copy(beatSync = BeatSyncState(enabled = false, preset = current.preset)) }
-        } else {
-            beatSyncDirector.reset()
-            beatStartedAtMs = System.currentTimeMillis()
-            val preset = current.preset
-            beatJob?.cancel()
-            beatJob = viewModelScope.launch {
-                while (true) {
-                    val elapsed = System.currentTimeMillis() - beatStartedAtMs
-                    val next = beatSyncDirector.evaluate(
-                        enabled = true,
-                        preset = _ui.value.beatSync.preset.takeIf { _ui.value.beatSync.enabled } ?: preset,
-                        elapsedMs = elapsed,
-                        imu = imuSensor.latest,
-                        metrics = _ui.value.localMetrics
-                    )
-                    _ui.update { it.copy(beatSync = next) }
-                    delay(100L)
-                }
-            }
-        }
-    }
+    fun toggleBeatSync() = beatSyncController.toggle()
 
-    fun cycleBeatPreset() {
-        val presets = RhythmPreset.entries
-        val current = _ui.value.beatSync
-        val nextPreset = presets[(presets.indexOf(current.preset) + 1) % presets.size]
-        beatStartedAtMs = System.currentTimeMillis()
-        beatSyncDirector.reset()
-        _ui.update {
-            it.copy(
-                beatSync = current.copy(preset = nextPreset),
-                statusMessage = "节拍预设：${nextPreset.displayName}"
-            )
-        }
-    }
+    fun cycleBeatPreset() = beatSyncController.cyclePreset()
 
     fun setCaptureMode(mode: CameraCaptureMode) {
         val current = _ui.value
@@ -728,7 +626,7 @@ class LiveViewModel(
 
     fun updateCameraRotation(rotation: Int) {
         currentDisplayRotation = rotation
-        runCatching { imuSensor.setDisplayRotation(rotation) }
+        perceptionController.setDisplayRotation(rotation)
         container.cameraController.updateTargetRotation(rotation)
     }
 
@@ -739,7 +637,7 @@ class LiveViewModel(
         ) {
             return "landscape"
         }
-        val physical = imuSensor.latest?.physicalOrientation
+        val physical = perceptionController.latestImu?.physicalOrientation
             ?: _ui.value.imuAttitude?.physicalOrientation
         return physical ?: "portrait"
     }
@@ -787,7 +685,7 @@ class LiveViewModel(
             val timeline = RoughCutPlanner.buildTimeline(project, takes)
             val gaps = RoughCutPlanner.analyzeStoryGaps(project, timeline)
             analysisGate.reset()
-            lastAcceptedFingerprint = null
+            lastAcceptedFingerprint = ContinuityGuard.latestAcceptedFingerprint(takes)
             _ui.update {
                 it.copy(
                     project = project,
@@ -1512,7 +1410,7 @@ class LiveViewModel(
             suppressedAnalysis = null
         }
         val suppressConfirmed = analysis != null && analysis === suppressedAnalysis
-        val imuForAdvice = imuSensor.latest ?: _ui.value.imuAttitude
+        val imuForAdvice = perceptionController.latestImu ?: _ui.value.imuAttitude
         if (_ui.value.project != null && director.shotId != null &&
             !spatialPositionConfirmed && !suppressConfirmed
         ) {
@@ -2196,21 +2094,27 @@ class LiveViewModel(
         val project = _ui.value.project ?: return
         viewModelScope.launch {
             try {
-                val updated = take.copy(status = TakeStatus.ACCEPTED)
-                withContext(Dispatchers.IO) { store.saveTake(updated) }
-                val takes = _ui.value.takes.map { if (it.id == updated.id) updated else it }
-                val coverage = computeCoverage(project, takes)
-                val timeline = RoughCutPlanner.buildTimeline(project, takes)
-                val gaps = RoughCutPlanner.analyzeStoryGaps(project, timeline)
                 val snapshot = _ui.value
-                snapshot.currentShot?.shot?.let { acceptedShot ->
-                    lastAcceptedFingerprint = ContinuityGuard.extractFingerprint(
+                val fingerprint = snapshot.currentShot?.shot?.let { acceptedShot ->
+                    ContinuityGuard.extractFingerprint(
                         shotId = acceptedShot.id,
                         shotType = acceptedShot.shotType,
                         metrics = snapshot.localMetrics,
                         composition = snapshot.composition,
                         imu = snapshot.imuAttitude
                     )
+                }
+                val updated = take.copy(
+                    status = TakeStatus.ACCEPTED,
+                    visualFingerprint = fingerprint ?: take.visualFingerprint
+                )
+                withContext(Dispatchers.IO) { store.saveTake(updated) }
+                val takes = _ui.value.takes.map { if (it.id == updated.id) updated else it }
+                val coverage = computeCoverage(project, takes)
+                val timeline = RoughCutPlanner.buildTimeline(project, takes)
+                val gaps = RoughCutPlanner.analyzeStoryGaps(project, timeline)
+                if (fingerprint != null) {
+                    lastAcceptedFingerprint = fingerprint
                 }
                 engine.bindCoverage(coverage)
                 engine.onEvent(DirectorEvent.TakeAccepted(updated.id))
@@ -2409,9 +2313,8 @@ class LiveViewModel(
         playbackToken += 1
         stopVoiceJob()
         cancelDialogueWork()
-        beatJob?.cancel()
-        beatJob = null
-        beatSyncDirector.reset()
+        beatSyncController.stopAndReset()
+        perceptionController.clearSelection()
         analysisGate.reset()
         lastAcceptedFingerprint = null
         container.voiceOutput.stop()
@@ -2611,12 +2514,10 @@ class LiveViewModel(
         playbackToken += 1
         stopVoiceJob()
         cancelDialogueWork()
-        beatJob?.cancel()
-        beatJob = null
+        beatSyncController.stopAndReset()
         container.voiceOutput.stop()
         container.cameraController.detach()
-        runCatching { imuSensor.stop() }
-        runCatching { subjectDetector.close() }
+        perceptionController.close()
         super.onCleared()
     }
 

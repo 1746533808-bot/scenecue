@@ -2,15 +2,19 @@ package com.scenecue.domain.continuity
 
 import com.scenecue.domain.composition.CompositionResult
 import com.scenecue.domain.model.ShotType
+import com.scenecue.domain.model.Take
+import com.scenecue.domain.model.TakeStatus
 import com.scenecue.domain.perception.LocalFrameMetrics
 import com.scenecue.spatial.contract.ImuAttitude
+import kotlinx.serialization.Serializable
 import kotlin.math.abs
 
 /**
  * Lightweight visual & spatial fingerprint captured when a Take is accepted.
- * Used by [ContinuityGuard] to prevent jarring multi-shot discontinuities (exposure jumps,
- * jump-cuts from near-identical framing, 180-degree axis flips, or horizon drift).
+ * Persisted optionally inside [Take.visualFingerprint] so multi-shot continuity checks
+ * survive app restarts and project switching.
  */
+@Serializable
 data class ShotVisualFingerprint(
     val shotId: String,
     val shotType: ShotType,
@@ -49,6 +53,12 @@ object ContinuityGuard {
     private const val AXIS_FLIP_YAW_MIN_DEG = 135f
     private const val HORIZON_SHIFT_THRESHOLD_DEG = 5.5f
     private const val COLOR_TEMP_JUMP_THRESHOLD = 0.14f
+
+    fun latestAcceptedFingerprint(takes: List<Take>): ShotVisualFingerprint? =
+        takes
+            .filter { it.status == TakeStatus.ACCEPTED && it.visualFingerprint != null }
+            .maxByOrNull { it.recordedAt }
+            ?.visualFingerprint
 
     fun extractFingerprint(
         shotId: String,

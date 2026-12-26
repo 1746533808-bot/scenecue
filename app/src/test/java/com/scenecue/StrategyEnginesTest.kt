@@ -1,6 +1,7 @@
 package com.scenecue
 
 import com.scenecue.data.live.LiveSettings
+import com.scenecue.data.local.SceneCueJson
 import com.scenecue.domain.composition.CompositionIssue
 import com.scenecue.domain.composition.CompositionResult
 import com.scenecue.domain.continuity.ContinuityGuard
@@ -271,5 +272,33 @@ class StrategyEnginesTest {
 
         val dual = LiveSettings(model = "vision-fast", planningModel = "deepseek-reasoner")
         assertEquals("deepseek-reasoner", dual.effectivePlanningModel)
+    }
+
+    @Test
+    fun persistedVisualFingerprintSurvivesJsonRoundTripAndSelectsLatestAccepted() {
+        val fp1 = ContinuityGuard.extractFingerprint(
+            shotId = "sh1",
+            shotType = ShotType.WIDE,
+            metrics = LocalFrameMetrics(0.55f, 0.5f, 0.6f, 0.01f, true, warmthScore = 0.12f),
+            composition = null,
+            imu = ImuAttitude(1f, 0f, 30f)
+        )
+        val fp2 = ContinuityGuard.extractFingerprint(
+            shotId = "sh2",
+            shotType = ShotType.CLOSE_UP,
+            metrics = LocalFrameMetrics(0.62f, 0.5f, 0.7f, 0.01f, true, warmthScore = -0.05f),
+            composition = null,
+            imu = ImuAttitude(0f, 2f, 45f)
+        )
+        val t1 = Take("t1", "p1", "s1", "sh1", 1, "m/t1.mp4", ShotMediaType.VIDEO, 3000L, 100L, visualFingerprint = fp1, status = TakeStatus.ACCEPTED)
+        val t2 = Take("t2", "p1", "s1", "sh2", 1, "m/t2.mp4", ShotMediaType.VIDEO, 3000L, 200L, visualFingerprint = fp2, status = TakeStatus.ACCEPTED)
+        val t3Rejected = Take("t3", "p1", "s1", "sh3", 1, "m/t3.mp4", ShotMediaType.VIDEO, 3000L, 300L, visualFingerprint = fp1, status = TakeStatus.REJECTED)
+
+        val encoded = SceneCueJson.encodeToString(Take.serializer(), t2)
+        val decoded = SceneCueJson.decodeFromString(Take.serializer(), encoded)
+        assertEquals(fp2, decoded.visualFingerprint)
+
+        val latest = ContinuityGuard.latestAcceptedFingerprint(listOf(t1, decoded, t3Rejected))
+        assertEquals(fp2, latest)
     }
 }

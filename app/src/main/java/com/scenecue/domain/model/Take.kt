@@ -1,5 +1,6 @@
 package com.scenecue.domain.model
 
+import com.scenecue.domain.continuity.ShotVisualFingerprint
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -16,6 +17,7 @@ data class Take(
     val capture: CaptureMeta? = null,
     val quality: TakeQuality? = null,
     val semantic: TakeSemantic? = null,
+    val visualFingerprint: ShotVisualFingerprint? = null,
     val status: TakeStatus = TakeStatus.PENDING_REVIEW,
     val userNote: String? = null
 )
