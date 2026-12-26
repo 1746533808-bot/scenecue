@@ -29,6 +29,7 @@ import com.scenecue.spatial.engine.LocalSpatialEngine
 import com.scenecue.platform.voice.AndroidSpeechRecognizerInput
 import com.scenecue.platform.voice.AndroidTtsVoiceOutput
 import com.scenecue.platform.voice.SherpaOnnxSpeechInput
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import okhttp3.OkHttpClient
 
@@ -41,6 +42,11 @@ class AppContainer(context: Context) {
     val projectStore: ProjectStore = JsonProjectStore(appContext.filesDir)
     val liveSettingsStore: LiveSettingsStore = PrefsLiveSettingsStore(appContext)
     private val liveHttpClient: OkHttpClient = OpenAiCompatibleLiveProvider.defaultClient()
+    private val dialogueHttpClient: OkHttpClient = liveHttpClient.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .build()
     private val referenceImageLoader: ReferenceImageLoader = ReferenceImageLoader(appContext)
     val projectPlanService: ProjectPlanService = SceneCuePlanService(
         settingsStore = liveSettingsStore,
@@ -96,7 +102,7 @@ class AppContainer(context: Context) {
                 apiKey = settings.apiKey,
                 baseUrl = settings.baseUrl,
                 model = settings.effectivePlanningModel,
-                client = liveHttpClient
+                client = dialogueHttpClient
             )
         }
 }

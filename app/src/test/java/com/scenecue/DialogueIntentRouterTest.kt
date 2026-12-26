@@ -12,6 +12,8 @@ class DialogueIntentRouterTest {
         assertEquals(DialogueIntent.CONFIRM_READY, DialogueIntentRouter.route("好了"))
         assertEquals(DialogueIntent.CONFIRM_READY, DialogueIntentRouter.route("已就位，可以拍了"))
         assertEquals(DialogueIntent.CONFIRM_READY, DialogueIntentRouter.route("构图好了"))
+        assertEquals(DialogueIntent.CONFIRM_READY, DialogueIntentRouter.route("已完成，下一步"))
+        assertEquals(DialogueIntent.CONFIRM_READY, DialogueIntentRouter.route("做好了，然后呢？"))
         assertEquals(DialogueIntent.SHOT_DONE, DialogueIntentRouter.route("这个拍好了"))
     }
 

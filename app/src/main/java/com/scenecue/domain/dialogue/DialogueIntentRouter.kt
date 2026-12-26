@@ -49,7 +49,11 @@ object DialogueIntentRouter {
             return DialogueIntent.SHOT_DONE
         }
         if (normalized in setOf("好了", "可以了", "可以拍了", "可以拍摄", "拍吧", "已就位", "就位好了") ||
-            listOf("已经调整好", "调整好了", "走位好了", "构图好了", "准备好了", "完成调整", "做好了", "已就位").any {
+            listOf(
+                "已经调整好", "调整好了", "走位好了", "构图好了", "准备好了",
+                "完成调整", "做好了", "已完成", "完成了", "做完了", "弄好了",
+                "搞定了", "调整完了", "已就位"
+            ).any {
                 normalized.contains(it)
             }
         ) {

@@ -198,13 +198,24 @@ object PoseGuidancePlanner {
         config: PoseGuidanceConfig
     ): String {
         if (horizontalDistance > config.arrivalHorizontalMeters) {
-            if (abs(rightMeters) >= abs(forwardMeters) && abs(rightMeters) >= config.minActionMeters) {
+            val horizontalAction = if (abs(rightMeters) >= abs(forwardMeters) &&
+                abs(rightMeters) >= config.minActionMeters
+            ) {
                 val dir = if (rightMeters > 0f) "向右移动" else "向左移动"
-                return "$dir ${formatDistance(abs(rightMeters))}"
-            }
-            if (abs(forwardMeters) >= config.minActionMeters) {
+                "$dir ${formatDistance(abs(rightMeters))}"
+            } else if (abs(forwardMeters) >= config.minActionMeters) {
                 val dir = if (forwardMeters > 0f) "向前推进" else "向后退"
-                return "$dir ${formatDistance(abs(forwardMeters))}"
+                "$dir ${formatDistance(abs(forwardMeters))}"
+            } else {
+                null
+            }
+            if (horizontalAction != null) {
+                val heightAction = when {
+                    upMeters <= -max(config.arrivalHeightMeters, 0.20f) -> "并蹲下"
+                    upMeters >= max(config.arrivalHeightMeters, 0.20f) -> "并抬高手机"
+                    else -> ""
+                }
+                return horizontalAction + heightAction
             }
         }
         if (abs(yawDeltaDeg) > config.arrivalYawDeg) {

@@ -91,17 +91,74 @@ class DirectorAdvicePolicyTest {
     }
 
     @Test
+    fun jargonIsReplacedWithPlainFramingWords() {
+        val cleaned = DirectorAdvicePolicy.speechText("手机略下压，让整辆车身落在画面下三分之一")
+        assertTrue(cleaned.contains("画面下方"))
+        assertFalse(cleaned.contains("三分之一"))
+        assertTrue(DirectorAdvicePolicy.speechText("降到下三分线").contains("画面下方"))
+    }
+
+    @Test
+    fun landscapeAdviceCannotAskToRotatePhoneUpright() {
+        val sanitized = DirectorAdvicePolicy.sanitize(
+            analysis(DirectorAction.ADJUST_FRAMING, "把手机转正后，再竖着拍"),
+            deviceOrientation = "landscape"
+        )
+        assertTrue(sanitized.directorDecision.instruction.contains("保持横屏"))
+        assertFalse(sanitized.directorDecision.instruction.contains("竖"))
+        assertEquals(
+            "保持横屏，微调构图或焦距",
+            DirectorAdvicePolicy.sanitizeDialogueReply("把手机转正竖握", "landscape")
+        )
+        assertEquals(
+            "向左横移半步",
+            DirectorAdvicePolicy.sanitizeDialogueReply("向左横移半步", "landscape")
+        )
+    }
+
+    @Test
+    fun horizonReminderUsesHysteresisAndIgnoresPitch() {
+        val tracker = DirectorAdvicePolicy.HorizonReminderTracker()
+        val tiltedPitch = ImuAttitude(rollDeg = 50f, pitchDeg = 30f, yawDeg = 0f, screenRollDeg = 2f)
+        assertNull(tracker.update(tiltedPitch))
+        assertTrue(tracker.update(tiltedPitch.copy(screenRollDeg = 12f)).orEmpty().contains("向右倾斜"))
+        assertTrue(tracker.update(tiltedPitch.copy(screenRollDeg = 7f)).orEmpty().contains("向右倾斜"))
+        assertNull(tracker.update(tiltedPitch.copy(screenRollDeg = 4f)))
+    }
+
+    @Test
+    fun stepPolicySuppressesImmediateOppositeDirectionAfterCompletion() {
+        val policy = DirectorStepPolicy()
+        val left = policy.onAnalysis(
+            analysis(DirectorAction.ADJUST_FRAMING, "向左横移半步", stepCompleted = false),
+            nowMs = 1_000L
+        )
+        assertEquals("向左横移半步", left)
+        policy.completeCurrent(nowMs = 2_000L)
+        val blocked = policy.onAnalysis(
+            analysis(DirectorAction.ADJUST_FRAMING, "向右横移半步", stepCompleted = false),
+            nowMs = 3_000L
+        )
+        assertTrue(blocked.orEmpty().contains("保持当前位置"))
+        val allowedLater = policy.onAnalysis(
+            analysis(DirectorAction.ADJUST_FRAMING, "向右横移半步", stepCompleted = false),
+            nowMs = 30_000L
+        )
+        assertEquals("向右横移半步", allowedLater)
+    }
+
+    @Test
     fun stepPolicyLocksStepUntilModelConfirmsCompletion() {
         val policy = DirectorStepPolicy()
         val first = policy.onAnalysis(
             analysis(DirectorAction.ADJUST_FRAMING, "把画面压到下三分线", stepCompleted = false)
         )
-        assertEquals("把画面压到下三分线", first)
+        assertEquals("把画面压到画面下方", first)
 
         val contradictory = policy.onAnalysis(
             analysis(DirectorAction.ADJUST_FRAMING, "向上抬一点", stepCompleted = false)
         )
-        assertEquals("把画面压到下三分线", contradictory)
+        assertEquals("把画面压到画面下方", contradictory)
 
         val next = policy.onAnalysis(
             analysis(DirectorAction.ADJUST_FRAMING, "稍微拉近焦距", stepCompleted = true)

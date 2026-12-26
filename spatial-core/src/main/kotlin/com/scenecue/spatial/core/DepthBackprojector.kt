@@ -26,7 +26,8 @@ object DepthBackprojector {
         frame: RgbdFrame,
         minDepthMm: Int = 120,
         maxDepthMm: Int = 12_000,
-        sampleStride: Int = 1
+        sampleStride: Int = 1,
+        objectIdAtNormalized: ((u: Float, v: Float, depthMeters: Float) -> Int)? = null
     ): List<CloudPoint> {
         if (frame.depthWidth <= 0 || frame.depthHeight <= 0) return emptyList()
         val required = frame.depthWidth * frame.depthHeight
@@ -103,11 +104,13 @@ object DepthBackprojector {
                         val pyNorm = (dy + 0.5f) / frame.depthHeight
                         val radial = hypot(pxNorm - cxNorm, pyNorm - cyNorm)
                         val viewScore = (1f - 0.5f * (radial / 0.75f)).coerceIn(0.5f, 1f)
+                        val objectId = objectIdAtNormalized?.invoke(pxNorm, pyNorm, depthMeters) ?: 0
                         result += CloudPoint(
                             position = pW,
                             rgb = rgb,
                             confidence = conf,
                             sourceFrameId = frame.frameId,
+                            objectId = objectId,
                             splatScale = if (edge) EDGE_SPLAT_SCALE else 1f,
                             viewScore = viewScore
                         )
@@ -166,12 +169,24 @@ class CloudAccumulator(
         frames: List<RgbdFrame>,
         minDepthMm: Int = 120,
         maxDepthMm: Int = 12_000,
-        sampleStride: Int = 1
+        sampleStride: Int = 1,
+        objectIdAtNormalized: ((frameId: Long, u: Float, v: Float, depthMeters: Float) -> Int)? = null
     ): ColoredPointCloud {
         val voxels = HashMap<VoxelKey, CloudPoint>()
         val inv = 1f / voxelSizeMeters.coerceAtLeast(0.001f)
         for (frame in frames) {
-            val points = DepthBackprojector.backproject(frame, minDepthMm, maxDepthMm, sampleStride)
+            val labelPoint = objectIdAtNormalized?.let { label ->
+                { u: Float, v: Float, depthMeters: Float ->
+                    label(frame.frameId, u, v, depthMeters)
+                }
+            }
+            val points = DepthBackprojector.backproject(
+                frame = frame,
+                minDepthMm = minDepthMm,
+                maxDepthMm = maxDepthMm,
+                sampleStride = sampleStride,
+                objectIdAtNormalized = labelPoint
+            )
             for (point in points) {
                 val key = VoxelKey(
                     floor(point.position.x * inv).toInt(),
@@ -181,7 +196,11 @@ class CloudAccumulator(
                 val existing = voxels[key]
                 val pointScore = point.confidence * point.viewScore
                 val existingScore = existing?.let { it.confidence * it.viewScore } ?: -1f
-                if (existing == null || pointScore > existingScore) {
+                val preferTargetLabel = existing != null && existing.objectId == 0 && point.objectId != 0
+                val preserveTargetLabel = existing != null && existing.objectId != 0 && point.objectId == 0
+                if (existing == null || preferTargetLabel ||
+                    (!preserveTargetLabel && pointScore > existingScore)
+                ) {
                     voxels[key] = point
                 }
             }

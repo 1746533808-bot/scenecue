@@ -207,6 +207,33 @@ fun LiveScreen(viewModel: LiveViewModel) {
         }
     }
 
+    var autoLaunchedSpatialShot by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(
+        uiState.spatialPositionPending,
+        uiState.currentShot?.shot?.id,
+        uiState.interaction.state,
+        showDetails,
+        cameraPermission
+    ) {
+        val shotId = uiState.currentShot?.shot?.id
+        if (uiState.spatialPositionPending &&
+            shotId != null &&
+            shotId != autoLaunchedSpatialShot &&
+            uiState.interaction.state == InputInteractionState.COLLAPSED &&
+            !showDetails &&
+            cameraPermission
+        ) {
+            autoLaunchedSpatialShot = shotId
+            context.startActivity(
+                Intent(context, ArProbeActivity::class.java)
+                    .putExtra(ArProbeActivity.EXTRA_DECISION_MODE, true)
+                    .putExtra(ArProbeActivity.EXTRA_PROJECT_ID, uiState.project?.id)
+                    .putExtra(ArProbeActivity.EXTRA_SCENE_ID, uiState.currentShot?.sceneId)
+                    .putExtra(ArProbeActivity.EXTRA_SHOT_ID, shotId)
+            )
+        }
+    }
+
     LaunchedEffect(hudNotice) {
         if (hudNotice != null) {
             delay(3_000L)
@@ -400,6 +427,9 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 context.startActivity(
                     Intent(context, ArProbeActivity::class.java)
                         .putExtra(ArProbeActivity.EXTRA_DECISION_MODE, true)
+                        .putExtra(ArProbeActivity.EXTRA_PROJECT_ID, uiState.project?.id)
+                        .putExtra(ArProbeActivity.EXTRA_SCENE_ID, uiState.currentShot?.sceneId)
+                        .putExtra(ArProbeActivity.EXTRA_SHOT_ID, uiState.currentShot?.shot?.id)
                 )
             },
             onToggleDirectorMode = viewModel::setDirectorModeEnabled,
@@ -687,6 +717,15 @@ private fun LiveHud(
             }
         }
 
+        if (uiState.project != null) {
+            Box(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                ConfirmStepButton(onClick = onConfirmStep)
+            }
+        }
+
         val reviewTake = uiState.reviewTake
         when {
             reviewTake != null -> {
@@ -738,48 +777,6 @@ private fun LiveHud(
             }
             else -> {
                 if (!keyboardVisible) {
-                    if (landscape) {
-                        Box(Modifier.fillMaxWidth()) {
-                            CompactAdviceBubble(
-                                mode = director.directingMode,
-                                director = director,
-                                analysis = analysis,
-                                directorAdvice = uiState.directorAdvice,
-                                onConfirmStep = onConfirmStep,
-                                modifier = Modifier
-                                    .widthIn(max = 360.dp)
-                                    .align(Alignment.CenterStart)
-                            )
-                        }
-                    } else {
-                        CompactAdviceBubble(
-                            mode = director.directingMode,
-                            director = director,
-                            analysis = analysis,
-                            directorAdvice = uiState.directorAdvice,
-                            onConfirmStep = onConfirmStep,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-                    uiState.horizonAdvice?.takeIf { it.isNotBlank() }?.let { horizon ->
-                        if (landscape) {
-                            Box(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                                HorizonReminderChip(
-                                    text = horizon,
-                                    modifier = Modifier
-                                        .widthIn(max = 360.dp)
-                                        .align(Alignment.CenterStart)
-                                )
-                            }
-                        } else {
-                            HorizonReminderChip(
-                                text = horizon,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 4.dp)
-                            )
-                        }
-                    }
                     uiState.composition?.takeIf { uiState.subjects2D.isNotEmpty() }?.let { composition ->
                         if (landscape) {
                             Box(Modifier.fillMaxWidth().padding(top = 4.dp)) {
@@ -833,6 +830,46 @@ private fun LiveHud(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 4.dp)
+                            )
+                        }
+                    }
+                    if (landscape) {
+                        Box(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                            CompactAdviceBubble(
+                                mode = director.directingMode,
+                                director = director,
+                                analysis = analysis,
+                                directorAdvice = uiState.directorAdvice,
+                                modifier = Modifier
+                                    .widthIn(max = 360.dp)
+                                    .align(Alignment.CenterStart)
+                            )
+                        }
+                    } else {
+                        Box(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                            CompactAdviceBubble(
+                                mode = director.directingMode,
+                                director = director,
+                                analysis = analysis,
+                                directorAdvice = uiState.directorAdvice,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(32.dp)
+                            .padding(top = 4.dp)
+                    ) {
+                        uiState.horizonAdvice?.takeIf { it.isNotBlank() }?.let { horizon ->
+                            HorizonReminderChip(
+                                text = horizon,
+                                modifier = if (landscape) {
+                                    Modifier.widthIn(max = 360.dp)
+                                } else {
+                                    Modifier.fillMaxWidth()
+                                }
                             )
                         }
                     }
@@ -1082,7 +1119,6 @@ private fun CompactAdviceBubble(
     director: DirectorState,
     analysis: LiveAnalysis?,
     directorAdvice: String?,
-    onConfirmStep: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var label: String? = null
@@ -1149,14 +1185,6 @@ private fun CompactAdviceBubble(
                 maxLines = if (expanded) Int.MAX_VALUE else 2,
                 overflow = if (expanded) TextOverflow.Clip else TextOverflow.Ellipsis
             )
-            if (mode == DirectingMode.DIRECTING && !directorAdvice.isNullOrBlank()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    OverlayTextButton(text = "已完成，继续", onClick = onConfirmStep)
-                }
-            }
         }
     }
 }
@@ -1710,6 +1738,27 @@ private fun loadOrientedBitmap(path: String): android.graphics.Bitmap? {
     }.getOrNull()
 }
 
+
+@Composable
+private fun ConfirmStepButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xFFFFD54F))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 7.dp)
+    ) {
+        Text(
+            text = "已完成，下一步",
+            color = Color(0xFF1A1A1A),
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
 
 @Composable
 private fun OverlayTextButton(text: String, onClick: () -> Unit) {

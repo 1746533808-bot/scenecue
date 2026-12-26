@@ -6,7 +6,6 @@ import com.scenecue.domain.model.ShotAngle
 import com.scenecue.domain.model.ShotType
 import com.scenecue.domain.model.TrackingStatus
 import com.scenecue.spatial.ar.ArCoreCoordinateMath
-import com.scenecue.spatial.ar.SpatialOperatingTier
 import com.scenecue.spatial.ar.SpatialQualityGate
 import com.scenecue.spatial.contract.CandidateSummary
 import com.scenecue.spatial.contract.DetectedPlane
@@ -21,19 +20,43 @@ import com.scenecue.spatial.contract.SpatialGuidanceState
 import com.scenecue.spatial.contract.SpatialObservationFrame
 import com.scenecue.spatial.contract.SpatialTier
 import com.scenecue.spatial.contract.VirtualPreviewPacket
-import java.util.Locale
+import com.scenecue.spatial.core.CameraCandidatePlanner
+import com.scenecue.spatial.core.CameraCandidateSearch
+import com.scenecue.spatial.core.CameraModel as CoreCameraModel
+import com.scenecue.spatial.core.CandidateFraming as CoreCandidateFraming
+import com.scenecue.spatial.core.DualSubjectConstraint
+import com.scenecue.spatial.core.EvaluatedCandidate
+import com.scenecue.spatial.core.ForegroundObstructionPolicy
+import com.scenecue.spatial.core.FramingTarget
+import com.scenecue.spatial.core.PoseGuidancePhase
+import com.scenecue.spatial.core.PoseWC as CorePoseWC
+import com.scenecue.spatial.core.PoseGuidancePlanner
+import com.scenecue.spatial.core.RgbdFrame as CoreRgbdFrame
+import com.scenecue.spatial.core.RefinementConfig
+import com.scenecue.spatial.core.RealViewCheck
+import com.scenecue.spatial.core.SpatialSceneFrameInput
+import com.scenecue.spatial.core.SpatialSceneModelBuilder
+import com.scenecue.spatial.core.SpatialTargetRegion
+import com.scenecue.spatial.core.SubjectDepthBand
+import com.scenecue.spatial.core.SubjectDepthBandSelector
+import com.scenecue.spatial.core.ToricCameraPlanner
+import com.scenecue.spatial.core.ToricSpaceSampler
+import com.scenecue.spatial.core.TraversabilityMap as CoreTraversabilityMap
+import com.scenecue.spatial.core.TargetVisibility
+import com.scenecue.spatial.core.Vec3 as CoreVec3
+import com.scenecue.spatial.core.GroundCell
+import java.util.ArrayDeque
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
+import kotlin.math.acos
 import kotlin.math.abs
-import kotlin.math.atan2
-import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -73,14 +96,40 @@ class LocalSpatialEngine(
     private var estimatedSubjectWorld: Vec3? = null
     private var plannedSubjectWorld: Vec3? = null
     private var needsReplan: Boolean = true
+    private var keyframesSincePlan: Int = 0
+    private var subjectMissFrames: Int = 0
     private var subjectConfidence: Float = 0f
     private var latestPlanes: List<DetectedPlane> = emptyList()
     private var latestCameraPose: Pose? = null
+    private var latestObservation: SpatialObservationFrame? = null
+    private val recentObservations = ArrayDeque<SpatialObservationFrame>()
+    private val sceneModelBuilder = SpatialSceneModelBuilder(
+        voxelSizeMeters = 0.04f,
+        maxPoints = MAX_SCENE_POINTS,
+        sampleStride = 2,
+        minTargetPoints = MIN_TARGET_POINTS
+    )
+    private val candidatePlanner = CameraCandidatePlanner()
+    private val candidateSearch = CameraCandidateSearch(planner = candidatePlanner)
 
     // Candidate management
     private var candidates: List<CandidateSummary> = emptyList()
     private var activeCandidateId: String? = null
     private val rejectedCandidateIds = mutableSetOf<String>()
+    private val candidateWaypoints = mutableMapOf<String, List<Pose>>()
+
+    private data class CandidateOption(
+        val id: String,
+        val label: String,
+        val pose: CorePoseWC,
+        val score: Float,
+        val visibility: Float,
+        val framingScore: Float,
+        val confidence: Float,
+        val movementCost: Float,
+        val unknownRatio: Float,
+        val path: List<CoreVec3>
+    )
 
     override fun resetSession(capabilities: SpatialCapabilities) {
         synchronized(lock) {
@@ -90,11 +139,16 @@ class LocalSpatialEngine(
             estimatedSubjectWorld = null
             plannedSubjectWorld = null
             needsReplan = true
+            keyframesSincePlan = 0
+            subjectMissFrames = 0
             subjectConfidence = 0f
             latestPlanes = emptyList()
             latestCameraPose = null
+            latestObservation = null
+            recentObservations.clear()
             candidates = emptyList()
             activeCandidateId = null
+            candidateWaypoints.clear()
             rejectedCandidateIds.clear()
 
             _guidanceState.value = if (capabilities.tier == SpatialTier.UNSUPPORTED) {
@@ -116,21 +170,39 @@ class LocalSpatialEngine(
 
     override fun updateShotGoal(goal: ShotSpatialGoal) {
         synchronized(lock) {
-            val changed = currentGoal?.shotId != goal.shotId ||
-                currentGoal?.planVersion != goal.planVersion ||
-                currentGoal?.shotType != goal.shotType ||
-                currentGoal?.angle != goal.angle
+            val previousGoal = currentGoal
+            val changed = previousGoal == null ||
+                previousGoal.projectId != goal.projectId ||
+                previousGoal.planVersion != goal.planVersion ||
+                previousGoal.shotId != goal.shotId ||
+                previousGoal.shotType != goal.shotType ||
+                previousGoal.angle != goal.angle ||
+                previousGoal.targetSubjectIds != goal.targetSubjectIds ||
+                previousGoal.framing != goal.framing ||
+                previousGoal.camera != goal.camera
             currentGoal = goal
             if (changed) {
                 rejectedCandidateIds.clear()
                 activeCandidateId = null
                 candidates = emptyList()
+                candidateWaypoints.clear()
+                recentObservations.clear()
+                estimatedSubjectWorld = null
                 plannedSubjectWorld = null
+                latestObservation = null
+                subjectConfidence = 0f
                 needsReplan = true
-                val cam = latestCameraPose
-                if (cam != null && estimatedSubjectWorld != null) {
-                    replanLocked(cam, frameConfidence = subjectConfidence)
-                }
+                keyframesSincePlan = 0
+                subjectMissFrames = 0
+                mapVersion += 1
+                _guidanceState.value = _guidanceState.value.copy(
+                    mapVersion = mapVersion,
+                    phase = GuidancePhase.NEEDS_MORE_OBSERVATION,
+                    activeCandidate = null,
+                    alternatives = emptyList(),
+                    navigation = null,
+                    degradeReason = "镜头目标已更新，请重新观察主体和周边空间"
+                )
             }
         }
     }
@@ -146,7 +218,10 @@ class LocalSpatialEngine(
                 return
             }
 
-            // 1. Confidence-aware quality circuit breaker
+            // 1. Confidence-aware quality circuit breaker.
+            // Keep the already-built local map/candidates on transient failures; a single bad
+            // depth frame must not force the user to rescan the whole scene. On recovery a replan
+            // refreshes candidates from the retained keyframes plus the new observation.
             val verdict = qualityGate.evaluate(frame.quality)
             if (frame.tracking != TrackingStatus.TRACKING || verdict.reason != null) {
                 needsReplan = true
@@ -172,13 +247,28 @@ class LocalSpatialEngine(
             }
 
             latestCameraPose = camPose
+            latestObservation = frame
             if (frame.planes.isNotEmpty()) {
                 latestPlanes = frame.planes
+            }
+            if (shouldStoreSpatialKeyframe(frame)) {
+                recentObservations.addLast(frame)
+                while (recentObservations.size > MAX_SCENE_FRAMES) {
+                    recentObservations.removeFirst()
+                }
+                keyframesSincePlan += 1
+                if (candidates.isEmpty() || needsReplan ||
+                    keyframesSincePlan >= REPLAN_KEYFRAME_INTERVAL
+                ) {
+                    mapVersion += 1
+                    needsReplan = true
+                }
             }
 
             // 2. Back-project primary 2D subject into 3D world coordinates
             val projected = backProjectPrimarySubject(frame, camPose)
             if (projected != null) {
+                subjectMissFrames = 0
                 estimatedSubjectWorld = estimatedSubjectWorld?.let { prev ->
                     // Exponential moving average to damp jitter
                     Vec3(
@@ -188,7 +278,6 @@ class LocalSpatialEngine(
                     )
                 } ?: projected.first
                 subjectConfidence = projected.second
-                mapVersion += 1
                 val planned = plannedSubjectWorld
                 val currentSubject = estimatedSubjectWorld
                 if (planned == null || currentSubject == null) {
@@ -199,7 +288,22 @@ class LocalSpatialEngine(
                             (currentSubject.y - planned.y) * (currentSubject.y - planned.y) +
                             (currentSubject.z - planned.z) * (currentSubject.z - planned.z)
                     )
-                    if (moved > SUBJECT_REPLAN_DISTANCE_M) needsReplan = true
+                    if (moved > SUBJECT_REPLAN_DISTANCE_M) {
+                        mapVersion += 1
+                        needsReplan = true
+                    }
+                }
+            } else {
+                subjectMissFrames += 1
+                if (estimatedSubjectWorld == null || subjectMissFrames >= MAX_SUBJECT_MISS_FRAMES) {
+                    estimatedSubjectWorld = null
+                    plannedSubjectWorld = null
+                    candidates = emptyList()
+                    activeCandidateId = null
+                    candidateWaypoints.clear()
+                    recentObservations.clear()
+                    keyframesSincePlan = 0
+                    needsReplan = true
                 }
             }
 
@@ -236,6 +340,7 @@ class LocalSpatialEngine(
         synchronized(lock) {
             val currentId = activeCandidateId ?: return
             rejectedCandidateIds += currentId
+            candidateWaypoints.remove(currentId)
             val remaining = candidates.filterNot { it.candidateId in rejectedCandidateIds }
             candidates = remaining
             activeCandidateId = remaining.firstOrNull()?.candidateId
@@ -289,100 +394,348 @@ class LocalSpatialEngine(
         }
     }
 
+    private fun candidateOption(
+        evaluated: EvaluatedCandidate,
+        id: String = evaluated.id,
+        label: String = evaluated.label,
+        pose: CorePoseWC = evaluated.pose,
+        score: Float = evaluated.score
+    ): CandidateOption = CandidateOption(
+        id = id,
+        label = label,
+        pose = pose,
+        score = score,
+        visibility = evaluated.visibility.conservativeVisibility,
+        framingScore = evaluated.framing?.framingScore ?: 0f,
+        confidence = evaluated.render.sceneView.previewConfidence,
+        movementCost = evaluated.movementCost,
+        unknownRatio = evaluated.visibility.unknownRatio,
+        path = evaluated.path?.waypoints.orEmpty()
+    )
+
+    private fun planSingleSubjectCandidates(
+        sceneCloud: com.scenecue.spatial.core.ColoredPointCloud,
+        targetObjectIds: Set<Int>,
+        targetWorld: CoreVec3,
+        currentPose: CorePoseWC,
+        sourceCamera: CoreCameraModel,
+        framing: FramingTarget,
+        groundMap: CoreTraversabilityMap?,
+        maxWalkPathMeters: Float
+    ): Pair<List<CandidateOption>, String> {
+        val search = candidateSearch.search(
+            sceneCloud = sceneCloud,
+            targetObjectIds = targetObjectIds,
+            targetWorld = targetWorld,
+            currentPose = currentPose,
+            sourceCamera = sourceCamera,
+            framing = framing,
+            renderWidth = PLAN_RENDER_WIDTH,
+            renderHeight = PLAN_RENDER_HEIGHT,
+            groundMap = groundMap,
+            clearanceMeters = STANDING_CLEARANCE_METERS,
+            maxPathLengthMeters = maxWalkPathMeters,
+            config = RefinementConfig(
+                maxRounds = if (loadDegradeLevel == 0) 1 else 0,
+                lateralStepMeters = 0.20f,
+                depthStepMeters = 0.20f,
+                heightStepMeters = 0.12f,
+                minScoreGain = MIN_REFINEMENT_SCORE_GAIN,
+                sceneVersion = mapVersion
+            )
+        )
+        val candidates = search.initialPlan.accepted.toMutableList()
+        search.finalBest?.let { refined ->
+            if (candidates.none { it.id == refined.id }) candidates += refined
+        }
+        return candidates.map { candidateOption(it) } to search.message
+    }
+
+    private fun planDualSubjectCandidates(
+        sceneCloud: com.scenecue.spatial.core.ColoredPointCloud,
+        objectA: Int,
+        objectB: Int,
+        worldA: CoreVec3,
+        worldB: CoreVec3,
+        currentPose: CorePoseWC,
+        sourceCamera: CoreCameraModel,
+        framing: FramingTarget,
+        groundMap: CoreTraversabilityMap?,
+        maxWalkPathMeters: Float,
+        shotType: ShotType?
+    ): Pair<List<CandidateOption>, String> {
+        val dual = DualSubjectConstraint(
+            objectIdA = objectA,
+            objectIdB = objectB,
+            worldA = worldA,
+            worldB = worldB,
+            targetX_A = if (shotType == ShotType.OVER_THE_SHOULDER) 0.18f else 0.35f,
+            targetX_B = 0.68f,
+            targetY_A = 0.52f,
+            targetY_B = 0.50f
+        )
+        val toricConfig = com.scenecue.spatial.core.ToricSpaceConfig()
+        val result = ToricCameraPlanner(planner = candidatePlanner).plan(
+            sceneCloud = sceneCloud,
+            dual = dual,
+            currentPose = currentPose,
+            sourceCamera = sourceCamera,
+            framing = framing,
+            renderWidth = PLAN_RENDER_WIDTH,
+            renderHeight = PLAN_RENDER_HEIGHT,
+            groundMap = groundMap,
+            clearanceMeters = STANDING_CLEARANCE_METERS,
+            maxPathLengthMeters = maxWalkPathMeters,
+            toricConfig = toricConfig
+        )
+        val candidates = result.accepted.map { toric ->
+            candidateOption(
+                evaluated = toric.evaluated,
+                id = toric.candidate.id,
+                label = toric.candidate.label,
+                pose = toric.candidate.pose,
+                score = toric.score
+            )
+        }.toMutableList()
+
+        val current = candidatePlanner.evaluatePose(
+            id = "current",
+            label = "current",
+            pose = currentPose,
+            sceneCloud = sceneCloud,
+            targetObjectIds = setOf(objectA, objectB),
+            targetWorld = (worldA + worldB) * 0.5f,
+            currentPose = currentPose,
+            sourceCamera = sourceCamera,
+            framing = framing,
+            renderWidth = PLAN_RENDER_WIDTH,
+            renderHeight = PLAN_RENDER_HEIGHT,
+            groundMap = groundMap,
+            clearanceMeters = STANDING_CLEARANCE_METERS,
+            maxPathLengthMeters = maxWalkPathMeters
+        )
+        val currentLayoutError = ToricSpaceSampler().layoutError(
+            pose = currentPose,
+            camera = sourceCamera,
+            dual = dual,
+            config = toricConfig
+        )
+        if (current.accepted && currentLayoutError <= toricConfig.maxAcceptableLayoutError) {
+            val layoutScore = (1f - currentLayoutError.coerceIn(0f, 1f))
+            candidates += candidateOption(
+                evaluated = current,
+                score = current.score * (0.75f + 0.25f * layoutScore)
+            )
+        }
+        return candidates to result.message
+    }
+
     private fun replanLocked(camPose: Pose, frameConfidence: Float) {
-        val subject = estimatedSubjectWorld ?: return
+        candidateWaypoints.clear()
         val goal = currentGoal
-        val shotType = goal?.shotType ?: ShotType.MEDIUM
-        val shotAngle = goal?.angle ?: ShotAngle.EYE_LEVEL
-        val capturedPoses = goal?.capturedPoses ?: emptyList()
-
-        val floorY = latestPlanes
-            .filter { it.orientation == PlaneOrientation.HORIZONTAL_UPWARD }
-            .minByOrNull { abs(it.centerPose.ty - (camPose.ty - DEFAULT_EYE_HEIGHT_M)) }
-            ?.centerPose?.ty
-            ?: (camPose.ty - DEFAULT_EYE_HEIGHT_M)
-
-        val (idealDist, distSamples) = when (shotType) {
-            ShotType.WIDE -> 3.0f to listOf(2.6f, 3.2f)
-            ShotType.MEDIUM, ShotType.TWO_SHOT, ShotType.OVER_THE_SHOULDER -> 2.0f to listOf(1.7f, 2.3f)
-            ShotType.CLOSE_UP, ShotType.EXTREME_CLOSE_UP, ShotType.DETAIL -> 1.15f to listOf(1.0f, 1.35f)
-            ShotType.POV, ShotType.OTHER -> 1.8f to listOf(1.5f, 2.1f)
+        val frameInputs = recentObservations.mapNotNull(::toSceneFrameInput)
+        if (frameInputs.isEmpty()) {
+            publishNeedMoreObservation(frameConfidence, "没有可用的目标区域与对齐深度帧")
+            return
         }
-        val targetCamY = when (shotAngle) {
-            ShotAngle.LOW_ANGLE -> floorY + 0.95f
-            ShotAngle.HIGH_ANGLE -> floorY + 1.85f
-            ShotAngle.OVERHEAD -> floorY + 2.10f
-            ShotAngle.EYE_LEVEL, ShotAngle.OTHER -> camPose.ty.coerceIn(floorY + 1.15f, floorY + 1.75f)
+        val requestedObjectIds = frameInputs
+            .flatMap { it.targetRegions }
+            .map { it.objectId }
+            .toSet()
+        if (requestedObjectIds.isEmpty()) {
+            publishNeedMoreObservation(frameConfidence, "当前观测没有可绑定的目标主体区域")
+            return
+        }
+        val latestDepthPixels = frameInputs.last().rgbd.sourceDepthWidth *
+            frameInputs.last().rgbd.sourceDepthHeight
+        val sampleStride = when {
+            latestDepthPixels >= 100_000 -> 4
+            latestDepthPixels >= 20_000 -> 2
+            else -> 1
+        }
+        val sceneResult = sceneModelBuilder.build(
+            frames = frameInputs,
+            targetObjectIds = requestedObjectIds,
+            sampleStride = sampleStride
+        )
+        val model = sceneResult.model
+        if (model == null) {
+            candidates = emptyList()
+            activeCandidateId = null
+            plannedSubjectWorld = null
+            needsReplan = true
+            publishNeedMoreObservation(
+                frameConfidence,
+                "三维主体支持点不足（${sceneResult.targetPointCount} 点；${sceneResult.reason}），请重新对准主体并缓慢移动采集"
+            )
+            return
         }
 
-        val azimuthSteps = if (loadDegradeLevel >= 1) 6 else 10
-        val camPos = Vec3(camPose.tx, camPose.ty, camPose.tz)
-        val baseAzimuth = atan2(camPos.x - subject.x, camPos.z - subject.z)
+        val pointsPerObject = model.cloud.points.groupingBy { it.objectId }.eachCount()
+        val dualRequired = goal?.targetSubjectIds?.size?.let { it >= 2 } == true ||
+            goal?.shotType == ShotType.TWO_SHOT ||
+            goal?.shotType == ShotType.OVER_THE_SHOULDER
+        val availableObjectIds = requestedObjectIds.filter {
+            (pointsPerObject[it] ?: 0) >= MIN_TARGET_POINTS_PER_SUBJECT
+        }
+        if (dualRequired && (1 !in availableObjectIds || 2 !in availableObjectIds)) {
+            publishNeedMoreObservation(
+                frameConfidence,
+                "当前镜头需要两个主体，但三维支持点为 A=${pointsPerObject[1] ?: 0}、B=${pointsPerObject[2] ?: 0}；请让两个主体都入框并再缓慢观察"
+            )
+            return
+        }
+        val useDualToric = dualRequired && 1 in availableObjectIds && 2 in availableObjectIds
+        val planningObjectIds = if (useDualToric) {
+            setOf(1, 2)
+        } else {
+            val mainObjectId = availableObjectIds.maxByOrNull { pointsPerObject[it] ?: 0 }
+                ?: requestedObjectIds.first()
+            setOf(mainObjectId)
+        }
+        val targetA = if (useDualToric) model.cloud.filterObjectIds(setOf(1)).centroid() else null
+        val targetB = if (useDualToric) model.cloud.filterObjectIds(setOf(2)).centroid() else null
+        val planTargetWorld = if (targetA != null && targetB != null) {
+            (targetA + targetB) * 0.5f
+        } else {
+            model.cloud.filterObjectIds(planningObjectIds).centroid() ?: model.targetWorld
+        }
 
-        val generated = mutableListOf<CandidateSummary>()
-        var idx = 1
-        for (dist in distSamples) {
-            for (step in 0 until azimuthSteps) {
-                val offsetRad = ((step - azimuthSteps / 2) * (Math.PI.toFloat() / azimuthSteps))
-                val az = baseAzimuth + offsetRad
-                val cx = subject.x + dist * sin(az)
-                val cz = subject.z + dist * cos(az)
-                val candPos = Vec3(cx, targetCamY, cz)
-                val candidateId = "cand-${mapVersion}-${idx++}"
-                if (candidateId in rejectedCandidateIds) continue
-
-                // Check minimum clearance from vertical wall planes
-                val wallTooClose = latestPlanes.any { plane ->
-                    plane.orientation == PlaneOrientation.VERTICAL &&
-                        hypot(candPos.x - plane.centerPose.tx, candPos.z - plane.centerPose.tz) < 0.35f
-                }
-                if (wallTooClose) continue
-
-                val pose = buildLookAtCvPose(candPos, subject)
-                val distMove = hypot(candPos.x - camPos.x, candPos.z - camPos.z)
-                val movementCost = (distMove / 4.0f).coerceIn(0f, 1f)
-                val framingScore = (1f - abs(dist - idealDist) / max(idealDist, 0.5f)).coerceIn(0.2f, 1f)
-                val visibility = if (wallTooClose) 0.2f else (1f - abs(offsetRad) / Math.PI.toFloat() * 0.35f).coerceIn(0.4f, 1f)
-                val redundancy = computeRedundancy(candPos, capturedPoses)
-                val unknownRatio = (1f - frameConfidence).coerceIn(0f, 0.8f)
-
-                val score = (
-                    0.32f * visibility +
-                        0.28f * framingScore +
-                        0.20f * frameConfidence -
-                        0.12f * movementCost -
-                        0.08f * redundancy
-                    ).coerceIn(0f, 1f)
-
-                generated += CandidateSummary(
-                    candidateId = candidateId,
-                    pose = pose,
-                    score = score,
-                    visibility = visibility,
-                    framingScore = framingScore,
-                    confidence = frameConfidence,
-                    movementCost = movementCost,
-                    unknownRatio = unknownRatio
+        val currentCorePose = camPose.toCorePose()
+        val sourceCamera = frameInputs.last().rgbd.intrinsics
+        val groundMap = buildGroundMap(model.cloud)
+        val maxWalkPathMeters = maximumWalkPathMeters(goal)
+        val planningResult = runCatching {
+            if (useDualToric && targetA != null && targetB != null) {
+                planDualSubjectCandidates(
+                    sceneCloud = model.cloud,
+                    objectA = 1,
+                    objectB = 2,
+                    worldA = targetA,
+                    worldB = targetB,
+                    currentPose = currentCorePose,
+                    sourceCamera = sourceCamera,
+                    framing = framingTarget(goal),
+                    groundMap = groundMap,
+                    maxWalkPathMeters = maxWalkPathMeters,
+                    shotType = goal?.shotType
+                )
+            } else {
+                planSingleSubjectCandidates(
+                    sceneCloud = model.cloud,
+                    targetObjectIds = planningObjectIds,
+                    targetWorld = planTargetWorld,
+                    currentPose = currentCorePose,
+                    sourceCamera = sourceCamera,
+                    framing = framingTarget(goal),
+                    groundMap = groundMap,
+                    maxWalkPathMeters = maxWalkPathMeters
                 )
             }
-        }
-
-        val ranked = generated.sortedByDescending { it.score }.take(5)
-        candidates = ranked
-        activeCandidateId = ranked.firstOrNull()?.candidateId
-        plannedSubjectWorld = subject
-        needsReplan = false
-        if (activeCandidateId == null) {
+        }.getOrElse { error ->
+            candidates = emptyList()
+            activeCandidateId = null
+            plannedSubjectWorld = null
+            needsReplan = true
             _guidanceState.value = SpatialGuidanceState(
                 mapVersion = mapVersion,
                 tracking = TrackingStatus.TRACKING,
                 phase = GuidancePhase.NO_VALID_CANDIDATE,
                 mapCoverageConfidence = frameConfidence,
-                degradeReason = "未找到安全可达的候选机位，已切回 2D 引导"
+                degradeReason = "三维候选评估失败：${error.message ?: error.javaClass.simpleName}"
             )
-        } else {
-            updateNavigationLocked(camPose, frameConfidence)
+            return
         }
+
+        val plannerCandidates = planningResult.first
+        val planMessage = planningResult.second
+        val evaluated = plannerCandidates.mapNotNull { candidate ->
+            val movementMeters = (candidate.pose.translation - currentCorePose.translation).length()
+            if (groundMap == null && movementMeters > MAX_UNMAPPED_MOVE_METERS) return@mapNotNull null
+            val targetDistance = (candidate.pose.translation - planTargetWorld).length()
+            goal?.camera?.minDistanceM?.let { minDistance ->
+                if (targetDistance < minDistance) return@mapNotNull null
+            }
+            goal?.camera?.maxDistanceM?.let { maxDistance ->
+                if (targetDistance > maxDistance) return@mapNotNull null
+            }
+            val appPose = candidate.pose.toDomainPose()
+            val redundancy = computeRedundancy(
+                Vec3(candidate.pose.translation.x, candidate.pose.translation.y, candidate.pose.translation.z),
+                goal?.capturedPoses ?: emptyList()
+            )
+            val floorY = groundMap?.floorY
+                ?: latestPlanes.firstOrNull { it.orientation == PlaneOrientation.HORIZONTAL_UPWARD }
+                    ?.centerPose?.ty
+                ?: (camPose.ty - DEFAULT_EYE_HEIGHT_M)
+            val desiredCameraY = desiredCameraHeightFor(goal, floorY, camPose.ty)
+            val angleHeightPenalty = if (desiredCameraY != null) {
+                (abs(candidate.pose.translation.y - desiredCameraY) / HEIGHT_PENALTY_RANGE_M)
+                    .coerceIn(0f, 1f) * PREFERRED_HEIGHT_SCORE_WEIGHT
+            } else {
+                0f
+            }
+            val stableScore = (
+                candidate.score - REDUNDANCY_SCORE_WEIGHT * redundancy - angleHeightPenalty
+                ).coerceIn(0f, 1f)
+            val candidateId = "m$mapVersion-${candidate.id}"
+            val eyeOffset = groundMap?.let { camPose.ty - it.floorY } ?: 0f
+            candidateWaypoints[candidateId] = candidate.path
+                .map { waypoint ->
+                    val eye = CoreVec3(waypoint.x, waypoint.y + eyeOffset, waypoint.z)
+                    CorePoseWC.lookAt(eye, planTargetWorld).toDomainPose()
+                }
+                .orEmpty()
+            candidateId to CandidateSummary(
+                candidateId = candidateId,
+                pose = appPose,
+                score = stableScore,
+                visibility = candidate.visibility,
+                framingScore = candidate.framingScore,
+                confidence = candidate.confidence * model.targetConfidence,
+                movementCost = candidate.movementCost,
+                unknownRatio = candidate.unknownRatio
+            )
+        }.sortedByDescending { it.second.score }
+
+        if (evaluated.isEmpty()) {
+            candidates = emptyList()
+            activeCandidateId = null
+            plannedSubjectWorld = null
+            needsReplan = true
+            publishNeedMoreObservation(
+                frameConfidence,
+                if (groundMap == null) {
+                    "未建立可靠地面通行图；三维算法不建议离开当前位置，请扫到地面后重试"
+                } else {
+                    planMessage.ifBlank { "没有通过硬约束的安全候选机位" }
+                }
+            )
+            return
+        }
+
+        val currentId = plannerCandidates.firstOrNull { it.label == "current" }
+            ?.let { "m$mapVersion-${it.id}" }
+        val currentCandidate = evaluated.firstOrNull { it.first == currentId }?.second
+        val bestCandidate = evaluated.first().second
+        val selected = if (currentCandidate != null &&
+            bestCandidate.candidateId != currentCandidate.candidateId &&
+            bestCandidate.score - currentCandidate.score < MIN_MOVE_SCORE_GAIN
+        ) {
+            currentCandidate
+        } else {
+            bestCandidate
+        }
+        candidates = (listOf(selected) + evaluated.map { it.second }
+            .filterNot { it.candidateId == selected.candidateId })
+            .take(MAX_GUIDANCE_CANDIDATES)
+        activeCandidateId = selected.candidateId
+        estimatedSubjectWorld = Vec3(model.targetWorld.x, model.targetWorld.y, model.targetWorld.z)
+        subjectConfidence = (model.targetConfidence * frameConfidence).coerceIn(0f, 1f)
+        plannedSubjectWorld = estimatedSubjectWorld
+        needsReplan = false
+        keyframesSincePlan = 0
+        updateNavigationLocked(camPose, subjectConfidence)
     }
 
     private fun updateNavigationLocked(camPose: Pose, frameConfidence: Float) {
@@ -397,11 +750,59 @@ class LocalSpatialEngine(
             return
         }
 
-        val nav = computeNavigationCommand(camPose, active.pose)
-        val arrived = nav.distanceMeters <= ARRIVAL_DISTANCE_M &&
-            abs(nav.yawDeltaDeg) <= ARRIVAL_YAW_DEG &&
-            abs(nav.upMeters) <= ARRIVAL_HEIGHT_M
-        val phase = if (arrived) GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE else GuidancePhase.NAVIGATING
+        val currentCorePose = camPose.toCorePose()
+        val remainingWaypoints = candidateWaypoints[active.candidateId]
+            .orEmpty()
+            .dropWhile { waypoint ->
+                (waypoint.tx - camPose.tx) * (waypoint.tx - camPose.tx) +
+                    (waypoint.ty - camPose.ty) * (waypoint.ty - camPose.ty) +
+                    (waypoint.tz - camPose.tz) * (waypoint.tz - camPose.tz) <=
+                    PATH_WAYPOINT_ARRIVAL_METERS * PATH_WAYPOINT_ARRIVAL_METERS
+            }
+        val usingIntermediateWaypoint = remainingWaypoints.size > 1
+        val guidanceTarget = if (usingIntermediateWaypoint) {
+            remainingWaypoints.first()
+        } else {
+            active.pose
+        }
+        val framing = framingTarget(currentGoal)
+        val realViewCheck = latestObservation?.let { observation ->
+            buildRealViewCheck(observation, framing)
+        }
+        val result = PoseGuidancePlanner.plan(
+            currentPose = currentCorePose,
+            targetPose = guidanceTarget.toCorePose(),
+            framing = framing,
+            foregroundPolicy = ForegroundObstructionPolicy(),
+            realViewCheck = realViewCheck
+        )
+        val actionText = if (usingIntermediateWaypoint &&
+            result.phase == PoseGuidancePhase.ARRIVED_FOR_2D_FINE_TUNE
+        ) {
+            "已到达路径点，继续下一段"
+        } else {
+            result.primaryActionText
+        }
+        val nav = NavigationCommand(
+            forwardMeters = result.forwardMeters,
+            rightMeters = result.rightMeters,
+            upMeters = result.upMeters,
+            yawDeltaDeg = result.yawDeltaDeg,
+            pitchDeltaDeg = result.pitchDeltaDeg,
+            distanceMeters = result.horizontalDistanceMeters,
+            primaryActionText = actionText,
+            waypointsWorld = remainingWaypoints
+        )
+        val phase = if (usingIntermediateWaypoint &&
+            result.phase == PoseGuidancePhase.ARRIVED_FOR_2D_FINE_TUNE
+        ) {
+            GuidancePhase.NAVIGATING
+        } else when (result.phase) {
+            PoseGuidancePhase.ARRIVED_FOR_2D_FINE_TUNE,
+            PoseGuidancePhase.EARLY_ACHIEVED -> GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE
+            PoseGuidancePhase.NAVIGATING -> GuidancePhase.NAVIGATING
+            PoseGuidancePhase.PREDICTION_ERROR -> GuidancePhase.NO_VALID_CANDIDATE
+        }
 
         _guidanceState.value = SpatialGuidanceState(
             mapVersion = mapVersion,
@@ -413,6 +814,429 @@ class LocalSpatialEngine(
             navigation = nav,
             degradeReason = null
         )
+    }
+
+    private fun shouldStoreSpatialKeyframe(frame: SpatialObservationFrame): Boolean {
+        val depth = frame.depth ?: return false
+        if (depth.width <= 0 || depth.height <= 0 || frame.intrinsics.fx <= 1f || frame.intrinsics.fy <= 1f) {
+            return false
+        }
+        if (frame.subjects2D.isEmpty()) return false
+        if (frame.subjects2D.none { sampleSubjectDepth(depth, it.box) != null }) return false
+        val previous = recentObservations.peekLast() ?: return true
+        val previousPose = previous.cameraPose
+        val currentPose = frame.cameraPose
+        val dx = currentPose.tx - previousPose.tx
+        val dy = currentPose.ty - previousPose.ty
+        val dz = currentPose.tz - previousPose.tz
+        val translation = sqrt(dx * dx + dy * dy + dz * dz)
+        if (translation >= KEYFRAME_TRANSLATION_METERS) return true
+
+        val previousForward = ArCoreCoordinateMath.rotateVectorByQuaternion(
+            0f, 0f, 1f,
+            previousPose.qx, previousPose.qy, previousPose.qz, previousPose.qw
+        )
+        val currentForward = ArCoreCoordinateMath.rotateVectorByQuaternion(
+            0f, 0f, 1f,
+            currentPose.qx, currentPose.qy, currentPose.qz, currentPose.qw
+        )
+        val dot = (
+            previousForward[0] * currentForward[0] +
+                previousForward[1] * currentForward[1] +
+                previousForward[2] * currentForward[2]
+            ).coerceIn(-1f, 1f)
+        val rotationDeg = Math.toDegrees(acos(dot).toDouble()).toFloat()
+        return rotationDeg >= KEYFRAME_ROTATION_DEG
+    }
+
+    private fun toSceneFrameInput(frame: SpatialObservationFrame): SpatialSceneFrameInput? {
+        val depth = frame.depth ?: return null
+        val intrinsics = frame.intrinsics
+        if (depth.width <= 0 || depth.height <= 0 || intrinsics.width <= 0 || intrinsics.height <= 0) {
+            return null
+        }
+        val scaleX = depth.width.toFloat() / intrinsics.width
+        val scaleY = depth.height.toFloat() / intrinsics.height
+        val coreCamera = CoreCameraModel(
+            fx = intrinsics.fx * scaleX,
+            fy = intrinsics.fy * scaleY,
+            cx = intrinsics.cx * scaleX,
+            cy = intrinsics.cy * scaleY,
+            width = depth.width,
+            height = depth.height
+        )
+        val corePose = CorePoseWC.fromQuaternion(
+            tx = frame.cameraPose.tx,
+            ty = frame.cameraPose.ty,
+            tz = frame.cameraPose.tz,
+            qx = frame.cameraPose.qx,
+            qy = frame.cameraPose.qy,
+            qz = frame.cameraPose.qz,
+            qw = frame.cameraPose.qw
+        )
+        val sourceWidth = frame.depthAlignment?.sourceWidth?.takeIf { it > 0 } ?: depth.width
+        val sourceHeight = frame.depthAlignment?.sourceHeight?.takeIf { it > 0 } ?: depth.height
+        val confidenceUsable = hasUsableDepthConfidence(frame)
+        val rgbd = CoreRgbdFrame(
+            frameId = frame.frameId,
+            pose = corePose,
+            intrinsics = coreCamera,
+            depthWidth = depth.width,
+            depthHeight = depth.height,
+            depthMm = depth.copyDepthMm(),
+            confidence = if (confidenceUsable) depth.copyConfidence() else null,
+            sourceDepthWidth = sourceWidth.coerceAtMost(depth.width),
+            sourceDepthHeight = sourceHeight.coerceAtMost(depth.height),
+            minConfidence = if (confidenceUsable) MIN_DEPTH_CONFIDENCE else 0f
+        )
+        return SpatialSceneFrameInput(rgbd, targetRegionsFor(frame, depth))
+    }
+
+    private fun targetRegionsFor(
+        frame: SpatialObservationFrame,
+        depth: com.scenecue.spatial.contract.DepthBuffer
+    ): List<SpatialTargetRegion> {
+        val subjects = frame.subjects2D
+        if (subjects.isEmpty()) return emptyList()
+        val goal = currentGoal
+        val requestedIds = goal?.targetSubjectIds.orEmpty()
+        val dualRequired = requestedIds.size >= 2 ||
+            goal?.shotType == ShotType.TWO_SHOT ||
+            goal?.shotType == ShotType.OVER_THE_SHOULDER
+        val selected = if (dualRequired) {
+            val explicit = requestedIds.take(2).mapIndexedNotNull { index, id ->
+                subjects.firstOrNull { it.subjectId == id }?.let { (index + 1) to it }
+            }
+            when {
+                explicit.size >= 2 -> explicit
+                requestedIds.isEmpty() && subjects.size >= 2 -> subjects
+                    .sortedByDescending { subjectAreaScore(it) }
+                    .take(2)
+                    .mapIndexed { index, subject -> (index + 1) to subject }
+                explicit.isNotEmpty() -> explicit
+                else -> listOf(SPATIAL_TARGET_OBJECT_ID to primarySubject(subjects))
+            }
+        } else {
+            listOf(SPATIAL_TARGET_OBJECT_ID to primarySubject(subjects))
+        }
+        return selected.mapNotNull { (objectId, subject) ->
+            val band = sampleSubjectDepth(depth, subject.box) ?: return@mapNotNull null
+            SpatialTargetRegion(
+                objectId = objectId,
+                left = subject.box.left.coerceIn(0f, 1f),
+                top = subject.box.top.coerceIn(0f, 1f),
+                right = subject.box.right.coerceIn(0f, 1f),
+                bottom = subject.box.bottom.coerceIn(0f, 1f),
+                confidence = subject.confidence.coerceIn(0f, 1f),
+                centerDepthMeters = band.centerMeters,
+                depthToleranceMeters = max(
+                    MIN_TARGET_DEPTH_BAND_M,
+                    band.toleranceMeters
+                )
+            )
+        }
+    }
+
+    private fun primarySubject(subjects: List<ObservedSubject2D>): ObservedSubject2D =
+        subjects.firstOrNull { it.isUserSelected }
+            ?: subjects.maxBy { subjectAreaScore(it) }
+
+    private fun subjectAreaScore(subject: ObservedSubject2D): Float =
+        (subject.box.right - subject.box.left) *
+            (subject.box.bottom - subject.box.top) * subject.confidence
+
+    private fun sampleSubjectDepth(
+        depth: com.scenecue.spatial.contract.DepthBuffer,
+        box: com.scenecue.spatial.contract.NormalizedBox
+    ): SubjectDepthBand? {
+        val x0 = (box.left * depth.width).toInt().coerceIn(0, depth.width - 1)
+        val x1 = (box.right * depth.width).toInt().coerceIn(x0, depth.width - 1)
+        val y0 = (box.top * depth.height).toInt().coerceIn(0, depth.height - 1)
+        val y1 = (box.bottom * depth.height).toInt().coerceIn(y0, depth.height - 1)
+        val stride = (max(x1 - x0, y1 - y0) / SUBJECT_DEPTH_SAMPLE_BUDGET).coerceAtLeast(1)
+        val values = ArrayList<Int>()
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                val index = y * depth.width + x
+                if (index < depth.depthCount) {
+                    val millimeters = depth.depthAt(index).toInt() and 0xFFFF
+                    if (millimeters in MIN_DEPTH_MM..MAX_DEPTH_MM) values += millimeters
+                }
+                x += stride
+            }
+            y += stride
+        }
+        if (values.isEmpty()) return null
+        return SubjectDepthBandSelector.select(
+            valuesMm = values,
+            minDepthMm = MIN_DEPTH_MM,
+            maxDepthMm = MAX_DEPTH_MM,
+            minSamples = MIN_SUBJECT_DEPTH_SAMPLES
+        )
+    }
+
+    private fun hasUsableDepthConfidence(frame: SpatialObservationFrame): Boolean {
+        val mean = frame.quality?.depthConfidenceMean ?: return true
+        return mean >= MIN_DEPTH_CONFIDENCE
+    }
+
+    private fun buildRealViewCheck(
+        frame: SpatialObservationFrame,
+        framing: FramingTarget
+    ): RealViewCheck? {
+        if (currentGoal?.targetSubjectIds?.size?.let { it >= 2 } == true) return null
+        val subject = frame.subjects2D.firstOrNull { it.isUserSelected }
+            ?: frame.subjects2D.maxByOrNull { subjectAreaScore(it) }
+            ?: return null
+        if (subject.subjectId == "spatial-center") return null
+        val depth = frame.depth ?: return null
+        val depthBand = sampleSubjectDepth(depth, subject.box) ?: return null
+        val centerDepth = depthBand.centerMeters
+        val confidenceUsable = hasUsableDepthConfidence(frame)
+        val box = subject.box
+        val x0 = (box.left * depth.width).toInt().coerceIn(0, depth.width - 1)
+        val x1 = (box.right * depth.width).toInt().coerceIn(x0, depth.width - 1)
+        val y0 = (box.top * depth.height).toInt().coerceIn(0, depth.height - 1)
+        val y1 = (box.bottom * depth.height).toInt().coerceIn(y0, depth.height - 1)
+        val regionStep = (max(x1 - x0, y1 - y0) / REAL_VIEW_REGION_SAMPLE_BUDGET).coerceAtLeast(1)
+        val depthTolerance = max(MIN_TARGET_DEPTH_BAND_M, depthBand.toleranceMeters)
+        var targetSamples = 0
+        var visible = 0
+        var occluded = 0
+        var unknown = 0
+        var y = y0
+        while (y <= y1) {
+            var x = x0
+            while (x <= x1) {
+                targetSamples++
+                val index = y * depth.width + x
+                val millimeters = if (index < depth.depthCount) depth.depthAt(index).toInt() and 0xFFFF else 0
+                val confidence = if (!confidenceUsable) {
+                    1f
+                } else if (index < depth.depthCount) {
+                    depth.confidenceAt(index)?.div(255f) ?: 1f
+                } else {
+                    0f
+                }
+                if (millimeters !in MIN_DEPTH_MM..MAX_DEPTH_MM ||
+                    (confidenceUsable && confidence < MIN_DEPTH_CONFIDENCE)
+                ) {
+                    unknown++
+                } else {
+                    val meters = millimeters / 1000f
+                    when {
+                        abs(meters - centerDepth) <= depthTolerance -> visible++
+                        meters < centerDepth - depthTolerance -> occluded++
+                        else -> unknown++
+                    }
+                }
+                x += regionStep
+            }
+            y += regionStep
+        }
+        if (targetSamples == 0) return null
+
+        val fullFrameStep = max(depth.width, depth.height) / REAL_VIEW_FRAME_SAMPLE_BUDGET
+        val sampleStep = fullFrameStep.coerceAtLeast(1)
+        var totalValid = 0
+        var nearOutsideTarget = 0
+        var py = 0
+        while (py < depth.height) {
+            var px = 0
+            while (px < depth.width) {
+                val index = py * depth.width + px
+                val millimeters = if (index < depth.depthCount) depth.depthAt(index).toInt() and 0xFFFF else 0
+                if (millimeters in MIN_DEPTH_MM..MAX_DEPTH_MM) {
+                    totalValid++
+                    val u = (px + 0.5f) / depth.width
+                    val v = (py + 0.5f) / depth.height
+                    val outsideTarget = u !in box.left..box.right || v !in box.top..box.bottom
+                    if (outsideTarget && millimeters / 1000f < centerDepth * FOREGROUND_RELATIVE_DEPTH) {
+                        nearOutsideTarget++
+                    }
+                }
+                px += sampleStep
+            }
+            py += sampleStep
+        }
+        val totalTarget = (visible + occluded + unknown).coerceAtLeast(1)
+        val heightRatio = (box.bottom - box.top).coerceIn(0f, 1f)
+        val headroom = box.top.coerceIn(0f, 1f)
+        val centerX = ((box.left + box.right) * 0.5f).coerceIn(0f, 1f)
+        val centerOffset = abs(centerX - 0.5f)
+        val clipped = box.left <= 0.01f || box.top <= 0.01f ||
+            box.right >= 0.99f || box.bottom >= 0.99f
+        val framingScore = (
+            0.6f * heightRatio.coerceIn(0f, 1f) +
+                0.25f * (1f - centerOffset.coerceIn(0f, 0.5f) * 2f) +
+                0.15f * headroom.coerceIn(0f, 1f)
+            ).coerceIn(0f, 1f)
+        return RealViewCheck(
+            visibility = TargetVisibility(
+                targetObjectIds = setOf(SPATIAL_TARGET_OBJECT_ID),
+                targetPixels = totalTarget,
+                visiblePixels = visible,
+                occludedPixels = occluded,
+                unknownPixels = unknown,
+                conservativeVisibility = visible.toFloat() / totalTarget,
+                possibleVisibility = (visible + unknown).toFloat() / totalTarget,
+                unknownRatio = unknown.toFloat() / totalTarget,
+                reliable = totalTarget >= framing.minTargetPixels && subject.confidence >= MIN_REAL_VIEW_CONFIDENCE
+            ),
+            framing = CoreCandidateFraming(
+                minX = (box.left * depth.width).toInt(),
+                minY = (box.top * depth.height).toInt(),
+                maxX = (box.right * depth.width).toInt(),
+                maxY = (box.bottom * depth.height).toInt(),
+                heightRatio = heightRatio,
+                headroomRatio = headroom,
+                centerOffset = centerOffset,
+                clipped = clipped,
+                framingScore = framingScore
+            ),
+            foregroundObstructionRatio = if (totalValid > 0) {
+                nearOutsideTarget.toFloat() / totalValid
+            } else {
+                0f
+            }
+        )
+    }
+
+    private fun buildGroundMap(
+        sceneCloud: com.scenecue.spatial.core.ColoredPointCloud
+    ): CoreTraversabilityMap? {
+        val floor = latestPlanes
+            .filter { it.orientation == PlaneOrientation.HORIZONTAL_UPWARD }
+            .maxByOrNull { min(it.extentX, it.extentZ) }
+            ?: return null
+        val safeRadius = min(floor.extentX, floor.extentZ) * 0.45f - STANDING_CLEARANCE_METERS
+        if (safeRadius < MIN_KNOWN_FLOOR_RADIUS_M) return null
+        val cellSize = GROUND_CELL_SIZE_M
+        val cells = (safeRadius * 2f / cellSize).toInt().coerceIn(4, MAX_GROUND_MAP_CELLS)
+        val span = cells * cellSize
+        val originX = floor.centerPose.tx - span * 0.5f
+        val originZ = floor.centerPose.tz - span * 0.5f
+        val states = ByteArray(cells * cells) { GroundCell.UNKNOWN.code }
+        for (iy in 0 until cells) {
+            for (ix in 0 until cells) {
+                val x = originX + (ix + 0.5f) * cellSize
+                val z = originZ + (iy + 0.5f) * cellSize
+                if (hypot(x - floor.centerPose.tx, z - floor.centerPose.tz) <= safeRadius) {
+                    states[iy * cells + ix] = GroundCell.FREE.code
+                }
+            }
+        }
+        for (point in sceneCloud.points) {
+            val heightAboveFloor = point.position.y - floor.centerPose.ty
+            if (heightAboveFloor !in MIN_WALK_OBSTACLE_HEIGHT_M..MAX_WALK_OBSTACLE_HEIGHT_M) continue
+            val ix = floor((point.position.x - originX) / cellSize).toInt()
+            val iy = floor((point.position.z - originZ) / cellSize).toInt()
+            if (ix in 0 until cells && iy in 0 until cells) {
+                states[iy * cells + ix] = GroundCell.OCCUPIED.code
+            }
+        }
+        return CoreTraversabilityMap(
+            originX = originX,
+            originZ = originZ,
+            floorY = floor.centerPose.ty,
+            cellSize = cellSize,
+            width = cells,
+            height = cells,
+            states = states
+        )
+    }
+
+    private fun framingTarget(goal: ShotSpatialGoal?): FramingTarget = when (goal?.shotType) {
+        ShotType.WIDE -> FramingTarget(
+            minHeightRatio = 0.08f,
+            maxHeightRatio = 0.68f,
+            minHeadroomRatio = 0.01f,
+            maxCenterOffset = 0.45f,
+            minConservativeVisibility = 0.50f,
+            maxTargetUnknownRatio = 0.45f,
+            minTargetPixels = 12
+        )
+        ShotType.CLOSE_UP, ShotType.EXTREME_CLOSE_UP -> FramingTarget(
+            minHeightRatio = 0.30f,
+            maxHeightRatio = 0.92f,
+            minHeadroomRatio = 0.01f,
+            maxCenterOffset = 0.30f,
+            minConservativeVisibility = 0.58f,
+            maxTargetUnknownRatio = 0.38f,
+            minTargetPixels = 16
+        )
+        ShotType.DETAIL -> FramingTarget(
+            minHeightRatio = 0.35f,
+            maxHeightRatio = 0.98f,
+            minHeadroomRatio = 0.005f,
+            maxCenterOffset = 0.35f,
+            minConservativeVisibility = 0.55f,
+            maxTargetUnknownRatio = 0.42f,
+            minTargetPixels = 12,
+            allowClipping = true
+        )
+        else -> FramingTarget(
+            minHeightRatio = 0.18f,
+            maxHeightRatio = 0.78f,
+            minHeadroomRatio = 0.02f,
+            maxCenterOffset = 0.35f,
+            minConservativeVisibility = 0.55f,
+            maxTargetUnknownRatio = 0.40f,
+            minTargetPixels = 12
+        )
+    }.let { defaults ->
+        val framing = goal?.framing ?: return@let defaults
+        defaults.copy(
+            minHeightRatio = framing.subjectFrameRatioMin ?: defaults.minHeightRatio,
+            maxHeightRatio = framing.subjectFrameRatioMax ?: defaults.maxHeightRatio,
+            minHeadroomRatio = framing.headroomRatioMin ?: defaults.minHeadroomRatio,
+            maxCenterOffset = if (framing.ruleOfThirds == true) {
+                min(defaults.maxCenterOffset, RULE_OF_THIRDS_CENTER_LIMIT)
+            } else {
+                defaults.maxCenterOffset
+            }
+        )
+    }
+
+    private fun maximumWalkPathMeters(goal: ShotSpatialGoal?): Float = when (goal?.shotType) {
+        ShotType.WIDE -> WIDE_SHOT_MAX_WALK_METERS
+        ShotType.CLOSE_UP, ShotType.EXTREME_CLOSE_UP, ShotType.DETAIL -> CLOSE_SHOT_MAX_WALK_METERS
+        ShotType.TWO_SHOT, ShotType.OVER_THE_SHOULDER -> TWO_SHOT_MAX_WALK_METERS
+        else -> MAX_WALK_PATH_METERS
+    }
+
+    private fun publishNeedMoreObservation(frameConfidence: Float, reason: String) {
+        candidates = emptyList()
+        activeCandidateId = null
+        _guidanceState.value = SpatialGuidanceState(
+            mapVersion = mapVersion,
+            tracking = TrackingStatus.TRACKING,
+            phase = GuidancePhase.NEEDS_MORE_OBSERVATION,
+            mapCoverageConfidence = frameConfidence,
+            degradeReason = reason
+        )
+    }
+
+    private fun Pose.toCorePose(): CorePoseWC = CorePoseWC.fromQuaternion(
+        tx = tx,
+        ty = ty,
+        tz = tz,
+        qx = qx,
+        qy = qy,
+        qz = qz,
+        qw = qw
+    )
+
+    private fun CorePoseWC.toDomainPose(): Pose {
+        val r = rotation
+        val q = rotationMatrixToQuaternion(
+            r.m00, r.m01, r.m02,
+            r.m10, r.m11, r.m12,
+            r.m20, r.m21, r.m22
+        )
+        return Pose(translation.x, translation.y, translation.z, q[0], q[1], q[2], q[3])
     }
 
     private fun backProjectPrimarySubject(
@@ -501,113 +1325,87 @@ class LocalSpatialEngine(
         private const val DEFAULT_EYE_HEIGHT_M = 1.45f
         private const val MIN_DEPTH_MM = 300
         private const val MAX_DEPTH_MM = 8_000
-        private const val ARRIVAL_DISTANCE_M = 0.30f
-        private const val ARRIVAL_YAW_DEG = 15f
-        private const val ARRIVAL_HEIGHT_M = 0.25f
         private const val SUBJECT_REPLAN_DISTANCE_M = 0.40f
+        private const val SPATIAL_TARGET_OBJECT_ID = 1
+        private const val MAX_SCENE_FRAMES = 8
+        private const val REPLAN_KEYFRAME_INTERVAL = 4
+        private const val MAX_SUBJECT_MISS_FRAMES = 3
+        private const val KEYFRAME_TRANSLATION_METERS = 0.06f
+        private const val KEYFRAME_ROTATION_DEG = 4f
+        private const val MAX_SCENE_POINTS = 24_000
+        private const val MAX_GUIDANCE_CANDIDATES = 5
+        private const val MIN_TARGET_POINTS = 12
+        private const val MIN_TARGET_POINTS_PER_SUBJECT = 8
+        private const val SUBJECT_DEPTH_SAMPLE_BUDGET = 32
+        private const val MIN_SUBJECT_DEPTH_SAMPLES = 5
+        private const val MIN_DEPTH_CONFIDENCE = 0.05f
+        private const val MIN_TARGET_DEPTH_BAND_M = 0.25f
+        private const val MIN_REAL_VIEW_CONFIDENCE = 0.40f
+        private const val REAL_VIEW_REGION_SAMPLE_BUDGET = 32
+        private const val REAL_VIEW_FRAME_SAMPLE_BUDGET = 64
+        private const val FOREGROUND_RELATIVE_DEPTH = 0.75f
+        private const val PLAN_RENDER_WIDTH = 96
+        private const val PLAN_RENDER_HEIGHT = 72
+        private const val STANDING_CLEARANCE_METERS = 0.30f
+        private const val MAX_WALK_PATH_METERS = 3.0f
+        private const val WIDE_SHOT_MAX_WALK_METERS = 0.60f
+        private const val CLOSE_SHOT_MAX_WALK_METERS = 2.0f
+        private const val TWO_SHOT_MAX_WALK_METERS = 1.5f
+        private const val PATH_WAYPOINT_ARRIVAL_METERS = 0.22f
+        private const val MAX_UNMAPPED_MOVE_METERS = 0.25f
+        private const val MIN_KNOWN_FLOOR_RADIUS_M = 0.60f
+        private const val GROUND_CELL_SIZE_M = 0.25f
+        private const val MAX_GROUND_MAP_CELLS = 64
+        private const val MIN_WALK_OBSTACLE_HEIGHT_M = 0.20f
+        private const val MAX_WALK_OBSTACLE_HEIGHT_M = 1.90f
+        private const val REDUNDANCY_SCORE_WEIGHT = 0.08f
+        private const val PREFERRED_HEIGHT_SCORE_WEIGHT = 0.08f
+        private const val HEIGHT_PENALTY_RANGE_M = 1.5f
+        private const val LOW_ANGLE_CAMERA_HEIGHT_M = 0.95f
+        private const val HIGH_ANGLE_CAMERA_HEIGHT_M = 1.85f
+        private const val OVERHEAD_CAMERA_HEIGHT_M = 2.10f
+        private const val MIN_MOVE_SCORE_GAIN = 0.04f
+        private const val MIN_REFINEMENT_SCORE_GAIN = 0.025f
+        private const val RULE_OF_THIRDS_CENTER_LIMIT = 0.28f
+
+        internal fun desiredCameraHeightFor(
+            goal: ShotSpatialGoal?,
+            floorY: Float,
+            currentCameraY: Float
+        ): Float? {
+            goal?.camera?.preferredCameraHeightM?.let { return floorY + it }
+            return when (goal?.angle) {
+                ShotAngle.LOW_ANGLE -> floorY + LOW_ANGLE_CAMERA_HEIGHT_M
+                ShotAngle.HIGH_ANGLE -> floorY + HIGH_ANGLE_CAMERA_HEIGHT_M
+                ShotAngle.OVERHEAD -> floorY + OVERHEAD_CAMERA_HEIGHT_M
+                ShotAngle.EYE_LEVEL -> currentCameraY
+                else -> null
+            }
+        }
 
         /**
          * Gravity-aligned SE(3) relative navigation command from current camera pose [cam]
          * to target pose [target] (both in CV camera axes: +X right, +Y down, +Z forward).
          */
         fun computeNavigationCommand(cam: Pose, target: Pose): NavigationCommand {
-            val dx = target.tx - cam.tx
-            val dy = target.ty - cam.ty
-            val dz = target.tz - cam.tz
-
-            // Camera forward (+Z in CV) rotated into world space, projected onto XZ ground plane
-            val camFwdW = ArCoreCoordinateMath.rotateVectorByQuaternion(
-                0f, 0f, 1f, cam.qx, cam.qy, cam.qz, cam.qw
+            val guidance = PoseGuidancePlanner.plan(
+                currentPose = CorePoseWC.fromQuaternion(
+                    cam.tx, cam.ty, cam.tz, cam.qx, cam.qy, cam.qz, cam.qw
+                ),
+                targetPose = CorePoseWC.fromQuaternion(
+                    target.tx, target.ty, target.tz, target.qx, target.qy, target.qz, target.qw
+                )
             )
-            val fwdLen = hypot(camFwdW[0], camFwdW[2]).coerceAtLeast(1e-4f)
-            val fx = camFwdW[0] / fwdLen
-            val fz = camFwdW[2] / fwdLen
-            // World +Y up: right = forward x up = (-fz, 0, fx) in right-handed coordinates?
-            // Check: if forward = (0,0,-1) [looking -Z], right = (+1,0,0) = (-(-1), 0, 0) = (-fz, 0, fx). Yes!
-            val rx = -fz
-            val rz = fx
-
-            val forwardMeters = dx * fx + dz * fz
-            val rightMeters = dx * rx + dz * rz
-            val upMeters = dy
-            val horizontalDist = hypot(dx, dz)
-
-            // Target forward vector for yaw/pitch delta
-            val tgtFwdW = ArCoreCoordinateMath.rotateVectorByQuaternion(
-                0f, 0f, 1f, target.qx, target.qy, target.qz, target.qw
-            )
-            val camYaw = atan2(camFwdW[0], camFwdW[2])
-            val tgtYaw = atan2(tgtFwdW[0], tgtFwdW[2])
-            var yawDeltaDeg = Math.toDegrees((camYaw - tgtYaw).toDouble()).toFloat()
-            while (yawDeltaDeg > 180f) yawDeltaDeg -= 360f
-            while (yawDeltaDeg < -180f) yawDeltaDeg += 360f
-
-            val camPitch = atan2(camFwdW[1], hypot(camFwdW[0], camFwdW[2]))
-            val tgtPitch = atan2(tgtFwdW[1], hypot(tgtFwdW[0], tgtFwdW[2]))
-            val pitchDeltaDeg = Math.toDegrees((tgtPitch - camPitch).toDouble()).toFloat()
-
-            val actionText = buildPrimaryActionText(
-                forwardMeters = forwardMeters,
-                rightMeters = rightMeters,
-                upMeters = upMeters,
-                yawDeltaDeg = yawDeltaDeg,
-                horizontalDist = horizontalDist
-            )
-
             return NavigationCommand(
-                forwardMeters = forwardMeters,
-                rightMeters = rightMeters,
-                upMeters = upMeters,
-                yawDeltaDeg = yawDeltaDeg,
-                pitchDeltaDeg = pitchDeltaDeg,
-                distanceMeters = horizontalDist,
-                primaryActionText = actionText
+                forwardMeters = guidance.forwardMeters,
+                rightMeters = guidance.rightMeters,
+                upMeters = guidance.upMeters,
+                yawDeltaDeg = guidance.yawDeltaDeg,
+                pitchDeltaDeg = guidance.pitchDeltaDeg,
+                distanceMeters = guidance.horizontalDistanceMeters,
+                primaryActionText = guidance.primaryActionText
             )
         }
-
-        private fun buildPrimaryActionText(
-            forwardMeters: Float,
-            rightMeters: Float,
-            upMeters: Float,
-            yawDeltaDeg: Float,
-            horizontalDist: Float
-        ): String {
-            if (horizontalDist <= ARRIVAL_DISTANCE_M) {
-                if (abs(yawDeltaDeg) > ARRIVAL_YAW_DEG) {
-                    val dir = if (yawDeltaDeg > 0f) "向右转" else "向左转"
-                    return "${dir}约 ${abs(yawDeltaDeg).toInt()}° 对准主体"
-                }
-                if (abs(upMeters) > 0.25f) {
-                    return when {
-                        upMeters >= 0.35f -> "抬高手机并微调构图"
-                        upMeters <= -0.35f -> "蹲下或放低手机并微调构图"
-                        upMeters > 0f -> "稍微抬高手机"
-                        else -> "稍微放低手机"
-                    }
-                }
-                return "已到达推荐机位，进入 2D 精细构图"
-            }
-
-            val horizontal = if (abs(rightMeters) >= abs(forwardMeters)) {
-                val dir = if (rightMeters > 0f) "向右移动" else "向左移动"
-                "$dir ${fmtM(abs(rightMeters))} 米"
-            } else {
-                val dir = if (forwardMeters > 0f) "向前推进" else "向后退"
-                "$dir ${fmtM(abs(forwardMeters))} 米"
-            }
-            val vertical = when {
-                upMeters >= 0.35f -> "抬高手机"
-                upMeters <= -0.35f -> "蹲下"
-                else -> null
-            }
-            return if (vertical != null && abs(upMeters) >= 0.25f) {
-                "${horizontal}并$vertical"
-            } else {
-                horizontal
-            }
-        }
-
-        private fun fmtM(v: Float): String = String.format(Locale.US, "%.1f", max(0.1f, v))
 
         /** Build a CV-axis (+X right, +Y down, +Z forward) look-at Pose from [eye] toward [target]. */
         internal fun buildLookAtCvPose(eye: Vec3, target: Vec3): Pose {
