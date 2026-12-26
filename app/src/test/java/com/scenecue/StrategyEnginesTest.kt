@@ -96,7 +96,7 @@ class StrategyEnginesTest {
             horizonRollDeg = 0f,
             issues = emptyList()
         )
-        val prevMetrics = LocalFrameMetrics(0.65f, 0.5f, 0.5f, 0.01f, true)
+        val prevMetrics = LocalFrameMetrics(0.65f, 0.5f, 0.5f, 0.01f, true, warmthScore = 0.20f)
         val prevImu = ImuAttitude(rollDeg = 0f, pitchDeg = 0f, yawDeg = 10f)
         val fp = ContinuityGuard.extractFingerprint("sh1", ShotType.MEDIUM, prevMetrics, prevComp, prevImu)
 
@@ -109,7 +109,7 @@ class StrategyEnginesTest {
             isUserSelected = true
         )
         val currComp = prevComp.copy(primarySubject = currSubject, subjectHeightRatio = 0.50f)
-        val currMetrics = LocalFrameMetrics(0.30f, 0.5f, 0.5f, 0.01f, true)
+        val currMetrics = LocalFrameMetrics(0.30f, 0.5f, 0.5f, 0.01f, true, warmthScore = -0.10f)
         val currImu = ImuAttitude(rollDeg = 7f, pitchDeg = 0f, yawDeg = -170f)
 
         val report = ContinuityGuard.evaluate(fp, "sh2", ShotType.MEDIUM, currMetrics, currComp, currImu)
@@ -118,6 +118,7 @@ class StrategyEnginesTest {
         assertTrue("EXPOSURE_JUMP" in codes)
         assertTrue("AXIS_CROSSING_RISK" in codes)
         assertTrue("HORIZON_DRIFT" in codes)
+        assertTrue("COLOR_TEMP_JUMP" in codes)
         assertTrue(report.issues.any { it.severity == ContinuitySeverity.WARNING })
     }
 

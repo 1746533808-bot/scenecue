@@ -45,7 +45,7 @@ data class RoughCutExportResult(
  */
 class RoughCutAssembler(private val context: Context) {
 
-    fun assemble(timeline: RoughCutTimeline): RoughCutExportResult {
+    fun assemble(timeline: RoughCutTimeline, bgmContentUri: String? = null): RoughCutExportResult {
         val clips = timeline.activeVideoClips
         if (clips.isEmpty()) {
             return RoughCutExportResult(
@@ -101,14 +101,25 @@ class RoughCutAssembler(private val context: Context) {
             )
         }
 
+        val bgmTempFile = bgmContentUri?.takeIf { it.isNotBlank() }?.let { copyBgmToTempFile(it) }
+        val bgmAudioFormat = bgmTempFile?.let { file ->
+            runCatching { probeTracks(file).audioFormat }.getOrNull()
+        }
+        val useBgmAudio = bgmTempFile != null && bgmAudioFormat != null && isMp4MuxerAudioSupported(bgmAudioFormat)
+        if (!bgmContentUri.isNullOrBlank() && !useBgmAudio) {
+            warnings += "所选配乐格式不支持直接封装进 MP4（建议使用 M4A/AAC），已回退原片音轨"
+        }
+
         val audioFormats = compatible.map { it.probe?.audioFormat }
         val refAudio = audioFormats.firstOrNull { it != null }
-        val includeAudio = if (refAudio == null) {
+        val includeClipAudio = if (useBgmAudio) {
+            false
+        } else if (refAudio == null) {
             false
         } else {
             audioFormats.all { it != null && sameAudioFormat(refAudio, it) }
         }
-        if (!includeAudio && audioFormats.any { it != null }) {
+        if (!useBgmAudio && !includeClipAudio && audioFormats.any { it != null }) {
             warnings += "部分片段无音轨或音频格式不一致，粗剪已自动降级为纯视频合成"
         }
 
@@ -128,10 +139,10 @@ class RoughCutAssembler(private val context: Context) {
             val bufferInfo = MediaCodec.BufferInfo()
 
             val videoTrackIndex = activeMuxer.addTrack(refVideo)
-            val audioTrackIndex = if (includeAudio && refAudio != null) {
-                activeMuxer.addTrack(refAudio)
-            } else {
-                -1
+            val audioTrackIndex = when {
+                useBgmAudio && bgmAudioFormat != null -> activeMuxer.addTrack(bgmAudioFormat)
+                includeClipAudio && refAudio != null -> activeMuxer.addTrack(refAudio)
+                else -> -1
             }
             if (refRotation != 0) {
                 runCatching { activeMuxer.setOrientationHint(refRotation) }
@@ -155,7 +166,7 @@ class RoughCutAssembler(private val context: Context) {
                     warnings += "跳过无法读取视频帧的片段：${clip.shotTitle}"
                     continue
                 }
-                if (audioTrackIndex >= 0) {
+                if (includeClipAudio && audioTrackIndex >= 0) {
                     copyTrack(
                         file = file,
                         mimePrefix = "audio/",
@@ -170,6 +181,19 @@ class RoughCutAssembler(private val context: Context) {
                 appendedClips += 1
             }
 
+            if (useBgmAudio && bgmTempFile != null && audioTrackIndex >= 0 && videoPtsOffsetUs > 0L) {
+                copyTrack(
+                    file = bgmTempFile,
+                    mimePrefix = "audio/",
+                    muxer = activeMuxer,
+                    dstTrackIndex = audioTrackIndex,
+                    ptsOffsetUs = 0L,
+                    maxDurationUs = videoPtsOffsetUs,
+                    buffer = buffer,
+                    bufferInfo = bufferInfo
+                )
+            }
+
             activeMuxer.stop()
             muxerStarted = false
             activeMuxer.release()
@@ -180,7 +204,7 @@ class RoughCutAssembler(private val context: Context) {
                 return RoughCutExportResult(success = false, error = "未能写入任何视频片段")
             }
 
-            val savedToGallery = runCatching { insertVideoToGallery(outFile, timeline.projectTitle) }
+            val savedToGallery = runCatching { insertVideoToGallery(outFile) }
                 .getOrDefault(false)
 
             return RoughCutExportResult(
@@ -199,7 +223,31 @@ class RoughCutAssembler(private val context: Context) {
                 success = false,
                 error = e.message ?: e.javaClass.simpleName
             )
+        } finally {
+            runCatching { bgmTempFile?.delete() }
         }
+    }
+
+    private fun copyBgmToTempFile(uriString: String): File? {
+        val uri = runCatching { Uri.parse(uriString) }.getOrNull() ?: return null
+        val temp = File.createTempFile("scenecue_bgm_", ".m4a", context.cacheDir)
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                temp.outputStream().use { output -> input.copyTo(output) }
+            } ?: return null
+            if (temp.exists() && temp.length() > 0L) temp else null
+        } catch (_: Exception) {
+            runCatching { temp.delete() }
+            null
+        }
+    }
+
+    private fun isMp4MuxerAudioSupported(format: MediaFormat): Boolean {
+        val mime = format.getString(MediaFormat.KEY_MIME).orEmpty().lowercase(Locale.US)
+        return mime == MediaFormat.MIMETYPE_AUDIO_AAC ||
+            mime == "audio/mp4a-latm" ||
+            mime == MediaFormat.MIMETYPE_AUDIO_AMR_NB ||
+            mime == MediaFormat.MIMETYPE_AUDIO_AMR_WB
     }
 
     private data class ProbedClip(
@@ -265,6 +313,7 @@ class RoughCutAssembler(private val context: Context) {
         muxer: MediaMuxer,
         dstTrackIndex: Int,
         ptsOffsetUs: Long,
+        maxDurationUs: Long? = null,
         buffer: ByteBuffer,
         bufferInfo: MediaCodec.BufferInfo
     ): Long {
@@ -289,8 +338,10 @@ class RoughCutAssembler(private val context: Context) {
                 val sampleSize = extractor.readSampleData(buffer, 0)
                 if (sampleSize < 0) break
                 val sampleTimeUs = extractor.sampleTime.coerceAtLeast(0L)
-                if (firstPtsUs == null) firstPtsUs = sampleTimeUs
-                val relativePts = (sampleTimeUs - (firstPtsUs ?: 0L)).coerceAtLeast(0L)
+                val basePts = firstPtsUs ?: sampleTimeUs
+                if (firstPtsUs == null) firstPtsUs = basePts
+                val relativePts = (sampleTimeUs - basePts).coerceAtLeast(0L)
+                if (maxDurationUs != null && relativePts > maxDurationUs) break
                 lastPtsUs = maxOf(lastPtsUs, relativePts)
 
                 bufferInfo.offset = 0
@@ -306,7 +357,7 @@ class RoughCutAssembler(private val context: Context) {
         }
     }
 
-    private fun insertVideoToGallery(file: File, projectTitle: String): Boolean {
+    private fun insertVideoToGallery(file: File): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, file.name)

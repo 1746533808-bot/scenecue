@@ -14,7 +14,8 @@ data class LocalFrameMetrics(
     val contrast: Float,
     val sharpness: Float,
     val changeScore: Float,
-    val cameraStable: Boolean
+    val cameraStable: Boolean,
+    val warmthScore: Float? = null
 ) {
     val brightnessLabel: String
         get() = when {

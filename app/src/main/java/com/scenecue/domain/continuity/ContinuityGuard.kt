@@ -19,7 +19,8 @@ data class ShotVisualFingerprint(
     val subjectHeightRatio: Float?,
     val subjectCenterX: Float?,
     val yawDeg: Float?,
-    val rollDeg: Float?
+    val rollDeg: Float?,
+    val warmthScore: Float? = null
 )
 
 enum class ContinuitySeverity { INFO, WARNING }
@@ -47,6 +48,7 @@ object ContinuityGuard {
     private const val JUMP_CUT_CENTER_DIFF_THRESHOLD = 0.12f
     private const val AXIS_FLIP_YAW_MIN_DEG = 135f
     private const val HORIZON_SHIFT_THRESHOLD_DEG = 5.5f
+    private const val COLOR_TEMP_JUMP_THRESHOLD = 0.14f
 
     fun extractFingerprint(
         shotId: String,
@@ -65,7 +67,8 @@ object ContinuityGuard {
             subjectHeightRatio = composition?.subjectHeightRatio,
             subjectCenterX = centerX,
             yawDeg = imu?.yawDeg,
-            rollDeg = imu?.rollDeg
+            rollDeg = imu?.rollDeg,
+            warmthScore = metrics?.warmthScore
         )
     }
 
@@ -149,6 +152,25 @@ object ContinuityGuard {
                 severity = ContinuitySeverity.INFO,
                 message = "水平倾角与上一镜差异较大，建议回正手机保持画面连贯"
             )
+        }
+
+        // 5. White-balance / color temperature shift check
+        val prevWarmth = previous.warmthScore
+        val currWarmth = currentMetrics?.warmthScore
+        if (prevWarmth != null && currWarmth != null) {
+            val deltaW = currWarmth - prevWarmth
+            if (abs(deltaW) >= COLOR_TEMP_JUMP_THRESHOLD) {
+                val toneHint = if (deltaW > 0f) {
+                    "当前画面色温比上一镜明显偏暖，注意光线一致性"
+                } else {
+                    "当前画面色温比上一镜明显偏冷，注意光线一致性"
+                }
+                issues += ContinuityIssue(
+                    code = "COLOR_TEMP_JUMP",
+                    severity = ContinuitySeverity.WARNING,
+                    message = toneHint
+                )
+            }
         }
 
         return ContinuityReport(

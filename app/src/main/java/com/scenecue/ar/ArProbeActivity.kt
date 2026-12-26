@@ -263,7 +263,7 @@ class ArProbeActivity : ComponentActivity() {
             buttons.addView(probeButton("重新检测") { restartProbe() })
             buttons.addView(probeButton("AR录5s") { startArRecordingTest() })
             buttons.addView(probeButton("遮挡决策") { startOcclusionDecisionTest() })
-            buttons.addView(probeButton("关闭") { finish() })
+            buttons.addView(probeButton("应用机位返回") { finish() })
             column.addView(buttons)
         }
         root.addView(

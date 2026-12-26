@@ -21,6 +21,7 @@ import com.scenecue.platform.camera.CameraControlState
 import com.scenecue.spatial.contract.ImuAttitude
 import com.scenecue.spatial.contract.ObservedSubject2D
 import com.scenecue.spatial.contract.SpatialGuidanceState
+import com.scenecue.spatial.contract.VirtualPreviewPacket
 
 data class ShotItem(
     val sceneId: String,
@@ -85,7 +86,11 @@ data class LiveUiState(
     val storyGaps: List<StoryGapSuggestion> = emptyList(),
     val roughCutBusy: Boolean = false,
     val roughCutMessage: String? = null,
-    val beatSync: BeatSyncState = BeatSyncState()
+    val lastRoughCutPath: String? = null,
+    val roughCutBgmUri: String? = null,
+    val roughCutBgmLabel: String? = null,
+    val beatSync: BeatSyncState = BeatSyncState(),
+    val virtualPreviewPacket: VirtualPreviewPacket? = null
 )
 
 fun Project.toShotItems(): List<ShotItem> =

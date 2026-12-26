@@ -424,13 +424,20 @@ fun LiveScreen(viewModel: LiveViewModel) {
             },
             onOpenSettings = viewModel::openSettings,
             onOpenSpatialDecision = {
-                context.startActivity(
-                    Intent(context, ArProbeActivity::class.java)
-                        .putExtra(ArProbeActivity.EXTRA_DECISION_MODE, true)
-                        .putExtra(ArProbeActivity.EXTRA_PROJECT_ID, uiState.project?.id)
-                        .putExtra(ArProbeActivity.EXTRA_SCENE_ID, uiState.currentShot?.sceneId)
-                        .putExtra(ArProbeActivity.EXTRA_SHOT_ID, uiState.currentShot?.shot?.id)
-                )
+                if (uiState.captureRecording) {
+                    hudNotice = "录制中无法切换空间找机位"
+                } else {
+                    if (uiState.interaction.state != InputInteractionState.COLLAPSED) {
+                        viewModel.collapseInput()
+                    }
+                    context.startActivity(
+                        Intent(context, ArProbeActivity::class.java)
+                            .putExtra(ArProbeActivity.EXTRA_DECISION_MODE, true)
+                            .putExtra(ArProbeActivity.EXTRA_PROJECT_ID, uiState.project?.id)
+                            .putExtra(ArProbeActivity.EXTRA_SCENE_ID, uiState.currentShot?.sceneId)
+                            .putExtra(ArProbeActivity.EXTRA_SHOT_ID, uiState.currentShot?.shot?.id)
+                    )
+                }
             },
             onToggleDirectorMode = viewModel::setDirectorModeEnabled,
             onToggleBeatSync = viewModel::toggleBeatSync,
@@ -505,6 +512,14 @@ fun LiveScreen(viewModel: LiveViewModel) {
                 onRetakeShot = { shotId ->
                     showDetails = false
                     viewModel.retakeShotFromRoughCut(shotId)
+                },
+                onSelectSpatialCandidate = viewModel::selectSpatialCandidate,
+                onRejectSpatialCandidate = viewModel::rejectSpatialCandidate,
+                onImportGalleryVideos = viewModel::importGalleryVideos,
+                onSelectRoughCutBgm = viewModel::setRoughCutBgm,
+                onAddShotFromGap = { gap ->
+                    showDetails = false
+                    viewModel.addShotFromStoryGap(gap)
                 }
             )
         }
@@ -822,6 +837,7 @@ private fun LiveHud(
                                     modifier = Modifier
                                         .widthIn(max = 360.dp)
                                         .align(Alignment.CenterStart)
+                                        .clickable(onClick = onOpenDetails)
                                 )
                             }
                         } else {
@@ -830,6 +846,7 @@ private fun LiveHud(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 4.dp)
+                                    .clickable(onClick = onOpenDetails)
                             )
                         }
                     }
