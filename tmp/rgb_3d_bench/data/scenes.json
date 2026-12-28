@@ -1,0 +1,60 @@
+{
+  "scenes": [
+    {
+      "scene_id": "scene_01",
+      "title": "样本 1 · 桌面人像雕塑 (7-Scenes heads)",
+      "subtitle": "桌面双人像模型与双屏显示器 · 近景环拍视差",
+      "data_dir": "data/scene_01",
+      "source_dataset": "Microsoft 7-Scenes (heads / seq-01)",
+      "num_input": 16,
+      "num_eval": 5,
+      "gt_num_points": 107057,
+      "has_dense_gt_depth": true
+    },
+    {
+      "scene_id": "scene_02",
+      "title": "样本 2 · 桌面前景遮挡 (7-Scenes chess)",
+      "subtitle": "国际象棋桌面与多物体前景遮挡 · 丰富层次视差",
+      "data_dir": "data/scene_02",
+      "source_dataset": "Microsoft 7-Scenes (chess / seq-01)",
+      "num_input": 16,
+      "num_eval": 5,
+      "gt_num_points": 110347,
+      "has_dense_gt_depth": true
+    },
+    {
+      "scene_id": "scene_03",
+      "title": "样本 3 · 完整室内环绕漫游 (7-Scenes office)",
+      "subtitle": "多米大范围办公室环拍漫游 · 52帧3DGS大空间测试",
+      "data_dir": "data/scene_03",
+      "source_dataset": "Microsoft 7-Scenes (office / seq-01 + seq-02)",
+      "num_input": 52,
+      "num_eval": 8,
+      "gt_num_points": 91482,
+      "has_dense_gt_depth": true,
+      "camera_travel_m": 18.36,
+      "scene_extent_m": [
+        5.07,
+        3.32,
+        3.85
+      ]
+    },
+    {
+      "scene_id": "scene_04",
+      "title": "样本 4 · 开阔室外大场景 (Mip-NeRF 360 garden)",
+      "subtitle": "庭院木桌、草坪、建筑与远景树木天空 · 360°室外大范围环拍",
+      "data_dir": "data/scene_04",
+      "source_dataset": "Mip-NeRF 360 (garden / outdoor 360)",
+      "num_input": 56,
+      "num_eval": 8,
+      "gt_num_points": 110000,
+      "has_dense_gt_depth": false,
+      "camera_travel_m": 90.98,
+      "scene_extent_m": [
+        22.32,
+        5.6,
+        30.8
+      ]
+    }
+  ]
+}

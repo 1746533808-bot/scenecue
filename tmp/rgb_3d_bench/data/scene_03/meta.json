@@ -1,0 +1,67 @@
+{
+  "scene_id": "scene_03",
+  "source_dataset": "Microsoft 7-Scenes (office / seq-01 + seq-02)",
+  "coordinate_system": "WORLD_RIGHT_HANDED_METERS_Y_UP",
+  "camera_axes": "CV_X_RIGHT_Y_DOWN_Z_FORWARD",
+  "has_dense_gt_depth": true,
+  "intrinsics": {
+    "fx": 525.0257,
+    "fy": 525.7675,
+    "cx": 324.9656,
+    "cy": 243.9098,
+    "width": 640,
+    "height": 480
+  },
+  "num_input_frames": 52,
+  "num_eval_frames": 8,
+  "camera_travel_m": 18.36,
+  "scene_extent_m": [
+    5.07,
+    3.32,
+    3.85
+  ],
+  "gt_pointcloud_path": "gt_pointcloud.npz",
+  "gt_num_points": 91482,
+  "gt_voxel_size_m": 0.028,
+  "scene_bounds": {
+    "min": [
+      -2.7131,
+      -0.5699,
+      -1.0906
+    ],
+    "max": [
+      2.3573,
+      2.7498,
+      2.7584
+    ],
+    "center": [
+      -0.0984,
+      0.7382,
+      0.1469
+    ]
+  },
+  "calibration": {
+    "psnr_uncalibrated_585_db": 13.315,
+    "psnr_nominal_525_neg25mm_db": 17.033,
+    "psnr_nominal_525_pos25mm_db": 14.009,
+    "psnr_refined_db": 17.868,
+    "t_depth_to_rgb_m": [
+      -0.018,
+      0.00649,
+      0.01
+    ],
+    "rotvec_depth_to_rgb_rad": [
+      0.01528,
+      -0.01259,
+      0.00988
+    ]
+  },
+  "sanity_verification": {
+    "mean_eval_reproj_psnr_db": 18.199,
+    "mean_eval_flip_x_psnr_db": 10.244,
+    "mean_eval_flip_y_psnr_db": 8.452,
+    "mean_eval_depth_mae_mm": 102.22,
+    "mean_eval_depth_median_mm": 16.81,
+    "mean_eval_coverage": 0.9748
+  }
+}

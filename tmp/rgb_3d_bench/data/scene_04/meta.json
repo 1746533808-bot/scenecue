@@ -1,0 +1,49 @@
+{
+  "scene_id": "scene_04",
+  "source_dataset": "Mip-NeRF 360 (garden / outdoor 360)",
+  "coordinate_system": "WORLD_RIGHT_HANDED_METERS_Y_UP",
+  "camera_axes": "CV_X_RIGHT_Y_DOWN_Z_FORWARD",
+  "has_dense_gt_depth": false,
+  "intrinsics": {
+    "fx": 480.3344,
+    "fy": 481.4012,
+    "cx": 324.0,
+    "cy": 210.0,
+    "width": 648,
+    "height": 420
+  },
+  "num_input_frames": 56,
+  "num_eval_frames": 8,
+  "camera_travel_m": 90.98,
+  "scene_extent_m": [
+    22.32,
+    5.6,
+    30.8
+  ],
+  "gt_pointcloud_path": "gt_pointcloud.npz",
+  "gt_pointcloud_type": "colmap_sparse_sfm",
+  "gt_num_points": 110000,
+  "scene_bounds": {
+    "min": [
+      -13.2884,
+      -0.0757,
+      -12.6869
+    ],
+    "max": [
+      9.0329,
+      5.5202,
+      18.1179
+    ],
+    "center": [
+      -0.3483,
+      0.5379,
+      -0.0195
+    ]
+  },
+  "sanity_verification": {
+    "mean_eval_sparse_reproj_psnr_db": 14.647,
+    "mean_eval_flip_x_psnr_db": 11.552,
+    "mean_eval_flip_y_psnr_db": 11.243,
+    "mean_eval_visible_sparse_pts": 41185
+  }
+}

@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SceneCue 3D — 样本输入与空间模型输出展示台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2306b6d4'/%3E%3Cstop offset='100%25' stop-color='%233b82f6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='Segoe UI,Arial,sans-serif' font-weight='800' font-size='14' fill='%23061018'%3ESC%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app-shell">
+    <!-- Top Header: Brand + Standalone Sample Switcher -->
+    <header id="topbar">
+      <div class="brand-group">
+        <div class="brand-logo" aria-hidden="true">SC</div>
+        <div class="brand-title">SceneCue 3D 建模展示</div>
+      </div>
+
+      <nav id="sample-tabs" class="sample-tabs" aria-label="测试样本切换"></nav>
+
+      <div class="header-right">
+        <span id="scene-meta-pill" class="meta-pill">加载中...</span>
+        <button id="btn-reload" class="btn btn-ghost btn-sm" title="重新扫描样本与建模输出">刷新</button>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Stage: Left = Input (RGB + Pose), Right = Output (Free-Roam 3D Model + Poses) -->
+    <main id="stage">
+      <!-- LEFT COLUMN: INPUT -->
+      <section id="input-panel" class="column-panel">
+        <div class="col-header">
+          <div class="col-title-row">
+            <span class="step-badge step-in">① 输入</span>
+            <h1>RGB 图像 + 相机位姿</h1>
+          </div>
+          <span class="tag tag-cyan">不用深度图</span>
+        </div>
+        <p class="col-desc">
+          建模算法只使用这些普通彩色照片与拍摄位姿（6DoF），点击任意画面可在右侧 3D 模型中查看其拍摄位置。
+        </p>
+
+        <!-- Active Frame Preview & Human-Readable Pose -->
+        <div class="active-frame-card">
+          <div class="preview-stage">
+            <img id="active-frame-img" alt="当前选中的输入 RGB 图像" />
+            <span id="active-frame-badge" class="frame-badge badge-in">输入 #01</span>
+            <button id="btn-prev-frame" class="nav-arrow nav-prev" title="上一帧">‹</button>
+            <button id="btn-next-frame" class="nav-arrow nav-next" title="下一帧">›</button>
+          </div>
+
+          <div class="pose-panel">
+            <div class="pose-grid">
+              <div class="pose-box">
+                <div class="pose-box-label">相机位置 Position (米)</div>
+                <div id="pose-pos-readout" class="pose-values mono">X -- · Y -- · Z --</div>
+              </div>
+              <div class="pose-box">
+                <div class="pose-box-label">拍摄朝向 Orientation (°)</div>
+                <div id="pose-rot-readout" class="pose-values mono">偏航 -- · 俯仰 -- · 滚转 --</div>
+              </div>
+            </div>
+
+            <div class="pose-sub-row">
+              <span id="pose-intrinsics-readout" class="mono muted">焦距 fx -- · fy --</span>
+              <details class="matrix-details">
+                <summary>4×4 位姿矩阵 T_WC</summary>
+                <pre id="pose-matrix-pre" class="matrix-pre mono"></pre>
+              </details>
+            </div>
+
+            <button id="btn-locate-pose" class="btn btn-primary btn-full">
+              🎯 在右侧 3D 模型中定位到该位姿
+            </button>
+          </div>
+        </div>
+
+        <!-- Thumbnail Gallery: Input Frames + Eval Frames -->
+        <div class="gallery-scroll">
+          <div class="gallery-section">
+            <div class="gallery-head">
+              <span><i class="dot dot-cyan"></i>建模输入画面（用于 3D 重建）</span>
+              <span id="input-count-label" class="mono muted">16 帧</span>
+            </div>
+            <div id="input-thumb-grid" class="thumb-grid thumb-grid-4"></div>
+          </div>
+
+          <div class="gallery-section">
+            <div class="gallery-head">
+              <span><i class="dot dot-amber"></i>留出验真视角（未参与建模，仅检验效果）</span>
+              <span id="eval-count-label" class="mono muted">5 帧</span>
+            </div>
+            <div id="eval-thumb-grid" class="thumb-grid thumb-grid-5"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT COLUMN: OUTPUT -->
+      <section id="output-panel" class="column-panel">
+        <div class="col-header output-header">
+          <div class="col-title-row">
+            <span class="step-badge step-out">② 输出</span>
+            <h1>可自由移动观看视野的 3D 空间模型（含位姿）</h1>
+          </div>
+          <div id="method-switcher" class="method-switcher" aria-label="重建方法选择"></div>
+        </div>
+
+        <!-- Large Unobstructed 3D Viewport -->
+        <div id="viewport-container">
+          <canvas id="webgl-canvas"></canvas>
+
+          <!-- Split View Labels (Top-Aligned, Never Collide with Footer) -->
+          <div id="split-overlay" hidden>
+            <div class="split-divider"></div>
+            <div id="split-label-left" class="split-tag split-tag-left">左：当前输出 3D 模型</div>
+            <div class="split-tag split-tag-right">右：真实 3D 模型 (GT)</div>
+          </div>
+
+          <!-- Minimal 3D Toolbar -->
+          <div class="vp-toolbar">
+            <div class="seg-group" role="group" aria-label="点云着色模式">
+              <button class="seg-btn active" data-color-mode="rgb">正常色彩</button>
+              <button class="seg-btn" data-color-mode="error" id="btn-color-error">误差热力图 (蓝准红偏)</button>
+            </div>
+
+            <button id="btn-toggle-split" class="vp-btn">并排对比真实3D</button>
+
+            <label class="vp-check" title="在 3D 空间中显示所有输入/验真相机视锥与拍摄轨迹">
+              <input id="chk-show-poses" type="checkbox" checked />
+              <span>显示位姿与轨迹</span>
+            </label>
+
+            <button id="btn-reset-view" class="vp-btn">重置视角</button>
+
+            <button id="btn-virtual-capture" class="vp-btn vp-btn-capture" title="从当前自由漫游机位调用 3DGS / 模型实时拍摄一帧，供 AI 导演 / LLM 选点评估">
+              📸 当前机位模拟拍摄（供 LLM 选点）
+            </button>
+          </div>
+
+          <!-- Render Mode Badge (3DGS vs Point Cloud) -->
+          <div id="render-mode-badge" class="render-mode-badge" hidden></div>
+
+          <!-- Floating AI Director Viewfinder Preview Card -->
+          <div id="viewfinder-card" class="viewfinder-card" hidden>
+            <div class="vf-header">
+              <span>📸 模拟拍摄取景（供 LLM 选点）</span>
+              <div class="vf-actions">
+                <button id="btn-vf-reshoot" class="btn btn-ghost btn-xs" title="按当前 3D 视角重新拍摄">重拍</button>
+                <button id="btn-vf-mask" class="btn btn-ghost btn-xs" title="切换查看可见覆盖掩码">掩码</button>
+                <button id="btn-vf-close" class="btn btn-ghost btn-xs" aria-label="关闭">✕</button>
+              </div>
+            </div>
+            <div class="vf-stage">
+              <img id="vf-img" alt="当前 3D 视角模拟拍摄画面" />
+              <span id="vf-renderer-tag" class="vf-tag">3DGS</span>
+            </div>
+            <div id="vf-pose-text" class="vf-meta mono">位置 -- · 朝向 --</div>
+            <div id="vf-stats-text" class="vf-stats mono">覆盖 -- · 耗时 -- ms</div>
+          </div>
+
+          <!-- Hover Frustum Tooltip -->
+          <div id="frustum-tooltip" class="frustum-tooltip" hidden></div>
+
+          <!-- Compact Error Heatmap Colorbar (visible only in error mode) -->
+          <div id="error-legend" class="error-legend" hidden>
+            <div class="legend-top">
+              <span>距真实 3D 偏差</span>
+              <span id="legend-tau-text" class="mono">阈值 τ = 5.0 cm</span>
+            </div>
+            <div class="legend-bar">
+              <div id="legend-tau-tick" class="legend-tick"></div>
+            </div>
+            <div class="legend-ticks mono">
+              <span>0 cm (准确)</span>
+              <span>5 cm</span>
+              <span>≥ 10 cm (偏离)</span>
+            </div>
+          </div>
+
+          <!-- Live Free-Roam Viewer Position Readout -->
+          <div id="viewer-pos-hud" class="viewer-hud mono">
+            当前视野位置: X 0.00 · Y 0.00 · Z 0.00 m
+          </div>
+
+          <!-- Crisp 1-Line Control Hint -->
+          <div class="vp-hint">
+            <span class="hint-dot"><i class="dot dot-cyan"></i>输入位姿</span>
+            <span class="hint-dot"><i class="dot dot-amber"></i>验真位姿</span>
+            <span>左键旋转 · 右键平移 · 滚轮缩放 · <b>WASD / 方向键</b>移动视野</span>
+          </div>
+
+          <!-- Loading Overlay -->
+          <div id="viewport-overlay" class="vp-overlay">
+            <div class="spinner"></div>
+            <div id="viewport-overlay-text">正在加载 3D 空间模型...</div>
+          </div>
+        </div>
+
+        <!-- Simple, Uncluttered Bottom Live GT Strip -->
+        <div id="output-footer">
+          <div class="kpi-strip">
+            <div class="kpi-card" id="kpi-card-chamfer">
+              <div id="kpi-chamfer-title" class="kpi-title">与真实3D平均偏差</div>
+              <div id="kpi-chamfer" class="kpi-val mono">--</div>
+              <div id="kpi-chamfer-sub" class="kpi-sub">Chamfer 距离，越小越准</div>
+            </div>
+            <div class="kpi-card kpi-highlight" id="kpi-card-fscore">
+              <div id="kpi-fscore-title" class="kpi-title">误差 ≤ 5.0cm 命中率</div>
+              <div id="kpi-fscore" class="kpi-val mono">--</div>
+              <div id="kpi-fscore-sub" class="kpi-sub">F-Score · 拖动下方滑块实时重算</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-title">建模耗时 / 峰值显存</div>
+              <div id="kpi-cost" class="kpi-val mono">--</div>
+              <div id="kpi-cost-sub" class="kpi-sub">RTX 4060 本地实测</div>
+            </div>
+            <div class="kpi-card" id="kpi-card-psnr">
+              <div class="kpi-title">新视角照片还原度</div>
+              <div id="kpi-psnr" class="kpi-val mono">--</div>
+              <div id="kpi-psnr-sub" class="kpi-sub">留出真实照片对比 PSNR</div>
+            </div>
+          </div>
+
+          <div class="footer-controls">
+            <div class="tau-slider-group">
+              <label for="slider-tau">合格误差阈值 τ：</label>
+              <input id="slider-tau" type="range" min="1" max="20" step="0.5" value="5" />
+              <span id="val-tau" class="mono tau-val">5.0 cm</span>
+              <span id="live-ms-pill" class="latency-chip mono">实时 -- ms</span>
+            </div>
+
+            <div class="footer-buttons">
+              <button id="btn-open-photo-modal" class="btn btn-amber">
+                📷 对比真实照片 vs 模型视角
+              </button>
+              <button id="btn-open-table-modal" class="btn btn-ghost">
+                📊 查看全部方法指标表
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL 1: Real Photo vs Model Virtual View Comparator -->
+  <div id="modal-photo" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="modal-photo-title">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-photo-title">对比真实照片 vs 3D 模型看到的画面</h2>
+          <p id="modal-photo-sub" class="modal-sub">以下留出机位从未参与建模，用来检验 3D 模型从全新角度观看是否与真实照片一致</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" data-close-modal="modal-photo">关闭 ✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="modal-eval-bar">
+          <div id="modal-eval-tabs" class="modal-eval-tabs"></div>
+          <div class="modal-eval-actions">
+            <div id="modal-eval-metrics" class="modal-metric-row"></div>
+            <button id="btn-modal-fly-eval" class="btn btn-primary btn-sm">飞往 3D 中该机位</button>
+          </div>
+        </div>
+
+        <div class="modal-visual-grid">
+          <div class="compare-card compare-card-main">
+            <div class="compare-head">
+              <span>拖动中间蓝线对比：左侧为真实照片 · 右侧为 3D 模型渲染</span>
+              <span id="modal-wipe-pct" class="mono">50%</span>
+            </div>
+            <div class="wipe-stage">
+              <img id="modal-img-pred" class="wipe-img" alt="模型渲染视角" />
+              <div id="modal-wipe-clip" class="wipe-clip">
+                <img id="modal-img-gt" class="wipe-img" alt="真实实拍照片" />
+              </div>
+              <div id="modal-wipe-handle" class="wipe-handle"><span class="wipe-knob">◄►</span></div>
+              <input id="modal-wipe-slider" class="wipe-range" type="range" min="0" max="100" value="50" />
+              <span class="img-chip chip-left">真实照片 (GT)</span>
+              <span class="img-chip chip-right">3D 模型视角 (Pred)</span>
+            </div>
+          </div>
+
+          <div class="compare-card">
+            <div class="compare-head">
+              <span>可见覆盖掩码（青=已建出 · 灰=空洞）</span>
+              <span id="modal-mask-stat" class="mono text-cyan">--</span>
+            </div>
+            <div class="single-img-stage">
+              <img id="modal-img-mask" alt="覆盖支持掩码" />
+            </div>
+          </div>
+
+          <div class="compare-card">
+            <div class="compare-head">
+              <span>像素差异热力图</span>
+              <span id="modal-err-stat" class="mono text-amber">--</span>
+            </div>
+            <div class="single-img-stage">
+              <img id="modal-img-error" alt="像素误差热力图" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL 2: Compact All-Methods Metrics Table -->
+  <div id="modal-table" class="modal-backdrop" hidden>
+    <div class="modal-dialog modal-lg" role="dialog" aria-modal="true" aria-labelledby="modal-table-title">
+      <div class="modal-header">
+        <div>
+          <h2 id="modal-table-title">当前样本 · 全部 5 种方法量化对比表</h2>
+          <p id="modal-table-sub" class="modal-sub">点击任意一行即可切换到该方法的 3D 空间模型</p>
+        </div>
+        <button class="btn btn-ghost btn-sm" data-close-modal="modal-table">关闭 ✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="table-scroll">
+          <table class="metrics-table">
+            <thead>
+              <tr>
+                <th>方法</th>
+                <th>输入类型</th>
+                <th class="num">耗时</th>
+                <th class="num">显存</th>
+                <th class="num">点数</th>
+                <th class="num">平均偏差 ↓</th>
+                <th class="num">精度 Acc ↓</th>
+                <th class="num">完整 Comp ↓</th>
+                <th class="num">F@5cm ↑</th>
+                <th class="num">深度 AbsRel ↓</th>
+                <th class="num">新视角 PSNR ↑</th>
+                <th class="num">SSIM ↑</th>
+                <th class="num">漂浮率 ↓</th>
+                <th class="num">墙面噪点比</th>
+                <th class="num">覆盖率 ↑</th>
+              </tr>
+            </thead>
+            <tbody id="modal-table-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

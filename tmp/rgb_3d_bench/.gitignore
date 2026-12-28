@@ -1,0 +1,32 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Raw downloaded datasets & heavy generated frames/pointclouds
+data/raw/
+data/scene_*/input/
+data/scene_*/eval/
+data/scene_*/gt_pointcloud.npz
+*.zip
+*.tgz
+*.tar.gz
+
+# Heavy binary 3D model artifacts & pretrained weights
+outputs/**/pointcloud.npz
+outputs/**/splats.npz
+outputs/gt_rgbd/
+outputs/arcore_sim_depth/
+outputs/depth_anything_v2_aligned/
+outputs/gpu_planesweep_mvs/
+outputs/hybrid_mvs_da2_fusion/
+outputs/summary.json
+models/.cache/
+*.safetensors
+*.pth
+*.pt
+*.bin
+*.ckpt
+*.onnx
