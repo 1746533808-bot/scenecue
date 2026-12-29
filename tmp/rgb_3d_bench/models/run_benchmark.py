@@ -34,6 +34,7 @@ from models.method_clean_3dgs import (  # noqa: E402
     run_clean_3dgs_sh2_exposure,
 )
 from models.method_depth_anything import run_depth_anything_v2_aligned  # noqa: E402
+from models.method_difix3d import run_difix3d_distilled, run_difix3d_post  # noqa: E402
 from models.method_fast_3dgs import run_fast_3dgs  # noqa: E402
 from models.method_gt_rgbd import run_gt_rgbd  # noqa: E402
 from models.method_hybrid_mvs_da2 import run_hybrid_mvs_da2_fusion  # noqa: E402
@@ -41,9 +42,11 @@ from models.method_planesweep_mvs import run_gpu_planesweep_mvs  # noqa: E402
 
 
 METHOD_ORDER = [
+    "difix3d_distilled",
+    "difix3d_post",
+    "clean_3dgs_mcmc",
     "clean_3dgs_sh2_exposure",
     "clean_3dgs_geo",
-    "clean_3dgs_mcmc",
     "fast_3dgs",
     "hybrid_mvs_da2_fusion",
     "depth_anything_v2_aligned",
@@ -53,8 +56,12 @@ METHOD_ORDER = [
 ]
 
 
-def _run_single(method_id: str, scene_dir: Path, intr: Any, meta: dict[str, Any]) -> dict[str, Any]:
+def _run_single(method_id: str, scene_dir: Path, intr: Any, meta: dict[str, Any], scene_id: str) -> dict[str, Any]:
     is_outdoor = (not bool(meta.get("has_dense_gt_depth", True))) or ("outdoor" in str(meta.get("scene_type", "")).lower())
+    if method_id == "difix3d_distilled":
+        return run_difix3d_distilled(BENCH_ROOT, scene_dir, intr, scene_id=scene_id, is_outdoor=is_outdoor)
+    if method_id == "difix3d_post":
+        return run_difix3d_post(BENCH_ROOT, scene_dir, intr, scene_id=scene_id)
     if method_id == "clean_3dgs_geo":
         return run_clean_3dgs_geo(scene_dir, intr, is_outdoor=is_outdoor)
     if method_id == "clean_3dgs_sh2_exposure":
@@ -153,38 +160,45 @@ def main() -> None:
             print(f"\n=== Skipping {mid} (no dense GT depth in {args.scene}) ===", flush=True)
             continue
         print(f"\n=== Running {mid} ===", flush=True)
-        res = _run_single(mid, scene_dir, intr, meta)
-        metrics = evaluate_and_save_method(
-            bench_root=BENCH_ROOT,
-            scene_dir=scene_dir,
-            method_id=res["method_id"],
-            display_name=res["display_name"],
-            display_name_zh=res["display_name_zh"],
-            description=res["description"],
-            category=res["category"],
-            uses_gt_depth=res["uses_gt_depth"],
-            points=res["points"],
-            colors=res["colors"],
-            confidence=res["confidence"],
-            build_time_sec=res["build_time_sec"],
-            peak_vram_mb=res["peak_vram_mb"],
-            gt_points=gt_points,
-            gt_tree=gt_tree,
-            eval_frames=eval_frames,
-            intr=intr,
-            point_radius=int(res.get("point_radius", 2)),
-            scene_id=args.scene,
-            splats=res.get("splats"),
-            has_dense_gt_depth=has_dense_gt_depth,
-        )
+        res = _run_single(mid, scene_dir, intr, meta, scene_id=args.scene)
+        try:
+            metrics = evaluate_and_save_method(
+                bench_root=BENCH_ROOT,
+                scene_dir=scene_dir,
+                method_id=res["method_id"],
+                display_name=res["display_name"],
+                display_name_zh=res["display_name_zh"],
+                description=res["description"],
+                category=res["category"],
+                uses_gt_depth=res["uses_gt_depth"],
+                points=res["points"],
+                colors=res["colors"],
+                confidence=res["confidence"],
+                build_time_sec=res["build_time_sec"],
+                peak_vram_mb=res["peak_vram_mb"],
+                gt_points=gt_points,
+                gt_tree=gt_tree,
+                eval_frames=eval_frames,
+                intr=intr,
+                point_radius=int(res.get("point_radius", 2)),
+                scene_id=args.scene,
+                splats=res.get("splats"),
+                has_dense_gt_depth=has_dense_gt_depth,
+                post_refine_fn=res.get("post_refine_fn"),
+            )
+        finally:
+            cleanup_fn = res.get("post_refiner_cleanup")
+            if cleanup_fn is not None:
+                cleanup_fn()
         ch_str = f"{metrics['chamfer_dist_m']*100:.2f}cm" if metrics["chamfer_dist_m"] is not None else "N/A"
         f5_str = f"{metrics['fscore_5cm']*100:.1f}%" if metrics["fscore_5cm"] is not None else "N/A"
         d_str = f"{metrics['depth_abs_rel']:.3f}" if metrics["depth_abs_rel"] is not None else "N/A"
+        lp_str = f"{metrics['eval_lpips']:.3f}" if metrics.get("eval_lpips") is not None else "N/A"
         print(
             f"[{mid}] pts={metrics['num_points']:,} | time={metrics['build_time_sec']:.2f}s | "
             f"vram={metrics['peak_vram_mb']:.0f}MB | chamfer={ch_str} | "
             f"F@5cm={f5_str} | DepthAbsRel={d_str} | "
-            f"PSNR={metrics['eval_psnr']:.2f}dB | SSIM={metrics['eval_ssim']:.3f} | "
+            f"PSNR={metrics['eval_psnr']:.2f}dB | SSIM={metrics['eval_ssim']:.3f} | LPIPS={lp_str} | "
             f"Cov={metrics['observed_coverage']*100:.1f}% | render={metrics['render_time_ms_per_view']:.1f}ms",
             flush=True,
         )

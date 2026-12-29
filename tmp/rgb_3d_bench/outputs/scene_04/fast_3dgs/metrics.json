@@ -42,7 +42,8 @@
       "pred_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_00_pred.jpg",
       "gt_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_00_gt.jpg",
       "mask_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_00_mask.png",
-      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_00_error.png"
+      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_00_error.png",
+      "lpips": 0.5645
     },
     {
       "frame_id": "eval_01",
@@ -58,7 +59,8 @@
       "pred_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_01_pred.jpg",
       "gt_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_01_gt.jpg",
       "mask_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_01_mask.png",
-      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_01_error.png"
+      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_01_error.png",
+      "lpips": 0.5516
     },
     {
       "frame_id": "eval_02",
@@ -74,7 +76,8 @@
       "pred_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_02_pred.jpg",
       "gt_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_02_gt.jpg",
       "mask_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_02_mask.png",
-      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_02_error.png"
+      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_02_error.png",
+      "lpips": 0.5662
     },
     {
       "frame_id": "eval_03",
@@ -90,7 +93,8 @@
       "pred_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_03_pred.jpg",
       "gt_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_03_gt.jpg",
       "mask_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_03_mask.png",
-      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_03_error.png"
+      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_03_error.png",
+      "lpips": 0.6099
     },
     {
       "frame_id": "eval_04",
@@ -106,7 +110,8 @@
       "pred_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_04_pred.jpg",
       "gt_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_04_gt.jpg",
       "mask_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_04_mask.png",
-      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_04_error.png"
+      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_04_error.png",
+      "lpips": 0.5926
     },
     {
       "frame_id": "eval_05",
@@ -122,7 +127,8 @@
       "pred_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_05_pred.jpg",
       "gt_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_05_gt.jpg",
       "mask_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_05_mask.png",
-      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_05_error.png"
+      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_05_error.png",
+      "lpips": 0.6603
     },
     {
       "frame_id": "eval_06",
@@ -138,7 +144,8 @@
       "pred_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_06_pred.jpg",
       "gt_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_06_gt.jpg",
       "mask_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_06_mask.png",
-      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_06_error.png"
+      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_06_error.png",
+      "lpips": 0.7399
     },
     {
       "frame_id": "eval_07",
@@ -154,11 +161,14 @@
       "pred_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_07_pred.jpg",
       "gt_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_07_gt.jpg",
       "mask_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_07_mask.png",
-      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_07_error.png"
+      "error_image": "outputs/scene_04/fast_3dgs/eval_renders/eval_07_error.png",
+      "lpips": 0.7041
     }
   ],
   "floater_ratio": 0.7193,
   "single_view_ratio": 0.0461,
   "wall_noise_tv_ratio": 0.771,
-  "opacity_low_ratio": 0.1884
+  "opacity_low_ratio": 0.1884,
+  "eval_lpips": 0.6236,
+  "lpips": 0.6236
 }

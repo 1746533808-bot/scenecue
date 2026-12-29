@@ -18,10 +18,26 @@ from scipy.spatial import cKDTree
 from .common import (
     CameraIntrinsics,
     _estimate_surface_spacing,
+    load_rgb_only_inputs,
     load_scene_meta,
     make_support_mask_visual,
+    read_rgb_image,
     render_pointcloud_to_view,
 )
+
+# Shared lazy Difix3D+ refiner across scenes so 8GB RTX 4060 never loads duplicate weights
+_SHARED_DIFIX_LOCK = threading.RLock()
+_SHARED_DIFIX_REFINER: Any | None = None
+
+
+def _get_shared_difix_refiner() -> Any:
+    global _SHARED_DIFIX_REFINER
+    with _SHARED_DIFIX_LOCK:
+        if _SHARED_DIFIX_REFINER is None:
+            from .difix_refiner import Difix3DRefiner
+
+            _SHARED_DIFIX_REFINER = Difix3DRefiner(device="cuda")
+        return _SHARED_DIFIX_REFINER
 
 
 class LiveEvaluator:
@@ -65,6 +81,8 @@ class LiveEvaluator:
         self._gt_tree: cKDTree | None = None
         self._cache: dict[str, dict[str, Any]] = {}
         self._splats_cache: dict[str, dict[str, Any]] = {}
+        self._input_frames: list[Any] = []
+        self._input_scene_extent: float = 4.0
         self.reload()
 
     def reload(self) -> None:
@@ -75,6 +93,11 @@ class LiveEvaluator:
             meta_path = self.scene_dir / "meta.json"
             if meta_path.exists():
                 self._meta, self._intrinsics = load_scene_meta(self.scene_dir)
+            if (self.scene_dir / "input_frames.json").exists():
+                self._input_frames = load_rgb_only_inputs(self.scene_dir)
+                if self._input_frames:
+                    cs = np.stack([fr.pose_wc[:3, 3] for fr in self._input_frames], axis=0)
+                    self._input_scene_extent = max(float(np.linalg.norm(cs.max(axis=0) - cs.min(axis=0))), 1.5)
 
             gt_path = self.scene_dir / "gt_pointcloud.npz"
             if gt_path.exists():
@@ -351,6 +374,7 @@ class LiveEvaluator:
         height: int = 480,
         min_confidence: float = 0.0,
         point_radius: int = 2,
+        enhance_difix: bool = False,
     ) -> dict[str, Any]:
         """Render a novel virtual camera view on demand and return JPEG + mask bytes & stats.
 
@@ -431,6 +455,27 @@ class LiveEvaluator:
                 surface_spacing_m=entry.get("surface_spacing_m"),
             )
 
+        enhance_difix_applied = False
+        difix_ref_frame_id: str | None = None
+        difix_time_ms = 0.0
+
+        if enhance_difix and self._input_frames:
+            try:
+                from .difix_refiner import select_nearest_input_frame
+
+                pose_arr = np.asarray(pose_wc, dtype=np.float64).reshape(4, 4)
+                _, near_fr = select_nearest_input_frame(
+                    pose_arr, self._input_frames, scene_extent=self._input_scene_extent
+                )
+                ref_rgb = read_rgb_image(near_fr.rgb_abs_path)
+                with _SHARED_DIFIX_LOCK:
+                    refiner = _get_shared_difix_refiner()
+                    rgb, difix_time_ms = refiner.refine_rgb(rgb, ref_rgb, timestep=199)
+                enhance_difix_applied = True
+                difix_ref_frame_id = near_fr.frame_id
+            except Exception as exc:
+                print(f"[LiveEvaluator] Difix3D+ refinement fallback (raw render returned): {exc}")
+
         ok_rgb, enc_rgb = cv2.imencode(
             ".jpg",
             cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
@@ -444,7 +489,11 @@ class LiveEvaluator:
             "mask_png_bytes": enc_mask.tobytes() if ok_mask else b"",
             "observed_coverage": round(cov, 4),
             "unknown_ratio": round(1.0 - cov, 4),
-            "render_time_ms": round(render_ms, 2),
+            "render_time_ms": round(float(render_ms) + float(difix_time_ms), 2),
+            "base_render_time_ms": round(float(render_ms), 2),
+            "enhance_difix_applied": enhance_difix_applied,
+            "difix_ref_frame_id": difix_ref_frame_id,
+            "difix_time_ms": round(float(difix_time_ms), 2),
         }
 
     def render_virtual(

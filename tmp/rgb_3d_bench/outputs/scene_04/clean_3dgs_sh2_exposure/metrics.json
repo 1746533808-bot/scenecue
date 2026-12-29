@@ -46,7 +46,8 @@
       "pred_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_00_pred.jpg",
       "gt_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_00_gt.jpg",
       "mask_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_00_mask.png",
-      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_00_error.png"
+      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_00_error.png",
+      "lpips": 0.6044
     },
     {
       "frame_id": "eval_01",
@@ -62,7 +63,8 @@
       "pred_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_01_pred.jpg",
       "gt_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_01_gt.jpg",
       "mask_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_01_mask.png",
-      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_01_error.png"
+      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_01_error.png",
+      "lpips": 0.5889
     },
     {
       "frame_id": "eval_02",
@@ -78,7 +80,8 @@
       "pred_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_02_pred.jpg",
       "gt_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_02_gt.jpg",
       "mask_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_02_mask.png",
-      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_02_error.png"
+      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_02_error.png",
+      "lpips": 0.6159
     },
     {
       "frame_id": "eval_03",
@@ -94,7 +97,8 @@
       "pred_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_03_pred.jpg",
       "gt_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_03_gt.jpg",
       "mask_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_03_mask.png",
-      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_03_error.png"
+      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_03_error.png",
+      "lpips": 0.6488
     },
     {
       "frame_id": "eval_04",
@@ -110,7 +114,8 @@
       "pred_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_04_pred.jpg",
       "gt_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_04_gt.jpg",
       "mask_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_04_mask.png",
-      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_04_error.png"
+      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_04_error.png",
+      "lpips": 0.6231
     },
     {
       "frame_id": "eval_05",
@@ -126,7 +131,8 @@
       "pred_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_05_pred.jpg",
       "gt_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_05_gt.jpg",
       "mask_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_05_mask.png",
-      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_05_error.png"
+      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_05_error.png",
+      "lpips": 0.6763
     },
     {
       "frame_id": "eval_06",
@@ -142,7 +148,8 @@
       "pred_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_06_pred.jpg",
       "gt_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_06_gt.jpg",
       "mask_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_06_mask.png",
-      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_06_error.png"
+      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_06_error.png",
+      "lpips": 0.7534
     },
     {
       "frame_id": "eval_07",
@@ -158,7 +165,10 @@
       "pred_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_07_pred.jpg",
       "gt_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_07_gt.jpg",
       "mask_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_07_mask.png",
-      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_07_error.png"
+      "error_image": "outputs/scene_04/clean_3dgs_sh2_exposure/eval_renders/eval_07_error.png",
+      "lpips": 0.7122
     }
-  ]
+  ],
+  "eval_lpips": 0.6529,
+  "lpips": 0.6529
 }

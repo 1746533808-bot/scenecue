@@ -790,6 +790,7 @@ def evaluate_and_save_method(
     scene_id: str | None = None,
     splats: dict[str, np.ndarray] | None = None,
     has_dense_gt_depth: bool = True,
+    post_refine_fn: Any | None = None,
 ) -> dict[str, Any]:
     """Compute all 3D + 2D novel-view metrics, save pointcloud.npz (+ splats.npz if 3DGS), eval_renders/, and metrics.json."""
     sid = scene_id if scene_id is not None else scene_dir.name
@@ -886,6 +887,20 @@ def evaluate_and_save_method(
     psnrs, ssims, maes, covs, unks = [], [], [], [], []
     d_abs_rels, d_rmses, d_d125s, r_times = [], [], [], []
     wall_tv_ratios: list[float] = []
+    lpips_vals: list[float] = []
+
+    # Lazy offline LPIPS AlexNet scorer (cached under models/.torch_cache)
+    lpips_scorer = None
+    lpips_dev = None
+    try:
+        import os as _os
+        import torch as _torch
+        _os.environ.setdefault("TORCH_HOME", str(Path(__file__).resolve().parent / ".torch_cache"))
+        import lpips as _lpips
+        lpips_dev = _torch.device("cuda" if _torch.cuda.is_available() else "cpu")
+        lpips_scorer = _lpips.LPIPS(net="alex", verbose=False).to(lpips_dev).eval()
+    except Exception:
+        lpips_scorer = None
 
     for ef in eval_frames:
         gt_rgb = read_rgb_image(ef.rgb_abs_path)
@@ -923,6 +938,12 @@ def evaluate_and_save_method(
                 surface_spacing_m=surf_spacing,
             )
 
+        difix_ref_id: str | None = None
+        if post_refine_fn is not None:
+            pred_rgb, refine_ms, difix_ref_id = post_refine_fn(pred_rgb, ef.pose_wc)
+            render_ms = float(render_ms) + float(refine_ms)
+            obs_mask = np.ones((h, w), dtype=bool)
+
         # Save visual artifacts
         pred_file = renders_dir / f"{ef.frame_id}_pred.jpg"
         gt_file = renders_dir / f"{ef.frame_id}_gt.jpg"
@@ -953,8 +974,17 @@ def evaluate_and_save_method(
             flat_m = obs_mask[:, 1:] & obs_mask[:, :-1] & (gt_grad < 0.03)
             if int(flat_m.sum()) > 100:
                 wall_tv_ratios.append(float(pr_grad[flat_m].mean() / max(float(gt_grad[flat_m].mean()), 1e-4)))
+            if lpips_scorer is not None and lpips_dev is not None:
+                import torch as _torch
+                with _torch.inference_mode():
+                    t_p = _torch.from_numpy(pred_f).to(lpips_dev).permute(2, 0, 1).unsqueeze(0) * 2.0 - 1.0
+                    t_g = _torch.from_numpy(gt_f).to(lpips_dev).permute(2, 0, 1).unsqueeze(0) * 2.0 - 1.0
+                    lp_v: float | None = float(lpips_scorer(t_p, t_g).item())
+                    lpips_vals.append(lp_v)
+            else:
+                lp_v = None
         else:
-            psnr, ssim_val, mae = 0.0, 0.0, 1.0
+            psnr, ssim_val, mae, lp_v = 0.0, 0.0, 1.0, None
 
         # Rendered depth accuracy vs eval GT depth (evaluation ONLY, when dense GT depth exists)
         if gt_depth is not None:
@@ -982,24 +1012,37 @@ def evaluate_and_save_method(
             d_d125s.append(d125)
         r_times.append(render_ms)
 
-        per_eval.append(
-            {
-                "frame_id": ef.frame_id,
-                "psnr": round(psnr, 3),
-                "ssim": round(ssim_val, 4),
-                "mae": round(mae, 4),
-                "observed_coverage": round(cov, 4),
-                "unknown_ratio": round(unk, 4),
-                "depth_abs_rel": round(abs_rel, 4) if abs_rel is not None else None,
-                "depth_rmse_m": round(rmse, 4) if rmse is not None else None,
-                "depth_delta_125": round(d125, 4) if d125 is not None else None,
-                "render_time_ms": round(render_ms, 2),
-                "pred_image": f"outputs/{sid}/{method_id}/eval_renders/{ef.frame_id}_pred.jpg",
-                "gt_image": f"outputs/{sid}/{method_id}/eval_renders/{ef.frame_id}_gt.jpg",
-                "mask_image": f"outputs/{sid}/{method_id}/eval_renders/{ef.frame_id}_mask.png",
-                "error_image": f"outputs/{sid}/{method_id}/eval_renders/{ef.frame_id}_error.png",
-            }
-        )
+        per_eval_item: dict[str, Any] = {
+            "frame_id": ef.frame_id,
+            "psnr": round(psnr, 3),
+            "ssim": round(ssim_val, 4),
+            "lpips": round(lp_v, 4) if lp_v is not None else None,
+            "mae": round(mae, 4),
+            "observed_coverage": round(cov, 4),
+            "unknown_ratio": round(unk, 4),
+            "depth_abs_rel": round(abs_rel, 4) if abs_rel is not None else None,
+            "depth_rmse_m": round(rmse, 4) if rmse is not None else None,
+            "depth_delta_125": round(d125, 4) if d125 is not None else None,
+            "render_time_ms": round(render_ms, 2),
+            "pred_image": f"outputs/{sid}/{method_id}/eval_renders/{ef.frame_id}_pred.jpg",
+            "gt_image": f"outputs/{sid}/{method_id}/eval_renders/{ef.frame_id}_gt.jpg",
+            "mask_image": f"outputs/{sid}/{method_id}/eval_renders/{ef.frame_id}_mask.png",
+            "error_image": f"outputs/{sid}/{method_id}/eval_renders/{ef.frame_id}_error.png",
+        }
+        if difix_ref_id is not None:
+            per_eval_item["difix_ref_frame_id"] = difix_ref_id
+        per_eval.append(per_eval_item)
+
+    if lpips_scorer is not None:
+        del lpips_scorer
+        try:
+            import torch as _torch
+            if _torch.cuda.is_available():
+                _torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    mean_lpips = round(float(np.mean(lpips_vals)), 4) if lpips_vals else None
 
     metrics: dict[str, Any] = {
         "method_id": method_id,
@@ -1026,6 +1069,8 @@ def evaluate_and_save_method(
         "depth_delta_125": round(float(np.mean(d_d125s)), 4) if d_d125s else None,
         "eval_psnr": round(float(np.mean(psnrs)) if psnrs else 0.0, 3),
         "eval_ssim": round(float(np.mean(ssims)) if ssims else 0.0, 4),
+        "eval_lpips": mean_lpips,
+        "lpips": mean_lpips,
         "eval_mae": round(float(np.mean(maes)) if maes else 1.0, 4),
         "observed_coverage": round(float(np.mean(covs)) if covs else 0.0, 4),
         "unknown_ratio": round(float(np.mean(unks)) if unks else 1.0, 4),
