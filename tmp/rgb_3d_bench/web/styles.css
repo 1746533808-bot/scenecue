@@ -493,12 +493,12 @@ html, body {
 }
 
 .output-header {
-  padding: 8px 14px;
+  padding: 7px 14px;
   background: #0f1522;
   border-bottom: 1px solid var(--border);
   flex-direction: column;
   align-items: stretch;
-  gap: 7px;
+  gap: 6px;
 }
 
 .method-switcher {
@@ -506,13 +506,18 @@ html, body {
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+  max-height: 60px;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
+.method-switcher::-webkit-scrollbar { height: 4px; width: 4px; }
+.method-switcher::-webkit-scrollbar-thumb { background: #2d3e5e; border-radius: 3px; }
 
 .method-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 9px;
+  padding: 3px 8px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--bg-panel);
@@ -634,7 +639,7 @@ html, body {
 
 .render-mode-badge {
   position: absolute;
-  top: 12px;
+  top: 48px;
   right: 12px;
   padding: 4px 10px;
   border-radius: 999px;
@@ -652,11 +657,16 @@ html, body {
   border-color: rgba(52, 211, 153, 0.6);
   color: #a7f3d0;
 }
+.render-mode-badge.is-mesh {
+  background: rgba(139, 92, 246, 0.2);
+  border-color: rgba(167, 139, 250, 0.65);
+  color: #ede9fe;
+}
 
 /* AI Director Viewfinder Preview Card */
 .viewfinder-card {
   position: absolute;
-  top: 48px;
+  top: 78px;
   right: 12px;
   width: 340px;
   background: rgba(13, 19, 31, 0.96);
@@ -760,7 +770,18 @@ html, body {
   color: #ecfdf5;
   box-shadow: 0 0 12px rgba(16, 185, 129, 0.2);
 }
+.method-pill.is-prod {
+  border-color: rgba(139, 92, 246, 0.5);
+  color: #ddd6fe;
+}
+.method-pill.is-prod.active {
+  background: rgba(139, 92, 246, 0.24);
+  border-color: #a78bfa;
+  color: #f5f3ff;
+  box-shadow: 0 0 12px rgba(139, 92, 246, 0.24);
+}
 .dot-emerald { background: var(--emerald); box-shadow: 0 0 6px var(--emerald); }
+.dot-violet { background: #a78bfa; box-shadow: 0 0 6px #a78bfa; }
 
 /* Split View Overlay */
 #split-overlay {

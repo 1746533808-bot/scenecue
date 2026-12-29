@@ -22,6 +22,12 @@ import { OrbitControls } from '/vendor/OrbitControls.js';
 // ---------------------------------------------------------------------------
 
 const METHOD_SHORT_LABELS = {
+  brush_cleaned: '✨ 净化版 · Brush去黑絮',
+  difix3d_wide_topdown: '✨ 俯视增强 · Difix3D+大视角',
+  tsdf_textured_mesh: '🧱 水密纹理网格 · TSDF',
+  openmvs_mesh: '🏭 工业纹理网格 · OpenMVS',
+  brush_3dgs: '🏭 工业引擎 · Brush 3DGS',
+  lichtfeld_3dgs: '🏭 工业引擎 · LichtFeld 3DGS',
   difix3d_distilled: '✨ 工业级 · Difix3D+蒸馏3DGS',
   difix3d_post: '✨ 工业级 · Difix3D+精修',
   clean_3dgs_mcmc: '✨ 抗漂浮 · MCMC 3DGS',
@@ -37,6 +43,12 @@ const METHOD_SHORT_LABELS = {
 };
 
 const METHOD_ORDER = [
+  'brush_cleaned',
+  'difix3d_wide_topdown',
+  'tsdf_textured_mesh',
+  'openmvs_mesh',
+  'brush_3dgs',
+  'lichtfeld_3dgs',
   'difix3d_distilled',
   'difix3d_post',
   'clean_3dgs_mcmc',
@@ -50,6 +62,8 @@ const METHOD_ORDER = [
   'arcore_sim_depth',
   'gt_rgbd',
 ];
+
+const PROD_ENGINE_IDS = new Set(['brush_3dgs', 'brush_cleaned', 'lichtfeld_3dgs', 'openmvs_mesh', 'tsdf_textured_mesh']);
 
 // ---------------------------------------------------------------------------
 // Application State
@@ -71,6 +85,7 @@ const state = {
   colorMode: 'rgb', // 'rgb' | 'error'
   splitView: false,
   showPoses: true,
+  showMeshUnderlay: false,
   thresholdCm: 5.0,
   heatmapMaxCm: 10.0,
   pointSize: 3.2,
@@ -78,6 +93,7 @@ const state = {
   // Caches & requests
   pointCloudCache: new Map(), // `${sceneId}:${methodId}` -> SC3D
   splatsCache: new Map(),     // `${sceneId}:${methodId}` -> SCGS
+  meshCache: new Map(),       // `${sceneId}:${methodId}` -> { parsed, texture }
   liveEvalAbort: null,
   liveEvalTimer: null,
 
@@ -130,6 +146,50 @@ const POINT_FS = /* glsl */ `
     float r2 = dot(p, p);
     if (r2 > 0.25) discard;
     gl_FragColor = vec4(vColor, smoothstep(0.25, 0.16, r2));
+  }
+`;
+
+// Real Textured / Vertex-Colored Triangle Mesh Shader (with GT-Error Heatmap & Hybrid Underlay Depth Bias)
+const MESH_VS = /* glsl */ `
+  attribute float aError;
+  uniform float uDepthBiasM;
+  varying vec2 vUv;
+  varying vec3 vColor;
+  varying float vError;
+
+  void main() {
+    vUv = uv;
+    vColor = color;
+    vError = aError;
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    // In Hybrid Underlay mode, push mesh 2.5cm further along -Z so foreground 3DGS splats never Z-fight
+    mvPos.z -= uDepthBiasM;
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const MESH_FS = /* glsl */ `
+  uniform sampler2D uMap;
+  uniform int uHasMap;
+  uniform int uColorMode;
+  uniform float uHeatmapMaxM;
+
+  varying vec2 vUv;
+  varying vec3 vColor;
+  varying float vError;
+
+  ${TURBO_GLSL}
+
+  void main() {
+    vec3 col;
+    if (uColorMode == 1) {
+      col = turboColormap(vError / max(uHeatmapMaxM, 0.005));
+    } else if (uHasMap == 1) {
+      col = texture2D(uMap, vUv).rgb;
+    } else {
+      col = vColor;
+    }
+    gl_FragColor = vec4(col, 1.0);
   }
 `;
 
@@ -605,10 +665,17 @@ class SpatialViewport {
     this.sceneMain.add(this.gridMain);
     this.sceneGt.add(this.gridGt);
 
-    // Active 3D content (either GaussianSplatLayer OR Points)
+    // Active 3D content (GaussianSplatLayer OR Triangle Mesh OR Points) + optional Hybrid Mesh Underlay
     this.splatLayer = null;
+    this.methodMesh = null;
     this.methodPoints = null;
+    this.underlayMesh = null;
     this.gtPoints = null;
+
+    // 1x1 neutral fallback texture for vertex-colored meshes
+    const dummyTex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1, THREE.RGBAFormat);
+    dummyTex.needsUpdate = true;
+    this._dummyWhiteTex = dummyTex;
 
     // Poses + Trajectory + Selected Textured Photo Plane
     this.posesMain = new THREE.Group();
@@ -1127,12 +1194,97 @@ class SpatialViewport {
       this.splatLayer.dispose();
       this.splatLayer = null;
     }
+    if (this.methodMesh) {
+      this.rootMain.remove(this.methodMesh);
+      this.methodMesh.geometry.dispose();
+      this.methodMesh.material.dispose();
+      this.methodMesh = null;
+    }
     if (this.methodPoints) {
       this.rootMain.remove(this.methodPoints);
       this.methodPoints.geometry.dispose();
       this.methodPoints.material.dispose();
       this.methodPoints = null;
     }
+  }
+
+  _clearUnderlayMesh() {
+    if (this.underlayMesh) {
+      this.rootMain.remove(this.underlayMesh);
+      this.underlayMesh.geometry.dispose();
+      this.underlayMesh.material.dispose();
+      this.underlayMesh = null;
+    }
+  }
+
+  _buildTriangleMesh(parsedMesh, texture, isUnderlay = false) {
+    const vCount = parsedMesh.numVerts;
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(parsedMesh.positions, 3));
+    geom.setIndex(new THREE.BufferAttribute(parsedMesh.indices, 1));
+
+    if (parsedMesh.uvs) {
+      geom.setAttribute('uv', new THREE.BufferAttribute(parsedMesh.uvs, 2));
+    } else {
+      geom.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(vCount * 2), 2));
+    }
+
+    if (parsedMesh.colors) {
+      geom.setAttribute('color', new THREE.BufferAttribute(parsedMesh.colors, 3, true));
+    } else {
+      const white = new Uint8Array(vCount * 3);
+      white.fill(210);
+      geom.setAttribute('color', new THREE.BufferAttribute(white, 3, true));
+    }
+
+    if (parsedMesh.normals) {
+      geom.setAttribute('normal', new THREE.BufferAttribute(parsedMesh.normals, 3));
+    } else {
+      geom.computeVertexNormals();
+    }
+
+    const errArr = parsedMesh.gtErrorM || new Float32Array(vCount);
+    geom.setAttribute('aError', new THREE.BufferAttribute(errArr, 1));
+    geom.computeBoundingSphere();
+
+    const hasMap = Boolean(texture && parsedMesh.uvs);
+    const mat = new THREE.ShaderMaterial({
+      vertexShader: MESH_VS,
+      fragmentShader: MESH_FS,
+      vertexColors: true,
+      side: THREE.DoubleSide,
+      depthTest: true,
+      depthWrite: true,
+      uniforms: {
+        uMap: { value: hasMap ? texture : this._dummyWhiteTex },
+        uHasMap: { value: hasMap ? 1 : 0 },
+        uColorMode: { value: !isUnderlay && state.colorMode === 'error' ? 1 : 0 },
+        uHeatmapMaxM: { value: state.heatmapMaxCm / 100.0 },
+        uDepthBiasM: { value: isUnderlay ? 0.025 : 0.0 },
+      },
+    });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 0;
+    return mesh;
+  }
+
+  setMethodMesh(parsedMesh, texture) {
+    this._clearMethodRenderables();
+    this._clearUnderlayMesh();
+    if (!parsedMesh) return;
+    this.methodMesh = this._buildTriangleMesh(parsedMesh, texture, false);
+    this.rootMain.add(this.methodMesh);
+    this.syncUniforms();
+  }
+
+  setUnderlayMesh(parsedMesh, texture) {
+    this._clearUnderlayMesh();
+    if (!parsedMesh) return;
+    this.underlayMesh = this._buildTriangleMesh(parsedMesh, texture, true);
+    this.underlayMesh.visible = Boolean(state.showMeshUnderlay && this.splatLayer);
+    this.rootMain.add(this.underlayMesh);
+    this.syncUniforms();
   }
 
   _buildPointCloudMesh(parsed, isGt = false) {
@@ -1194,6 +1346,17 @@ class SpatialViewport {
     const pr = this.renderer.getPixelRatio();
     if (this.splatLayer) {
       const u = this.splatLayer.mesh.material.uniforms;
+      u.uHeatmapMaxM.value = state.heatmapMaxCm / 100.0;
+      u.uColorMode.value = state.colorMode === 'error' ? 1 : 0;
+    }
+    if (this.methodMesh) {
+      const u = this.methodMesh.material.uniforms;
+      u.uHeatmapMaxM.value = state.heatmapMaxCm / 100.0;
+      u.uColorMode.value = state.colorMode === 'error' ? 1 : 0;
+    }
+    if (this.underlayMesh) {
+      this.underlayMesh.visible = Boolean(state.showMeshUnderlay && this.splatLayer);
+      const u = this.underlayMesh.material.uniforms;
       u.uHeatmapMaxM.value = state.heatmapMaxCm / 100.0;
       u.uColorMode.value = state.colorMode === 'error' ? 1 : 0;
     }
@@ -1410,6 +1573,95 @@ async function fetchPointCloud(sceneId, methodId) {
   return parsed;
 }
 
+function parseSCMS(buffer) {
+  const view = new DataView(buffer);
+  const magic = String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
+  if (magic !== 'SCMS') throw new Error(`Invalid SCMS magic: ${magic}`);
+  const numVerts = view.getUint32(8, true);
+  const numFaces = view.getUint32(12, true);
+  const flags = view.getUint32(16, true);
+
+  let payloadBytes = numVerts * 12 + numFaces * 12;
+  if (flags & 1) payloadBytes += numVerts * 8;
+  if (flags & 2) {
+    const cb = numVerts * 3;
+    payloadBytes += cb + ((4 - (cb % 4)) % 4);
+  }
+  if (flags & 4) payloadBytes += numVerts * 12;
+  if (flags & 8) payloadBytes += numVerts * 4;
+
+  // Auto-detect exact header size (supports both 20-byte and 44-byte SCMS v1 headers cleanly)
+  const headerBytes = buffer.byteLength - payloadBytes;
+  if (headerBytes !== 20 && headerBytes !== 44) {
+    throw new Error(`SCMS byteLength mismatch: got ${buffer.byteLength}, payload ${payloadBytes}`);
+  }
+  let off = headerBytes;
+  const positions = new Float32Array(buffer, off, numVerts * 3);
+  off += numVerts * 3 * 4;
+  const indices = new Uint32Array(buffer, off, numFaces * 3);
+  off += numFaces * 3 * 4;
+
+  let uvs = null;
+  if (flags & 1) {
+    uvs = new Float32Array(buffer, off, numVerts * 2);
+    off += numVerts * 2 * 4;
+  }
+  let colors = null;
+  if (flags & 2) {
+    colors = new Uint8Array(buffer, off, numVerts * 3);
+    const colBytes = numVerts * 3;
+    off += colBytes + ((4 - (colBytes % 4)) % 4);
+  }
+  let normals = null;
+  if (flags & 4) {
+    normals = new Float32Array(buffer, off, numVerts * 3);
+    off += numVerts * 3 * 4;
+  }
+  let gtErrorM = null;
+  if (flags & 8) {
+    gtErrorM = new Float32Array(buffer, off, numVerts);
+    off += numVerts * 4;
+  }
+  return { numVerts, numFaces, flags, positions, indices, uvs, colors, normals, gtErrorM };
+}
+
+function loadMeshTextureAsync(url) {
+  return new Promise((resolve) => {
+    const loader = new THREE.TextureLoader();
+    loader.load(
+      url,
+      (tex) => {
+        tex.colorSpace = THREE.NoColorSpace;
+        tex.flipY = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.anisotropy = 8;
+        tex.needsUpdate = true;
+        resolve(tex);
+      },
+      undefined,
+      () => resolve(null),
+    );
+  });
+}
+
+async function fetchMesh(sceneId, methodId) {
+  const key = `${sceneId}:${methodId}`;
+  if (state.meshCache.has(key)) return state.meshCache.get(key);
+  const resp = await fetch(`/api/mesh/${encodeURIComponent(methodId)}?scene_id=${encodeURIComponent(sceneId)}`);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  const parsed = parseSCMS(await resp.arrayBuffer());
+  let texture = null;
+  if (parsed.flags & 1) {
+    texture = await loadMeshTextureAsync(
+      `/api/mesh_texture/${encodeURIComponent(methodId)}?scene_id=${encodeURIComponent(sceneId)}`,
+    );
+  }
+  const bundle = { parsed, texture };
+  state.meshCache.set(key, bundle);
+  return bundle;
+}
+
 async function fetchSplats(sceneId, methodId) {
   const key = `${sceneId}:${methodId}`;
   if (state.splatsCache.has(key)) return state.splatsCache.get(key);
@@ -1465,16 +1717,19 @@ function setOverlay(visible, text = '') {
   if (text) document.getElementById('viewport-overlay-text').textContent = text;
 }
 
-function updateRenderModeBadge(is3dgs, count, hasSh = false) {
+function updateRenderModeBadge(mode, count, extra = '') {
   const badge = document.getElementById('render-mode-badge');
   if (!count) {
     badge.hidden = true;
     return;
   }
   badge.hidden = false;
-  if (is3dgs) {
+  if (mode === '3dgs') {
     badge.className = 'render-mode-badge is-3dgs';
-    badge.textContent = `✨ 3DGS 高斯泼溅${hasSh ? ' · SH2' : ''} · ${count.toLocaleString()} 椭球`;
+    badge.textContent = `✨ 3DGS 高斯泼溅${extra} · ${count.toLocaleString()} 椭球`;
+  } else if (mode === 'mesh') {
+    badge.className = 'render-mode-badge is-mesh';
+    badge.textContent = `🧱 实心3D网格${extra} · ${count.toLocaleString()} 面`;
   } else {
     badge.className = 'render-mode-badge';
     badge.textContent = `• 3D 点云 · ${count.toLocaleString()} 点`;
@@ -1580,13 +1835,15 @@ function renderMethodSwitcher() {
   wrap.innerHTML = '';
   for (const m of state.methods) {
     const btn = document.createElement('button');
-    const is3dgs = Boolean(m.has_splats || m.method_id === 'fast_3dgs');
+    const isProd = PROD_ENGINE_IDS.has(m.method_id);
+    const is3dgs = Boolean(m.has_splats || m.method_id === 'fast_3dgs' || m.method_id.startsWith('clean_') || m.method_id.includes('difix'));
     const isGt = Boolean(m.uses_gt_depth && !m.method_id.includes('arcore'));
     const isArcore = m.method_id.includes('arcore');
-    btn.className = `method-pill${m.method_id === state.activeMethodId ? ' active' : ''}${isGt ? ' is-gt' : ''}${is3dgs ? ' is-3dgs' : ''}`;
-    const dotClass = is3dgs ? 'dot-emerald' : (isGt ? 'dot-amber' : (isArcore ? 'dot-slate' : 'dot-cyan'));
+    btn.className = `method-pill${m.method_id === state.activeMethodId ? ' active' : ''}${isGt ? ' is-gt' : ''}${isProd ? ' is-prod' : (is3dgs ? ' is-3dgs' : '')}`;
+    const dotClass = isProd ? 'dot-violet' : (is3dgs ? 'dot-emerald' : (isGt ? 'dot-amber' : (isArcore ? 'dot-slate' : 'dot-cyan')));
     btn.innerHTML = `<span class="dot ${dotClass}"></span><span>${escapeHtml(methodLabel(m))}</span>`;
-    btn.title = m.description || m.display_name || m.method_id;
+    const lic = m.license ? ` [${m.license}]` : '';
+    btn.title = `${m.description || m.display_name || m.method_id}${lic}`;
     btn.addEventListener('click', () => selectMethod(m.method_id));
     wrap.appendChild(btn);
   }
@@ -1709,9 +1966,10 @@ async function captureVirtualViewfinder() {
     `位置 (${fmtSigned(p.x)}, ${fmtSigned(p.y)}, ${fmtSigned(p.z)})m · 偏航 ${fmtDeg(p.yaw)} 俯仰 ${fmtDeg(p.pitch)}`;
 
   const m = state.methodMap.get(state.activeMethodId);
-  tagEl.textContent = wantDifix
-    ? '✨ Difix3D+ 扩散精修'
-    : (m?.has_splats ? '✨ 3DGS 实时取景' : '点云视角预览');
+  const baseRenderLabel = m?.has_splats
+    ? '✨ 3DGS 实时取景'
+    : (m?.has_mesh ? '🏭 纹理网格实时取景' : '点云视角预览');
+  tagEl.textContent = wantDifix ? '✨ Difix3D+ 扩散精修' : baseRenderLabel;
 
   const intr = state.overview?.meta?.intrinsics;
   const reqW = intr?.width || 640;
@@ -1740,9 +1998,7 @@ async function captureVirtualViewfinder() {
     imgEl.src = data.image_data_url;
     const applied = Boolean(data.enhance_difix_applied);
     noticeEl.hidden = !applied;
-    tagEl.textContent = applied
-      ? '✨ Difix3D+ 扩散精修'
-      : (m?.has_splats ? '✨ 3DGS 实时取景' : '点云视角预览');
+    tagEl.textContent = applied ? '✨ Difix3D+ 扩散精修' : baseRenderLabel;
     const refPart = applied && data.difix_ref_frame_id ? ` · 参考 ${data.difix_ref_frame_id}` : '';
     statsText.textContent =
       `画面覆盖 ${fmtPct(data.observed_coverage)} · 耗时 ${fmtNum(data.render_time_ms, 1)} ms${refPart} · ${reqW}×${reqH}`;
@@ -1837,17 +2093,20 @@ function openTableModal() {
     if (m.method_id === state.activeMethodId) tr.className = 'active-row';
     const isGt = Boolean(m.uses_gt_depth);
     const isArcore = m.method_id.includes('arcore');
+    const isProd = PROD_ENGINE_IDS.has(m.method_id);
     const isDifix = m.method_id.includes('difix');
     const is3dgs = Boolean(m.has_splats || m.method_id === 'fast_3dgs' || m.method_id.startsWith('clean_') || isDifix);
     const tag = isArcore
       ? '<span class="tag tag-amber">模拟深度</span>'
       : isGt
         ? '<span class="tag tag-amber">真实深度参考</span>'
-        : isDifix
-          ? '<span class="tag tag-cyan">Difix3D+ 蒸馏</span>'
-          : is3dgs
-            ? '<span class="tag tag-cyan">纯 RGB · 3DGS</span>'
-            : '<span class="tag tag-cyan">纯 RGB+位姿</span>';
+        : isProd
+          ? `<span class="tag tag-cyan">🏭 工业引擎${m.license ? '·' + escapeHtml(m.license) : ''}</span>`
+          : isDifix
+            ? '<span class="tag tag-cyan">Difix3D+ 蒸馏</span>'
+            : is3dgs
+              ? '<span class="tag tag-cyan">纯 RGB · 3DGS</span>'
+              : '<span class="tag tag-cyan">纯 RGB+位姿</span>';
 
     const countVal = m.num_gaussians || m.num_points;
     const depthCell = (hasDenseGt && m.depth_abs_rel != null) ? fmtNum(m.depth_abs_rel, 3) : '<span class="muted">N/A</span>';
@@ -1900,6 +2159,30 @@ function onFrustumClickedIn3D(split, index) {
   if (frame) viewport.flyToPoseWc(frame.pose_wc, state.overview?.meta?.intrinsics, true);
 }
 
+async function syncUnderlayMeshFor3dgs() {
+  const btn = document.getElementById('btn-toggle-underlay');
+  const underlayId = state.overview?.underlay_mesh_method_id;
+  const isViewing3dgs = Boolean(viewport?.splatLayer);
+  btn.hidden = !(isViewing3dgs && underlayId);
+  btn.classList.toggle('active', Boolean(state.showMeshUnderlay && isViewing3dgs && underlayId));
+
+  if (!isViewing3dgs || !underlayId || !state.showMeshUnderlay) {
+    if (viewport?.underlayMesh) viewport.underlayMesh.visible = false;
+    return;
+  }
+  try {
+    const { parsed, texture } = await fetchMesh(state.activeSceneId, underlayId);
+    viewport.setUnderlayMesh(parsed, texture);
+    const m = state.methodMap.get(state.activeMethodId);
+    if (viewport.splatLayer) {
+      const shTxt = viewport.splatLayer.hasSh ? ' · SH2' : '';
+      updateRenderModeBadge('3dgs', viewport.splatLayer.numSplats, `${shTxt} + 网格托底`);
+    }
+  } catch (err) {
+    console.warn('Underlay mesh load failed:', err);
+  }
+}
+
 async function selectMethod(methodId) {
   if (!methodId || !state.methodMap.has(methodId)) return;
   state.activeMethodId = methodId;
@@ -1909,12 +2192,29 @@ async function selectMethod(methodId) {
   renderStaticMethodKpis(m);
   document.getElementById('viewfinder-card').hidden = true;
 
+  if (m.has_mesh) {
+    setOverlay(true, `正在加载「${methodLabel(m)}」实心纹理 3D 网格...`);
+    try {
+      const { parsed, texture } = await fetchMesh(state.activeSceneId, methodId);
+      viewport.setMethodMesh(parsed, texture);
+      updateRenderModeBadge('mesh', parsed.numFaces, texture ? ' · 实拍贴图' : ' · 顶点着色');
+      await syncUnderlayMeshFor3dgs();
+      setOverlay(false);
+      scheduleLiveEval(true);
+      return;
+    } catch (err) {
+      console.warn('Mesh load failed, falling back:', err);
+    }
+  }
+
   if (m.has_splats) {
     setOverlay(true, `正在加载「${methodLabel(m)}」3DGS 高斯场景...`);
     try {
       const splats = await fetchSplats(state.activeSceneId, methodId);
       viewport.setMethodSplats(splats);
-      updateRenderModeBadge(true, splats.numSplats, Boolean(splats.shU8));
+      const shTxt = splats.shU8 ? ' · SH2' : '';
+      updateRenderModeBadge('3dgs', splats.numSplats, state.showMeshUnderlay && state.overview?.underlay_mesh_method_id ? `${shTxt} + 网格托底` : shTxt);
+      await syncUnderlayMeshFor3dgs();
       setOverlay(false);
       scheduleLiveEval(true);
       return;
@@ -1927,7 +2227,8 @@ async function selectMethod(methodId) {
   try {
     const parsed = await fetchPointCloud(state.activeSceneId, methodId);
     viewport.setMethodPointCloud(parsed);
-    updateRenderModeBadge(false, parsed.numPoints);
+    updateRenderModeBadge('points', parsed.numPoints);
+    await syncUnderlayMeshFor3dgs();
     setOverlay(false);
     scheduleLiveEval(true);
   } catch (err) {
@@ -2008,7 +2309,7 @@ async function loadScene(sceneId) {
     } else if (hasGtCloud) {
       const gtParsed = await fetchPointCloud(sceneId, 'gt');
       viewport.setMethodPointCloud(gtParsed);
-      updateRenderModeBadge(false, gtParsed.numPoints);
+      updateRenderModeBadge('points', gtParsed.numPoints);
       setOverlay(false);
     } else {
       setOverlay(true, '当前样本建模输出尚未生成，请稍候点击右上角「刷新」');
@@ -2024,6 +2325,7 @@ async function bootstrap(forceReload = false) {
     if (forceReload) {
       state.pointCloudCache.clear();
       state.splatsCache.clear();
+      state.meshCache.clear();
       await fetch('/api/reload', { method: 'POST' });
     }
     const resp = await fetch('/api/scenes');
@@ -2078,6 +2380,14 @@ function bindUI() {
     e.currentTarget.classList.toggle('active', state.splitView);
     document.getElementById('split-overlay').hidden = !state.splitView;
     viewport.syncUniforms();
+  });
+
+  document.getElementById('btn-toggle-underlay').addEventListener('click', async () => {
+    state.showMeshUnderlay = !state.showMeshUnderlay;
+    await syncUnderlayMeshFor3dgs();
+    if (!state.showMeshUnderlay && viewport.splatLayer) {
+      updateRenderModeBadge('3dgs', viewport.splatLayer.numSplats, viewport.splatLayer.hasSh ? ' · SH2' : '');
+    }
   });
 
   document.getElementById('chk-show-poses').addEventListener('change', (e) => {

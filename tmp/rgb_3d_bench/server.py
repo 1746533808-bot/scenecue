@@ -471,6 +471,11 @@ def _enrich_eval_frames_for_method(
     enriched["per_eval_frame"] = per_eval
     enriched["has_pointcloud"] = (out_dir / method_id / "pointcloud.npz").exists()
     enriched["has_splats"] = (out_dir / method_id / "splats.npz").exists()
+    enriched["has_mesh"] = (out_dir / method_id / "mesh.scms").exists()
+    enriched["has_mesh_texture"] = any(
+        (out_dir / method_id / name).exists()
+        for name in ("texture.jpg", "texture.png", "texture.jpeg")
+    )
     return enriched
 
 
@@ -785,11 +790,18 @@ async def api_overview(scene_id: str = Query("scene_01")):
 
     methods = [_enrich_eval_frames_for_method(scene_id, out_dir, m, eval_frames) for m in methods_raw]
 
+    underlay_mesh_id = None
+    for cand in ("tsdf_textured_mesh", "openmvs_mesh"):
+        if (out_dir / cand / "mesh.scms").exists():
+            underlay_mesh_id = cand
+            break
+
     return {
         "scene_id": scene_id,
         "scene_ready": meta is not None and ((data_dir / "gt_pointcloud.npz").exists() or len(input_frames) > 0),
         "has_gt_pointcloud": (data_dir / "gt_pointcloud.npz").exists(),
         "has_dense_gt_depth": bool((meta or {}).get("has_dense_gt_depth", True)),
+        "underlay_mesh_method_id": underlay_mesh_id,
         "meta": meta,
         "scene_bounds": _compute_scene_bounds(scene_id, data_dir),
         "input_frames": input_frames,
@@ -799,6 +811,44 @@ async def api_overview(scene_id: str = Query("scene_01")):
         "methods": methods,
         "live_eval_module_loaded": evaluator_mgr.using_model_module,
     }
+
+
+@app.get("/api/mesh/{method_id}")
+async def api_mesh(
+    method_id: str,
+    scene_id: str = Query("scene_01"),
+):
+    _validate_id(method_id, "method_id")
+    _validate_id(scene_id, "scene_id")
+    _, out_dir = _resolve_scene_dirs(scene_id)
+    mesh_path = out_dir / method_id / "mesh.scms"
+    if not mesh_path.exists():
+        raise HTTPException(status_code=404, detail=f"Mesh not found: {mesh_path}")
+    return FileResponse(
+        mesh_path,
+        media_type="application/octet-stream",
+        headers={"X-SCMS-Version": "1"},
+    )
+
+
+@app.get("/api/mesh_texture/{method_id}")
+async def api_mesh_texture(
+    method_id: str,
+    scene_id: str = Query("scene_01"),
+):
+    _validate_id(method_id, "method_id")
+    _validate_id(scene_id, "scene_id")
+    _, out_dir = _resolve_scene_dirs(scene_id)
+    method_dir = out_dir / method_id
+    for name, media in (
+        ("texture.jpg", "image/jpeg"),
+        ("texture.png", "image/png"),
+        ("texture.jpeg", "image/jpeg"),
+    ):
+        cand = method_dir / name
+        if cand.exists():
+            return FileResponse(cand, media_type=media)
+    raise HTTPException(status_code=404, detail=f"Mesh texture not found for {scene_id}/{method_id}")
 
 
 @app.get("/api/splats/{method_id}")

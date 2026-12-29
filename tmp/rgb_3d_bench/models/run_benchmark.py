@@ -28,6 +28,7 @@ from models.common import (  # noqa: E402
     load_scene_meta,
 )
 from models.method_arcore_sim import run_arcore_sim_depth  # noqa: E402
+from models.method_brush_cleaned import run_brush_cleaned  # noqa: E402
 from models.method_clean_3dgs import (  # noqa: E402
     run_clean_3dgs_geo,
     run_clean_3dgs_mcmc,
@@ -35,13 +36,21 @@ from models.method_clean_3dgs import (  # noqa: E402
 )
 from models.method_depth_anything import run_depth_anything_v2_aligned  # noqa: E402
 from models.method_difix3d import run_difix3d_distilled, run_difix3d_post  # noqa: E402
+from models.method_difix3d_topdown import run_difix3d_wide_topdown  # noqa: E402
 from models.method_fast_3dgs import run_fast_3dgs  # noqa: E402
 from models.method_gt_rgbd import run_gt_rgbd  # noqa: E402
 from models.method_hybrid_mvs_da2 import run_hybrid_mvs_da2_fusion  # noqa: E402
 from models.method_planesweep_mvs import run_gpu_planesweep_mvs  # noqa: E402
+from models.method_production_engines import run_brush_3dgs, run_openmvs_mesh  # noqa: E402
+from models.method_tsdf_mesh import run_tsdf_textured_mesh  # noqa: E402
 
 
 METHOD_ORDER = [
+    "brush_cleaned",
+    "difix3d_wide_topdown",
+    "tsdf_textured_mesh",
+    "brush_3dgs",
+    "openmvs_mesh",
     "difix3d_distilled",
     "difix3d_post",
     "clean_3dgs_mcmc",
@@ -58,6 +67,16 @@ METHOD_ORDER = [
 
 def _run_single(method_id: str, scene_dir: Path, intr: Any, meta: dict[str, Any], scene_id: str) -> dict[str, Any]:
     is_outdoor = (not bool(meta.get("has_dense_gt_depth", True))) or ("outdoor" in str(meta.get("scene_type", "")).lower())
+    if method_id == "brush_cleaned":
+        return run_brush_cleaned(BENCH_ROOT, scene_dir, intr, scene_id=scene_id, is_outdoor=is_outdoor)
+    if method_id == "difix3d_wide_topdown":
+        return run_difix3d_wide_topdown(BENCH_ROOT, scene_dir, intr, scene_id=scene_id, is_outdoor=is_outdoor)
+    if method_id == "tsdf_textured_mesh":
+        return run_tsdf_textured_mesh(BENCH_ROOT, scene_dir, intr, scene_id=scene_id, is_outdoor=is_outdoor)
+    if method_id == "brush_3dgs":
+        return run_brush_3dgs(BENCH_ROOT, scene_dir, intr, scene_id=scene_id)
+    if method_id == "openmvs_mesh":
+        return run_openmvs_mesh(BENCH_ROOT, scene_dir, intr, scene_id=scene_id)
     if method_id == "difix3d_distilled":
         return run_difix3d_distilled(BENCH_ROOT, scene_dir, intr, scene_id=scene_id, is_outdoor=is_outdoor)
     if method_id == "difix3d_post":
@@ -185,7 +204,34 @@ def main() -> None:
                 splats=res.get("splats"),
                 has_dense_gt_depth=has_dense_gt_depth,
                 post_refine_fn=res.get("post_refine_fn"),
+                custom_render_fn=res.get("custom_render_fn"),
+                extra_meta={
+                    "license": res.get("license"),
+                    "has_mesh": res.get("has_mesh"),
+                    "has_mesh_texture": res.get("has_mesh_texture"),
+                    "num_vertices": res.get("num_vertices"),
+                    "num_faces": res.get("num_faces"),
+                },
             )
+            # Export compact SCMS v1 binary mesh (+ optional texture) during post-modeling save step
+            # (keeps modeling methods strictly zero-leakage from gt_points!)
+            if res.get("mesh_arrays") is not None:
+                from models.mesh_warp import write_mesh_scms
+
+                ma = res["mesh_arrays"]
+                scms_out = BENCH_ROOT / "outputs" / args.scene / res["method_id"] / "mesh.scms"
+                write_mesh_scms(
+                    scms_out,
+                    verts=ma["verts"],
+                    faces=ma["faces"],
+                    vcols=ma.get("vcols"),
+                    normals=ma.get("normals"),
+                    gt_points=gt_points,
+                    has_texture=False,
+                )
+            elif res.get("mesh_renderer") is not None:
+                out_m_dir = BENCH_ROOT / "outputs" / args.scene / res["method_id"]
+                res["mesh_renderer"].export_scms(out_m_dir, gt_points=gt_points)
         finally:
             cleanup_fn = res.get("post_refiner_cleanup")
             if cleanup_fn is not None:

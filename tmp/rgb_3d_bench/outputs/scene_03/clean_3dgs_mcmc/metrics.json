@@ -170,5 +170,6 @@
     }
   ],
   "eval_lpips": 0.3263,
-  "lpips": 0.3263
+  "lpips": 0.3263,
+  "top_down_coverage_pct": 99.91
 }

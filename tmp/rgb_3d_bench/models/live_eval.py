@@ -81,6 +81,7 @@ class LiveEvaluator:
         self._gt_tree: cKDTree | None = None
         self._cache: dict[str, dict[str, Any]] = {}
         self._splats_cache: dict[str, dict[str, Any]] = {}
+        self._mesh_cache: dict[str, Any] = {}
         self._input_frames: list[Any] = []
         self._input_scene_extent: float = 4.0
         self.reload()
@@ -90,6 +91,7 @@ class LiveEvaluator:
         with self._lock:
             self._cache.clear()
             self._splats_cache.clear()
+            self._mesh_cache.clear()
             meta_path = self.scene_dir / "meta.json"
             if meta_path.exists():
                 self._meta, self._intrinsics = load_scene_meta(self.scene_dir)
@@ -180,6 +182,38 @@ class LiveEvaluator:
             "confidence": entry["confidence"],
             "gt_error_m": entry["gt_error_m"],
         }
+
+    def has_mesh(self, method_id: str) -> bool:
+        """Return True if a textured watertight `.scms` or `.obj` mesh exists for method_id."""
+        if method_id == "gt":
+            return False
+        if (self.outputs_dir / method_id / "mesh.scms").exists():
+            return True
+        mesh_dir = self.outputs_dir / method_id / "mesh"
+        if not mesh_dir.exists():
+            return False
+        return (mesh_dir / "scene_textured.obj").exists() or any(mesh_dir.glob("*.obj"))
+
+    def _get_mesh_renderer(self, method_id: str) -> Any:
+        with self._lock:
+            if method_id in self._mesh_cache:
+                return self._mesh_cache[method_id]
+            from .mesh_warp import TexturedMeshWarp
+
+            scms_path = self.outputs_dir / method_id / "mesh.scms"
+            if scms_path.exists():
+                renderer = TexturedMeshWarp.from_scms(scms_path)
+            else:
+                mesh_dir = self.outputs_dir / method_id / "mesh"
+                obj_path = mesh_dir / "scene_textured.obj"
+                if not obj_path.exists():
+                    cands = sorted(mesh_dir.glob("*.obj"))
+                    if not cands:
+                        raise FileNotFoundError(f"No .scms or .obj mesh found for {method_id}")
+                    obj_path = cands[0]
+                renderer = TexturedMeshWarp(obj_path)
+            self._mesh_cache[method_id] = renderer
+            return renderer
 
     def has_splats(self, method_id: str) -> bool:
         """Return True if a true 3DGS `splats.npz` artifact exists for method_id."""
@@ -389,7 +423,15 @@ class LiveEvaluator:
         else:
             intr = intrinsics
 
-        if self.has_splats(method_id):
+        if self.has_mesh(method_id):
+            mesh_renderer = self._get_mesh_renderer(method_id)
+            rgb, _, obs_mask, render_ms = mesh_renderer.render(
+                pose_wc=np.asarray(pose_wc, dtype=np.float64).reshape(4, 4),
+                intr=intr,
+                width=int(width),
+                height=int(height),
+            )
+        elif self.has_splats(method_id):
             import torch
             from .gsplat_warp import render_splats_3dgs
 

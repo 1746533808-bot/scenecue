@@ -170,5 +170,6 @@
   "wall_noise_tv_ratio": 0.771,
   "opacity_low_ratio": 0.1884,
   "eval_lpips": 0.6236,
-  "lpips": 0.6236
+  "lpips": 0.6236,
+  "top_down_coverage_pct": 100.0
 }

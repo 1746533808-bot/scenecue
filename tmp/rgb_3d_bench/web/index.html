@@ -131,6 +131,10 @@
 
             <button id="btn-toggle-split" class="vp-btn">并排对比真实3D</button>
 
+            <button id="btn-toggle-underlay" class="vp-btn" hidden title="在当前 3DGS 模型下方叠加水密 TSDF 实心网格托底（混合 3DGS+网格，消除俯视空洞）">
+              🧱 网格托底
+            </button>
+
             <label class="vp-check" title="在 3D 空间中显示所有输入/验真相机视锥与拍摄轨迹">
               <input id="chk-show-poses" type="checkbox" checked />
               <span>显示位姿与轨迹</span>
@@ -139,7 +143,7 @@
             <button id="btn-reset-view" class="vp-btn">重置视角</button>
 
             <button id="btn-virtual-capture" class="vp-btn vp-btn-capture" title="从当前自由漫游机位调用 3DGS / 模型实时拍摄一帧，供 AI 导演 / LLM 选点评估">
-              📸 当前机位模拟拍摄（供 LLM 选点）
+              📸 模拟拍摄 (LLM选点)
             </button>
           </div>
 

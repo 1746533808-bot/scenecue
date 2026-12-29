@@ -1,22 +1,28 @@
-# Virtual environments & caches
+# Virtual environments, caches, and prebuilt external binaries
 .venv/
+tools_bin/
 __pycache__/
 *.pyc
 *.pyo
 .pytest_cache/
 
-# Raw downloaded datasets & heavy generated frames/pointclouds
+# Raw downloaded datasets, heavy generated frames, and production engine exports
 data/raw/
 data/scene_*/input/
 data/scene_*/eval/
 data/scene_*/gt_pointcloud.npz
+data/scene_*/export_colmap/
+data/scene_*/export_nerfstudio/
 *.zip
 *.tgz
 *.tar.gz
 
-# Heavy binary 3D model artifacts & pretrained weights
+# Heavy binary 3D model artifacts (point clouds, splats, meshes, textures, weights)
 outputs/**/pointcloud.npz
 outputs/**/splats.npz
+outputs/**/mesh.scms
+outputs/**/texture.jpg
+outputs/**/work_*/
 outputs/gt_rgbd/
 outputs/arcore_sim_depth/
 outputs/depth_anything_v2_aligned/
@@ -24,9 +30,16 @@ outputs/gpu_planesweep_mvs/
 outputs/hybrid_mvs_da2_fusion/
 outputs/summary.json
 models/.cache/
+*.ply
+*.scms
+*.obj
+*.mtl
+*.mvs
+*.dmap
 *.safetensors
 *.pth
 *.pt
 *.bin
 *.ckpt
 *.onnx
+*.log

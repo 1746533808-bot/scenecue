@@ -178,5 +178,6 @@
       "error_image": "outputs/scene_03/difix3d_post/eval_renders/eval_07_error.png",
       "difix_ref_frame_id": "input_50"
     }
-  ]
+  ],
+  "top_down_coverage_pct": 99.95
 }

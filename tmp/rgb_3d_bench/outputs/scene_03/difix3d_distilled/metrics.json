@@ -170,5 +170,6 @@
       "mask_image": "outputs/scene_03/difix3d_distilled/eval_renders/eval_07_mask.png",
       "error_image": "outputs/scene_03/difix3d_distilled/eval_renders/eval_07_error.png"
     }
-  ]
+  ],
+  "top_down_coverage_pct": 99.95
 }

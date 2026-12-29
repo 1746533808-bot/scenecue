@@ -791,6 +791,8 @@ def evaluate_and_save_method(
     splats: dict[str, np.ndarray] | None = None,
     has_dense_gt_depth: bool = True,
     post_refine_fn: Any | None = None,
+    custom_render_fn: Any | None = None,
+    extra_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute all 3D + 2D novel-view metrics, save pointcloud.npz (+ splats.npz if 3DGS), eval_renders/, and metrics.json."""
     sid = scene_id if scene_id is not None else scene_dir.name
@@ -908,7 +910,9 @@ def evaluate_and_save_method(
         gt_depth = read_depth_meters(ef.gt_depth_abs_path) if has_ef_depth else None
         h, w = gt_rgb.shape[:2]
 
-        if has_splats and render_splats_fn is not None and splat_gpu_tensors is not None:
+        if custom_render_fn is not None:
+            pred_rgb, pred_depth, obs_mask, render_ms = custom_render_fn(ef.pose_wc, intr, w, h)
+        elif has_splats and render_splats_fn is not None and splat_gpu_tensors is not None:
             m_t, s_t, q_t, c_t, o_t, sh_t, sh_deg, dev = splat_gpu_tensors
             pred_rgb, pred_depth, alpha_map, render_ms = render_splats_fn(
                 means=m_t,
@@ -1081,6 +1085,11 @@ def evaluate_and_save_method(
         "eval_frames_count": len(per_eval),
         "per_eval_frame": per_eval,
     }
+
+    if extra_meta:
+        for ek, ev in extra_meta.items():
+            if ev is not None:
+                metrics[ek] = ev
 
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, ensure_ascii=False), encoding="utf-8")
     return metrics
