@@ -156,6 +156,13 @@
                 <button id="btn-vf-close" class="btn btn-ghost btn-xs" aria-label="关闭">✕</button>
               </div>
             </div>
+            <div class="vf-difix-bar">
+              <label class="vf-difix-toggle" title="使用 NVIDIA Difix3D+ 单步扩散精修当前 3DGS 渲染（仅用最近输入帧作参考，零验真泄漏）">
+                <input id="chk-vf-difix" type="checkbox" />
+                <span>✨ Difix3D+ 扩散精修</span>
+              </label>
+              <span id="vf-difix-notice" class="vf-difix-notice" hidden>生成式外观精修 · 仅作视觉参考</span>
+            </div>
             <div class="vf-stage">
               <img id="vf-img" alt="当前 3D 视角模拟拍摄画面" />
               <span id="vf-renderer-tag" class="vf-tag">3DGS</span>
@@ -338,6 +345,7 @@
                 <th class="num">深度 AbsRel ↓</th>
                 <th class="num">新视角 PSNR ↑</th>
                 <th class="num">SSIM ↑</th>
+                <th class="num">LPIPS ↓</th>
                 <th class="num">漂浮率 ↓</th>
                 <th class="num">墙面噪点比</th>
                 <th class="num">覆盖率 ↑</th>

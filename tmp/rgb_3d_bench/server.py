@@ -491,6 +491,11 @@ def _pack_splats_binary(splat_path: Path, max_splats: int = 0) -> tuple[bytes, i
         if "gt_error_m" in raw
         else np.zeros((n,), dtype=np.float32)
     )
+    sh_rest = (
+        np.ascontiguousarray(raw["sh_rest"], dtype=np.float32)
+        if "sh_rest" in raw and raw["sh_rest"].ndim == 3 and raw["sh_rest"].shape[0] == n and raw["sh_rest"].shape[1] >= 3
+        else None
+    )
 
     # Filter out NaN/Inf or nearly-invisible splats for clean WebGL rendering
     valid = (
@@ -507,6 +512,8 @@ def _pack_splats_binary(splat_path: Path, max_splats: int = 0) -> tuple[bytes, i
         colors = colors[valid]
         opacities = opacities[valid]
         gt_err = gt_err[valid]
+        if sh_rest is not None:
+            sh_rest = sh_rest[valid]
         n = len(means)
 
     if max_splats > 0 and n > max_splats:
@@ -519,6 +526,8 @@ def _pack_splats_binary(splat_path: Path, max_splats: int = 0) -> tuple[bytes, i
         colors = colors[keep]
         opacities = opacities[keep]
         gt_err = gt_err[keep]
+        if sh_rest is not None:
+            sh_rest = sh_rest[keep]
         n = len(means)
 
     # Normalize quaternions & clamp scales safely
@@ -536,6 +545,20 @@ def _pack_splats_binary(splat_path: Path, max_splats: int = 0) -> tuple[bytes, i
         bmax = np.zeros(3, dtype=np.float32)
 
     flags = 1 | 2  # has_gt_error | quat_wxyz
+    sh_tail = b""
+    if sh_rest is not None and n > 0:
+        sh_clean = np.nan_to_num(sh_rest, nan=0.0, posinf=0.0, neginf=0.0)
+        # Pad or slice cleanly to 8 bands (SH degree 2)
+        sh8 = np.zeros((n, 8, 3), dtype=np.float32)
+        k_use = min(8, sh_clean.shape[1])
+        sh8[:, :k_use, :] = sh_clean[:, :k_use, :3]
+        sh_scale = float(np.percentile(np.abs(sh8), 99.8))
+        if sh_scale > 1e-5:
+            flags |= 4 | (8 if k_use >= 8 else 0)
+            sh_q = np.clip(np.round((sh8 / sh_scale) * 127.0), -127, 127).astype(np.int16) + 128
+            sh_u8 = np.ascontiguousarray(sh_q.astype(np.uint8))
+            sh_tail = struct.pack("<f", sh_scale) + sh_u8.tobytes()
+
     header = struct.pack(
         "<4sIII6f",
         b"SCGS",
@@ -557,6 +580,7 @@ def _pack_splats_binary(splat_path: Path, max_splats: int = 0) -> tuple[bytes, i
             np.ascontiguousarray(quats, dtype=np.float32).tobytes(),
             rgba.tobytes(),
             np.ascontiguousarray(gt_err, dtype=np.float32).tobytes(),
+            sh_tail,
         )
     )
     return payload, n
@@ -629,6 +653,7 @@ class RenderVirtualRequest(BaseModel):
     height: int = Field(360, ge=64, le=960)
     point_radius: int = Field(2, ge=1, le=8)
     min_confidence: float = Field(0.0, ge=0.0, le=1.0)
+    enhance_difix: bool = False
     return_raw_jpeg: bool = False
 
 
@@ -913,14 +938,18 @@ async def api_render_virtual(req: RenderVirtualRequest):
     ev = evaluator_mgr.get(req.scene_id)
     if hasattr(ev, "render_virtual_view"):
         try:
-            res = ev.render_virtual_view(
-                method_id=req.method_id,
-                pose_wc=pose_wc,
-                width=req.width,
-                height=req.height,
-                min_confidence=req.min_confidence,
-                point_radius=req.point_radius,
-            )
+            kwargs: dict[str, Any] = {
+                "method_id": req.method_id,
+                "pose_wc": pose_wc,
+                "width": req.width,
+                "height": req.height,
+                "min_confidence": req.min_confidence,
+                "point_radius": req.point_radius,
+            }
+            sig = inspect.signature(ev.render_virtual_view)
+            if "enhance_difix" in sig.parameters:
+                kwargs["enhance_difix"] = req.enhance_difix
+            res = ev.render_virtual_view(**kwargs)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
         except Exception as exc:
@@ -940,6 +969,9 @@ async def api_render_virtual(req: RenderVirtualRequest):
                 "observed_coverage": res.get("observed_coverage", 0.0),
                 "unknown_ratio": res.get("unknown_ratio", 1.0),
                 "render_time_ms": res.get("render_time_ms", 0.0),
+                "enhance_difix_applied": bool(res.get("enhance_difix_applied", False)),
+                "difix_ref_frame_id": res.get("difix_ref_frame_id"),
+                "difix_time_ms": res.get("difix_time_ms"),
                 "image_data_url": "data:image/jpeg;base64," + base64.b64encode(rgb_bytes).decode("ascii"),
                 "mask_data_url": (
                     "data:image/png;base64," + base64.b64encode(mask_bytes).decode("ascii")

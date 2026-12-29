@@ -156,5 +156,9 @@
       "mask_image": "outputs/scene_03/fast_3dgs/eval_renders/eval_07_mask.png",
       "error_image": "outputs/scene_03/fast_3dgs/eval_renders/eval_07_error.png"
     }
-  ]
+  ],
+  "floater_ratio": 0.1265,
+  "single_view_ratio": 0.0261,
+  "wall_noise_tv_ratio": 0.814,
+  "opacity_low_ratio": 0.2352
 }

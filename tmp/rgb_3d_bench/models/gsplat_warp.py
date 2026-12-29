@@ -156,6 +156,7 @@ def _rasterize_forward_kernel(
     out_total_M0: wp.array(dtype=wp.float32),
     out_total_M1: wp.array(dtype=wp.float32),
     out_last_idx: wp.array(dtype=wp.int32),
+    out_max_w: wp.array(dtype=wp.float32),
 ):
     pix = wp.tid()
     px = pix % width
@@ -197,6 +198,7 @@ def _rasterize_forward_kernel(
         z = depths[g]
         u = wp.log(1.0 + wp.max(z, 0.0))
 
+        wp.atomic_max(out_max_w, g, w)
         acc = acc + colors[g] * w
         acc_d = acc_d + z * w
         dist_acc = dist_acc + 2.0 * w * (u * M0 - M1)
@@ -367,6 +369,7 @@ class _WarpRasterizeFn(torch.autograd.Function):
         height: int,
         bg_color: tuple[float, float, float],
         abs_grad_holder: list[torch.Tensor] | None,
+        max_w_holder: list[torch.Tensor] | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         _ensure_warp_init()
         device = xy.device
@@ -458,6 +461,7 @@ class _WarpRasterizeFn(torch.autograd.Function):
         total_M0 = torch.empty((num_pix,), device=device, dtype=torch.float32)
         total_M1 = torch.empty((num_pix,), device=device, dtype=torch.float32)
         last_idx = torch.empty((num_pix,), device=device, dtype=torch.int32)
+        max_w = torch.zeros((M,), device=device, dtype=torch.float32)
 
         wp.launch(
             _rasterize_forward_kernel,
@@ -485,9 +489,13 @@ class _WarpRasterizeFn(torch.autograd.Function):
                 wp.from_torch(total_M0),
                 wp.from_torch(total_M1),
                 wp.from_torch(last_idx),
+                wp.from_torch(max_w),
             ],
             device=wp_dev,
         )
+
+        if max_w_holder is not None:
+            max_w_holder.append(max_w)
 
         ctx.empty = False
         ctx.width = width
@@ -516,7 +524,7 @@ class _WarpRasterizeFn(torch.autograd.Function):
         grad_out_dist: torch.Tensor | None,
     ):
         if getattr(ctx, "empty", True):
-            return None, None, None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None, None, None
 
         (
             tile_starts, sorted_gids, xy_c, conic_c, colors_c, opac_c, depths_c,
@@ -595,7 +603,7 @@ class _WarpRasterizeFn(torch.autograd.Function):
         if ctx.abs_grad_holder is not None:
             ctx.abs_grad_holder.append(grad_xy_abs)
 
-        return grad_xy, grad_conic, grad_colors, grad_opacities, grad_depths, None, None, None, None, None
+        return grad_xy, grad_conic, grad_colors, grad_opacities, grad_depths, None, None, None, None, None, None
 
 
 def quat_wxyz_to_rotmat(quats: torch.Tensor) -> torch.Tensor:
@@ -643,6 +651,8 @@ def project_and_rasterize_3dgs(
     sh_degree: int = 0,
     cam_center_w: torch.Tensor | None = None,
     record_abs_grad: bool = False,
+    use_mip_filter: bool = True,
+    record_max_w: bool = False,
 ) -> dict[str, Any]:
     """Differentiable EWA 3D->2D projection + Warp tile rasterization.
 
@@ -679,6 +689,7 @@ def project_and_rasterize_3dgs(
             "xy": torch.zeros((0, 2), device=means.device, dtype=torch.float32),
             "radii": torch.zeros((0,), device=means.device, dtype=torch.float32),
             "abs_grad_holder": [],
+            "max_w_holder": [],
         }
 
     pc = pts_c[vis_idx]
@@ -709,13 +720,21 @@ def project_and_rasterize_3dgs(
     T_mat = torch.matmul(W_cam, M_g)
     cov2d = torch.matmul(T_mat, T_mat.transpose(-1, -2))
 
-    # Mip-Splatting / EWA 0.3 px^2 low-pass filter
-    a = cov2d[:, 0, 0] + 0.3
+    # Mip-Splatting [CVPR 2024]: 0.3 px^2 low-pass filter + 2D opacity attenuation factor
+    a_raw = cov2d[:, 0, 0]
     b = cov2d[:, 0, 1]
-    c = cov2d[:, 1, 1] + 0.3
+    c_raw = cov2d[:, 1, 1]
+    a = a_raw + 0.3
+    c = c_raw + 0.3
     det = (a * c - b * b).clamp(min=1e-6)
     inv_det = 1.0 / det
     conic = torch.stack([c * inv_det, -b * inv_det, a * inv_det], dim=-1)
+
+    vis_opac = opacities[vis_idx]
+    if use_mip_filter:
+        det_raw = (a_raw * c_raw - b * b).clamp(min=0.0)
+        mip_comp = torch.sqrt((det_raw / det).clamp(min=1e-4, max=1.0))
+        vis_opac = vis_opac * mip_comp
 
     with torch.no_grad():
         mid = 0.5 * (a + c)
@@ -735,17 +754,19 @@ def project_and_rasterize_3dgs(
         vis_colors = eval_sh_colors(vis_colors, sh_rest[vis_idx], dirs, active_degree=sh_degree)
 
     abs_holder: list[torch.Tensor] | None = [] if record_abs_grad else None
+    max_w_holder: list[torch.Tensor] | None = [] if record_max_w else None
     rgb, alpha, exp_depth, dist = _WarpRasterizeFn.apply(
         xy,
         conic,
         vis_colors,
-        opacities[vis_idx],
+        vis_opac,
         z,
         radii,
         int(width),
         int(height),
         bg_color,
         abs_holder,
+        max_w_holder,
     )
     norm_depth = torch.where(alpha > 1e-4, exp_depth / alpha.clamp(min=1e-4), torch.zeros_like(exp_depth))
 
@@ -759,6 +780,7 @@ def project_and_rasterize_3dgs(
         "xy": xy,
         "radii": radii,
         "abs_grad_holder": abs_holder if abs_holder is not None else [],
+        "max_w_holder": max_w_holder if max_w_holder is not None else [],
     }
 
 

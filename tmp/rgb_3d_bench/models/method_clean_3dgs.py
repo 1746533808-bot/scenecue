@@ -184,7 +184,7 @@ def _init_pure_rgb_with_depth_priors(
         conf_cat,
         voxel_size=init_voxel,
         max_points=target_init_points,
-        min_voxel_points=1,
+        min_voxel_points=2 if n_frames >= 24 else 1,
     )
 
     # Pre-filter initial points using multi-view visibility (keep points visible in >=2 cams)
@@ -243,30 +243,59 @@ def _count_multiview_visibility_np(
 
 
 @torch.no_grad()
-def _compute_multiview_visibility_gpu(
+def _compute_contributing_views_gpu(
     means: torch.Tensor,
+    scales: torch.Tensor,
+    quats: torch.Tensor,
+    colors: torch.Tensor,
+    opacities: torch.Tensor,
     R_cw_list: list[torch.Tensor],
     t_cw_list: list[torch.Tensor],
     cam_centers_gpu: torch.Tensor,
     intr: CameraIntrinsics,
+    weight_thresh: float = 0.02,
     min_cam_dist: float = 0.22,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute (visible_view_count, min_dist_to_any_camera) on GPU in ~2ms."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sweep all training views at half-res (~0.25s!) to count TRUE rendered weight contributions (`max_w > weight_thresh`).
+
+    Kills hidden / occluded / corner-wisp floaters that pass naive frustum tests!
+    """
     n = means.shape[0]
-    counts = torch.zeros((n,), device=means.device, dtype=torch.int32)
+    hw, hh = max(160, intr.width // 2), max(120, intr.height // 2)
+    intr_h = intr.scaled(hw, hh)
+    contrib_views = torch.zeros((n,), device=means.device, dtype=torch.int32)
+    max_w_global = torch.zeros((n,), device=means.device, dtype=torch.float32)
     min_dist = torch.full((n,), 1e6, device=means.device, dtype=torch.float32)
 
     for i in range(len(R_cw_list)):
-        pc = means @ R_cw_list[i].T + t_cw_list[i]
-        z = pc[:, 2]
         dist_i = torch.linalg.norm(means - cam_centers_gpu[i].unsqueeze(0), dim=-1)
         min_dist = torch.minimum(min_dist, dist_i)
-        u = intr.fx * pc[:, 0] / z.clamp(min=1e-4) + intr.cx
-        v = intr.fy * pc[:, 1] / z.clamp(min=1e-4) + intr.cy
-        vis = (z > min_cam_dist) & (u >= 0.0) & (u < float(intr.width)) & (v >= 0.0) & (v < float(intr.height))
-        counts += vis.to(torch.int32)
+        out = project_and_rasterize_3dgs(
+            means=means,
+            scales=scales,
+            quats_wxyz=quats,
+            colors_rgb01=colors,
+            opacities=opacities,
+            R_cw=R_cw_list[i],
+            t_cw=t_cw_list[i],
+            fx=intr_h.fx,
+            fy=intr_h.fy,
+            cx=intr_h.cx,
+            cy=intr_h.cy,
+            width=hw,
+            height=hh,
+            z_near=min_cam_dist,
+            record_max_w=True,
+        )
+        if out["max_w_holder"] and out["vis_idx"].numel() > 0:
+            mw = out["max_w_holder"][0]
+            v_idx = out["vis_idx"]
+            hit = mw >= weight_thresh
+            if bool(hit.any().item()):
+                contrib_views[v_idx[hit]] += 1
+            max_w_global[v_idx] = torch.maximum(max_w_global[v_idx], mw)
 
-    return counts, min_dist
+    return contrib_views, max_w_global, min_dist
 
 
 def _edge_aware_smoothness_loss(
@@ -388,7 +417,8 @@ def _run_clean_3dgs_core(
     quats_init[:, 0] = 1.0
     quats = torch.nn.Parameter(quats_init)
     colors = torch.nn.Parameter(torch.from_numpy(cols_np).to(device=device, dtype=torch.float32))
-    opacity_logits = torch.nn.Parameter(torch.full((N0,), -0.20, device=device, dtype=torch.float32))
+    # Start at lower initial opacity (~0.18, logit -1.5) so noisy DA-V2 edge points cannot lock in as floaters!
+    opacity_logits = torch.nn.Parameter(torch.full((N0,), -1.50, device=device, dtype=torch.float32))
     sh_rest = (
         torch.nn.Parameter(torch.zeros((N0, 8, 3), device=device, dtype=torch.float32))
         if use_sh2
@@ -459,12 +489,9 @@ def _run_clean_3dgs_core(
         dp_img = dp_half_gpu[fidx] if is_coarse else dp_full_gpu[fidx]
         dm_img = dm_half_gpu[fidx] if is_coarse else dm_full_gpu[fidx]
 
-        # Random training background color prevents black-background floater collusion!
-        bg_rand = (
-            float(rng.uniform(0.05, 0.95)),
-            float(rng.uniform(0.05, 0.95)),
-            float(rng.uniform(0.05, 0.95)),
-        )
+        # Random NEUTRAL GRAYSCALE background prevents black-bg floater collusion with ZERO neon tinting!
+        bg_g = float(rng.uniform(0.15, 0.85))
+        bg_rand = (bg_g, bg_g, bg_g)
 
         # Progressive SH degree ramp (0 -> 1 -> 2)
         if use_sh2:
@@ -521,8 +548,8 @@ def _run_clean_3dgs_core(
         loss = 0.80 * l1 + 0.20 * dssim + loss_exp_reg
 
         # 2. Exact 2DGS Depth Distortion Loss (crushes mid-air floaters!)
-        if step >= 150:
-            dist_w = 0.015 if is_outdoor else 0.025
+        if step >= 200:
+            dist_w = 0.018 if is_outdoor else 0.038
             loss = loss + dist_w * out["distortion"].mean()
 
         # 3. 2D Surfel Flatness + Scale/Anisotropy Regularization (lies flush on walls!)
@@ -550,16 +577,15 @@ def _run_clean_3dgs_core(
                 pred_rgb_raw, gt_img, pred_depth=out["depth"], pred_alpha=out["alpha"]
             )
 
-        # 6. Mild SH2 L2 regularization (keeps flat walls clean & prevents view overfitting)
+        # 6. Tight SH2 L2 regularization (keeps flat walls spotless & prevents off-trajectory SH blowup)
         if sh_rest is not None and active_sh >= 1:
-            loss = loss + 0.0015 * (sh_rest ** 2).mean()
+            loss = loss + 0.008 * (sh_rest ** 2).mean()
 
-        # 7. 3DGS-MCMC Opacity & Scale Sparsity Regularization (drives floaters dead for relocation!)
+        # 7. Opacity & Scale Sparsity Regularization (drives wispy mid-air floaters cleanly to 0!)
         if use_mcmc:
-            loss = loss + 0.0045 * opac_lin.mean() + 0.008 * scales_lin.mean()
+            loss = loss + 0.0065 * opac_lin.mean() + 0.006 * scales_lin.mean()
         else:
-            # Mild opacity sparsity pushes stray wisps to die
-            loss = loss + 0.0008 * opac_lin.mean()
+            loss = loss + 0.0022 * opac_lin.mean()
 
         loss.backward()
 
@@ -576,6 +602,8 @@ def _run_clean_3dgs_core(
         with torch.no_grad():
             colors.clamp_(0.0, 1.0)
             log_scales.clamp_(log_min_s, log_max_s)
+            if sh_rest is not None:
+                sh_rest.clamp_(-0.25, 0.25)
 
             # 3DGS-MCMC SGLD Anisotropic Exploration Noise (decays to 0 in final 25% polish!)
             if use_mcmc and step < int(total_iters * 0.78):
@@ -590,13 +618,14 @@ def _run_clean_3dgs_core(
                 cur_opac = torch.sigmoid(opacity_logits)
                 cur_scales = torch.exp(log_scales)
                 max_s_cur = cur_scales.max(dim=-1).values
-                vis_cnt, min_c_d = _compute_multiview_visibility_gpu(
-                    means, R_cw_gpu, t_cw_gpu, cam_centers_gpu, intr, min_cam_dist=min_cam_dist
+                contrib_v, max_w_g, min_c_d = _compute_contributing_views_gpu(
+                    means, cur_scales, quats, colors.clamp(0.0, 1.0), cur_opac,
+                    R_cw_gpu, t_cw_gpu, cam_centers_gpu, intr, weight_thresh=0.02, min_cam_dist=min_cam_dist,
                 )
-                # Dead = low opacity OR single-view floater OR near-camera floater OR oversized blob
+                # Dead = low opacity OR <2 true contributing views OR near-camera floater OR oversized blob
                 dead_mask = (
-                    (cur_opac < 0.025)
-                    | (vis_cnt < 2)
+                    (cur_opac < 0.03)
+                    | (contrib_v < 2)
                     | (min_c_d < min_cam_dist)
                     | (max_s_cur > max_scale_m * 0.85)
                 )
@@ -647,14 +676,15 @@ def _run_clean_3dgs_core(
                 cur_scales = torch.exp(log_scales)
                 cur_opac = torch.sigmoid(opacity_logits)
                 max_s_cur = cur_scales.max(dim=-1).values
-                vis_cnt, min_c_d = _compute_multiview_visibility_gpu(
-                    means, R_cw_gpu, t_cw_gpu, cam_centers_gpu, intr, min_cam_dist=min_cam_dist
+                contrib_v, max_w_g, min_c_d = _compute_contributing_views_gpu(
+                    means, cur_scales, quats, colors.clamp(0.0, 1.0), cur_opac,
+                    R_cw_gpu, t_cw_gpu, cam_centers_gpu, intr, weight_thresh=0.015, min_cam_dist=min_cam_dist,
                 )
 
-                # Multi-view visibility + near-camera + low-opacity + oversized floater pruning!
+                # True contributing-weight multi-view visibility + near-camera + low-opacity + oversized floater pruning!
                 keep_mask = (
-                    (cur_opac >= 0.025)
-                    & (vis_cnt >= 2)
+                    (cur_opac >= 0.03)
+                    & ((contrib_v >= 2) | (is_outdoor & (max_w_g >= 0.15)))
                     & (min_c_d >= min_cam_dist)
                     & (max_s_cur <= max_scale_m * 0.85)
                 )
@@ -751,28 +781,30 @@ def _run_clean_3dgs_core(
     if device.type == "cuda":
         torch.cuda.synchronize()
 
-    # Final Anti-Floater Cleanup: multi-view visibility + near-camera + wispy opacity + needle pruning
+    # Final Anti-Floater Cleanup: TRUE multi-view weight contribution + wispy opacity + needle + k-NN outlier pruning!
     with torch.no_grad():
         opac_final = torch.sigmoid(opacity_logits)
         scales_final = torch.exp(log_scales.clamp(log_min_s, log_max_s))
         quats_final = quats / quats.norm(dim=-1, keepdim=True).clamp(min=1e-8)
         cols_final = colors.clamp(0.0, 1.0)
 
-        vis_cnt, min_c_d = _compute_multiview_visibility_gpu(
-            means, R_cw_gpu, t_cw_gpu, cam_centers_gpu, intr, min_cam_dist=min_cam_dist
+        contrib_v, max_w_g, min_c_d = _compute_contributing_views_gpu(
+            means, scales_final, quats_final, cols_final, opac_final,
+            R_cw_gpu, t_cw_gpu, cam_centers_gpu, intr, weight_thresh=0.025, min_cam_dist=min_cam_dist,
         )
         s_sorted, _ = torch.sort(scales_final, dim=-1)
         aniso_ratio = s_sorted[:, 2] / s_sorted[:, 1].clamp(min=1e-5)
 
+        # Strict wispy-floater & hidden-cloud elimination (opac >= 0.10 & >=2 true contributing views!)
         keep = (
-            (opac_final >= 0.045)
-            & (vis_cnt >= 2)
+            (opac_final >= 0.10)
+            & ((contrib_v >= 2) | (is_outdoor & (contrib_v >= 1) & (max_w_g >= 0.25)))
             & (min_c_d >= min_cam_dist)
-            & (s_sorted[:, 2] <= max_scale_m * 0.85)
-            & (aniso_ratio <= 14.0)
+            & (s_sorted[:, 2] <= max_scale_m * 0.80)
+            & (aniso_ratio <= 12.0)
         )
-        if int(keep.sum().item()) < 3000:
-            keep = opac_final >= 0.03
+        if int(keep.sum().item()) < 5000:
+            keep = (opac_final >= 0.05) & (contrib_v >= 1)
 
         m_out = means[keep]
         s_out = scales_final[keep]
@@ -797,6 +829,22 @@ def _run_clean_3dgs_core(
         colors_u8 = np.clip(np.round(c_out.cpu().numpy() * 255.0), 0, 255).astype(np.uint8)
         opac_res = o_out.cpu().numpy().astype(np.float32)
         sh_res = sh_out.cpu().numpy().astype(np.float32) if sh_out is not None else None
+
+        # Fast 3D statistical outlier filter removes detached mid-air specks without touching surfaces
+        if len(means_res) > 5000 and not is_outdoor:
+            tree_sor = cKDTree(means_res)
+            d_sor, _ = tree_sor.query(means_res, k=13, workers=-1)
+            mean_d = d_sor[:, 1:].mean(axis=1)
+            thr_sor = float(np.mean(mean_d) + 2.4 * np.std(mean_d))
+            keep_sor = mean_d <= max(thr_sor, 0.08)
+            if int(keep_sor.sum()) > 5000:
+                means_res = means_res[keep_sor]
+                scales_res = scales_res[keep_sor]
+                quats_res = quats_res[keep_sor]
+                colors_u8 = colors_u8[keep_sor]
+                opac_res = opac_res[keep_sor]
+                if sh_res is not None:
+                    sh_res = sh_res[keep_sor]
 
     build_time_sec = time.perf_counter() - t0
     peak_vram_mb = (

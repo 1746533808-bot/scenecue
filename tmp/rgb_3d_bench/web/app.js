@@ -22,9 +22,11 @@ import { OrbitControls } from '/vendor/OrbitControls.js';
 // ---------------------------------------------------------------------------
 
 const METHOD_SHORT_LABELS = {
+  difix3d_distilled: '✨ 工业级 · Difix3D+蒸馏3DGS',
+  difix3d_post: '✨ 工业级 · Difix3D+精修',
+  clean_3dgs_mcmc: '✨ 抗漂浮 · MCMC 3DGS',
   clean_3dgs_sh2_exposure: '✨ 洁净墙面 · 曝光+SH2 3DGS',
   clean_3dgs_geo: '✨ 抗漂浮 · 几何正则 3DGS',
-  clean_3dgs_mcmc: '✨ 抗漂浮 · MCMC 3DGS',
   clean_2dgs: '✨ 洁净表面 · 2DGS 面元',
   fast_3dgs: '基线 · 原始3DGS',
   hybrid_mvs_da2_fusion: '点云 · 多视图MVS融合',
@@ -35,9 +37,11 @@ const METHOD_SHORT_LABELS = {
 };
 
 const METHOD_ORDER = [
+  'difix3d_distilled',
+  'difix3d_post',
+  'clean_3dgs_mcmc',
   'clean_3dgs_sh2_exposure',
   'clean_3dgs_geo',
-  'clean_3dgs_mcmc',
   'clean_2dgs',
   'fast_3dgs',
   'hybrid_mvs_da2_fusion',
@@ -80,6 +84,7 @@ const state = {
   // Viewfinder capture state
   vfData: null,
   vfShowMask: false,
+  vfEnhanceDifix: false,
 };
 
 // ---------------------------------------------------------------------------
@@ -135,8 +140,14 @@ const SPLAT_VS = /* glsl */ `
   uniform sampler2D uTexScale;
   uniform sampler2D uTexQuat;
   uniform sampler2D uTexColor;
+  uniform sampler2D uTexSh;
   uniform float uTexW;
   uniform float uTexH;
+  uniform float uShTexW;
+  uniform float uShTexH;
+  uniform float uShScale;
+  uniform int uHasSh;
+  uniform vec3 uCamWorldPos;
   uniform vec2 uViewport;
   uniform float uHeatmapMaxM;
   uniform int uColorMode;
@@ -146,6 +157,45 @@ const SPLAT_VS = /* glsl */ `
   varying vec2 vQuadPos;
 
   ${TURBO_GLSL}
+
+  vec4 fetchShTexel(float linearIdx) {
+    float r = floor((linearIdx + 0.25) / uShTexW);
+    float c = linearIdx - r * uShTexW;
+    vec4 raw = texture2D(uTexSh, vec2((c + 0.5) / uShTexW, (r + 0.5) / uShTexH));
+    return (raw * 255.0 - 128.0) * (uShScale / 127.0);
+  }
+
+  vec3 evalSh2(vec3 dc, vec3 center, float splatIdx) {
+    vec3 dir = normalize(center - uCamWorldPos);
+    float x = dir.x, y = dir.y, z = dir.z;
+    float base = splatIdx * 6.0;
+    vec4 t0 = fetchShTexel(base + 0.0);
+    vec4 t1 = fetchShTexel(base + 1.0);
+    vec4 t2 = fetchShTexel(base + 2.0);
+    vec4 t3 = fetchShTexel(base + 3.0);
+    vec4 t4 = fetchShTexel(base + 4.0);
+    vec4 t5 = fetchShTexel(base + 5.0);
+
+    vec3 b0 = t0.rgb;
+    vec3 b1 = vec3(t0.a, t1.rg);
+    vec3 b2 = vec3(t1.ba, t2.r);
+    vec3 b3 = t2.gba;
+    vec3 b4 = t3.rgb;
+    vec3 b5 = vec3(t3.a, t4.rg);
+    vec3 b6 = vec3(t4.ba, t5.r);
+    vec3 b7 = t5.gba;
+
+    vec3 res = dc + 0.48860251 * (-y * b0 + z * b1 - x * b2);
+    float xx = x * x, yy = y * y, zz = z * z;
+    res += (
+      1.09254843 * (x * y) * b3
+      - 1.09254843 * (y * z) * b4
+      + 0.31539157 * (2.0 * zz - xx - yy) * b5
+      - 1.09254843 * (x * z) * b6
+      + 0.54627422 * (xx - yy) * b7
+    );
+    return clamp(res, 0.0, 1.0);
+  }
 
   mat3 quatToMat3(vec4 q) {
     // q = (w, x, y, z)
@@ -221,12 +271,19 @@ const SPLAT_VS = /* glsl */ `
     vec3 jt0 = vec3(dot(j0, T[0]), dot(j0, T[1]), dot(j0, T[2]));
     vec3 jt1 = vec3(dot(j1, T[0]), dot(j1, T[1]), dot(j1, T[2]));
 
-    float cov00 = dot(jt0, jt0) + 0.3;
+    float raw00 = dot(jt0, jt0);
     float cov01 = dot(jt0, jt1);
-    float cov11 = dot(jt1, jt1) + 0.3;
+    float raw11 = dot(jt1, jt1);
+
+    float cov00 = raw00 + 0.3;
+    float cov11 = raw11 + 0.3;
+
+    float detRaw = max(1e-6, raw00 * raw11 - cov01 * cov01);
+    float det = max(0.05, cov00 * cov11 - cov01 * cov01);
+    // Mip-Splatting 2D opacity compensation prevents distant sub-pixel splats from darkening/speckling
+    float mipComp = sqrt(clamp(detRaw / det, 0.04, 1.0));
 
     float mid = 0.5 * (cov00 + cov11);
-    float det = max(0.05, cov00 * cov11 - cov01 * cov01);
     float disc = sqrt(max(0.0, mid * mid - det));
     float l1 = mid + disc;
     float l2 = max(0.05, mid - disc);
@@ -248,8 +305,14 @@ const SPLAT_VS = /* glsl */ `
 
     gl_Position = vec4(ndcCenter.xy + ndcOff, ndcCenter.z, 1.0);
     vQuadPos = quad * 3.0;
-    vAlpha = effAlpha;
-    vColor = (uColorMode == 1) ? turboColormap(gtErr / max(uHeatmapMaxM, 0.005)) : colAlpha.rgb;
+    vAlpha = effAlpha * mipComp;
+    if (uColorMode == 1) {
+      vColor = turboColormap(gtErr / max(uHeatmapMaxM, 0.005));
+    } else if (uHasSh == 1) {
+      vColor = evalSh2(colAlpha.rgb, center, aSplatIndex);
+    } else {
+      vColor = colAlpha.rgb;
+    }
   }
 `;
 
@@ -262,8 +325,9 @@ const SPLAT_FS = /* glsl */ `
     float r2 = dot(vQuadPos, vQuadPos);
     if (r2 > 9.0) discard;
     float alpha = min(0.99, vAlpha * exp(-0.5 * r2));
-    if (alpha < 0.004) discard;
-    gl_FragColor = vec4(vColor, alpha);
+    if (alpha < 1.0 / 255.0) discard;
+    // Premultiplied alpha output (paired with ONE, ONE_MINUS_SRC_ALPHA) eliminates dark fringes
+    gl_FragColor = vec4(vColor * alpha, alpha);
   }
 `;
 
@@ -330,6 +394,23 @@ class GaussianSplatLayer {
     this.texColor.colorSpace = THREE.NoColorSpace;
     this.texColor.needsUpdate = true;
 
+    // Optional SH Degree 1/2 texture (6 RGBA8 texels per splat = 8 RGB bands)
+    this.hasSh = Boolean(parsed.shU8 && parsed.shScale > 0);
+    const shTexW = 2048;
+    const shTexH = this.hasSh ? Math.max(1, Math.ceil((this.numSplats * 6) / shTexW)) : 1;
+    const shBuf = new Uint8Array(shTexW * shTexH * 4);
+    shBuf.fill(128);
+    if (this.hasSh) {
+      shBuf.set(parsed.shU8.subarray(0, Math.min(parsed.shU8.length, shBuf.length)));
+    }
+    this.texSh = new THREE.DataTexture(shBuf, shTexW, shTexH, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.texSh.minFilter = THREE.NearestFilter;
+    this.texSh.magFilter = THREE.NearestFilter;
+    this.texSh.generateMipmaps = false;
+    this.texSh.flipY = false;
+    this.texSh.colorSpace = THREE.NoColorSpace;
+    this.texSh.needsUpdate = true;
+
     // Instanced unit quad [-1, 1]^2
     const geom = new THREE.InstancedBufferGeometry();
     geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
@@ -353,14 +434,25 @@ class GaussianSplatLayer {
       transparent: true,
       depthTest: true,
       depthWrite: false,
-      blending: THREE.NormalBlending,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneMinusSrcAlphaFactor,
+      blendSrcAlpha: THREE.OneFactor,
+      blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
       uniforms: {
         uTexCenterErr: { value: this.texCenterErr },
         uTexScale: { value: this.texScale },
         uTexQuat: { value: this.texQuat },
         uTexColor: { value: this.texColor },
+        uTexSh: { value: this.texSh },
         uTexW: { value: texW },
         uTexH: { value: texH },
+        uShTexW: { value: shTexW },
+        uShTexH: { value: shTexH },
+        uShScale: { value: this.hasSh ? parsed.shScale : 0.0 },
+        uHasSh: { value: this.hasSh ? 1 : 0 },
+        uCamWorldPos: { value: new THREE.Vector3() },
         uViewport: { value: new THREE.Vector2(800, 600) },
         uHeatmapMaxM: { value: state.heatmapMaxCm / 100.0 },
         uColorMode: { value: state.colorMode === 'error' ? 1 : 0 },
@@ -465,6 +557,7 @@ class GaussianSplatLayer {
     this.texScale.dispose();
     this.texQuat.dispose();
     this.texColor.dispose();
+    this.texSh.dispose();
   }
 }
 
@@ -1223,6 +1316,11 @@ class SpatialViewport {
 
     if (this.splatLayer) {
       this.splatLayer.sortIfNeeded(this.camera, this.rootMain);
+      if (this.splatLayer.hasSh) {
+        // Compute camera position in dataset world space for exact SH2 view direction
+        const invQ = this.rootMain.quaternion.clone().invert();
+        this.splatLayer.mesh.material.uniforms.uCamWorldPos.value.copy(this.camera.position).applyQuaternion(invQ);
+      }
     }
 
     if (state.splitView) {
@@ -1277,6 +1375,7 @@ function parseSCGS(buffer) {
   const magic = String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
   if (magic !== 'SCGS') throw new Error(`Invalid SCGS magic: ${magic}`);
   const numSplats = view.getUint32(8, true);
+  const flags = view.getUint32(12, true);
 
   let off = 40;
   const means = new Float32Array(buffer, off, numSplats * 3);
@@ -1288,8 +1387,17 @@ function parseSCGS(buffer) {
   const rgba = new Uint8Array(buffer, off, numSplats * 4);
   off += numSplats * 4;
   const gtErrorM = new Float32Array(buffer, off, numSplats);
+  off += numSplats * 4;
 
-  return { numSplats, means, scales, quats, rgba, gtErrorM };
+  let shScale = 0.0;
+  let shU8 = null;
+  if ((flags & 4) !== 0 && buffer.byteLength >= off + 4 + numSplats * 24) {
+    shScale = view.getFloat32(off, true);
+    off += 4;
+    shU8 = new Uint8Array(buffer, off, numSplats * 24);
+  }
+
+  return { numSplats, flags, means, scales, quats, rgba, gtErrorM, shScale, shU8 };
 }
 
 async function fetchPointCloud(sceneId, methodId) {
@@ -1357,7 +1465,7 @@ function setOverlay(visible, text = '') {
   if (text) document.getElementById('viewport-overlay-text').textContent = text;
 }
 
-function updateRenderModeBadge(is3dgs, count) {
+function updateRenderModeBadge(is3dgs, count, hasSh = false) {
   const badge = document.getElementById('render-mode-badge');
   if (!count) {
     badge.hidden = true;
@@ -1366,7 +1474,7 @@ function updateRenderModeBadge(is3dgs, count) {
   badge.hidden = false;
   if (is3dgs) {
     badge.className = 'render-mode-badge is-3dgs';
-    badge.textContent = `✨ 3DGS 高斯泼溅 · ${count.toLocaleString()} 椭球`;
+    badge.textContent = `✨ 3DGS 高斯泼溅${hasSh ? ' · SH2' : ''} · ${count.toLocaleString()} 椭球`;
   } else {
     badge.className = 'render-mode-badge';
     badge.textContent = `• 3D 点云 · ${count.toLocaleString()} 点`;
@@ -1586,9 +1694,14 @@ async function captureVirtualViewfinder() {
   const statsText = document.getElementById('vf-stats-text');
   const imgEl = document.getElementById('vf-img');
   const tagEl = document.getElementById('vf-renderer-tag');
+  const noticeEl = document.getElementById('vf-difix-notice');
 
   card.hidden = false;
-  statsText.textContent = '正在 RTX 4060 上实时渲染当前机位...';
+  const wantDifix = Boolean(state.vfEnhanceDifix);
+  noticeEl.hidden = !wantDifix;
+  statsText.textContent = wantDifix
+    ? '正在 RTX 4060 运行 3DGS + Difix3D+ 扩散精修...'
+    : '正在 RTX 4060 上实时渲染当前机位...';
 
   const poseWc = viewport.getCurrentPoseWc();
   const p = poseToEulerDeg(poseWc);
@@ -1596,7 +1709,9 @@ async function captureVirtualViewfinder() {
     `位置 (${fmtSigned(p.x)}, ${fmtSigned(p.y)}, ${fmtSigned(p.z)})m · 偏航 ${fmtDeg(p.yaw)} 俯仰 ${fmtDeg(p.pitch)}`;
 
   const m = state.methodMap.get(state.activeMethodId);
-  tagEl.textContent = m?.has_splats ? '✨ 3DGS 实时取景' : '点云视角预览';
+  tagEl.textContent = wantDifix
+    ? '✨ Difix3D+ 扩散精修'
+    : (m?.has_splats ? '✨ 3DGS 实时取景' : '点云视角预览');
 
   const intr = state.overview?.meta?.intrinsics;
   const reqW = intr?.width || 640;
@@ -1612,6 +1727,7 @@ async function captureVirtualViewfinder() {
         pose_wc: poseWc,
         width: reqW,
         height: reqH,
+        enhance_difix: wantDifix,
       }),
     });
     if (!resp.ok) {
@@ -1622,8 +1738,14 @@ async function captureVirtualViewfinder() {
     state.vfData = data;
     state.vfShowMask = false;
     imgEl.src = data.image_data_url;
+    const applied = Boolean(data.enhance_difix_applied);
+    noticeEl.hidden = !applied;
+    tagEl.textContent = applied
+      ? '✨ Difix3D+ 扩散精修'
+      : (m?.has_splats ? '✨ 3DGS 实时取景' : '点云视角预览');
+    const refPart = applied && data.difix_ref_frame_id ? ` · 参考 ${data.difix_ref_frame_id}` : '';
     statsText.textContent =
-      `画面覆盖 ${fmtPct(data.observed_coverage)} · 耗时 ${fmtNum(data.render_time_ms, 1)} ms · ${reqW}×${reqH}`;
+      `画面覆盖 ${fmtPct(data.observed_coverage)} · 耗时 ${fmtNum(data.render_time_ms, 1)} ms${refPart} · ${reqW}×${reqH}`;
   } catch (err) {
     statsText.textContent = `取景失败: ${err.message}`;
   }
@@ -1706,6 +1828,7 @@ function openTableModal() {
   const bestAbs = bMin('depth_abs_rel');
   const bestPsnr = bMax('eval_psnr');
   const bestSsim = bMax('eval_ssim');
+  const bestLpips = bMin('eval_lpips') ?? bMin('lpips');
   const bestFloater = bMin('floater_ratio');
   const eq = (a, b) => a != null && b != null && Math.abs(a - b) < 1e-6;
 
@@ -1714,17 +1837,22 @@ function openTableModal() {
     if (m.method_id === state.activeMethodId) tr.className = 'active-row';
     const isGt = Boolean(m.uses_gt_depth);
     const isArcore = m.method_id.includes('arcore');
-    const is3dgs = Boolean(m.has_splats || m.method_id === 'fast_3dgs' || m.method_id.startsWith('clean_'));
+    const isDifix = m.method_id.includes('difix');
+    const is3dgs = Boolean(m.has_splats || m.method_id === 'fast_3dgs' || m.method_id.startsWith('clean_') || isDifix);
     const tag = isArcore
       ? '<span class="tag tag-amber">模拟深度</span>'
       : isGt
         ? '<span class="tag tag-amber">真实深度参考</span>'
-        : is3dgs
-          ? '<span class="tag tag-cyan">纯 RGB · 3DGS</span>'
-          : '<span class="tag tag-cyan">纯 RGB+位姿</span>';
+        : isDifix
+          ? '<span class="tag tag-cyan">Difix3D+ 蒸馏</span>'
+          : is3dgs
+            ? '<span class="tag tag-cyan">纯 RGB · 3DGS</span>'
+            : '<span class="tag tag-cyan">纯 RGB+位姿</span>';
 
     const countVal = m.num_gaussians || m.num_points;
     const depthCell = (hasDenseGt && m.depth_abs_rel != null) ? fmtNum(m.depth_abs_rel, 3) : '<span class="muted">N/A</span>';
+    const lpipsVal = m.eval_lpips ?? m.lpips;
+    const lpipsCell = lpipsVal != null ? fmtNum(lpipsVal, 3) : '<span class="muted">--</span>';
     const floaterCell = m.floater_ratio != null ? fmtPct(m.floater_ratio) : '<span class="muted">--</span>';
     const wallTvCell = m.wall_noise_tv_ratio != null ? `${fmtNum(m.wall_noise_tv_ratio, 2)}×` : '<span class="muted">--</span>';
 
@@ -1741,6 +1869,7 @@ function openTableModal() {
       <td class="num ${!isGt && hasDenseGt && eq(m.depth_abs_rel, bestAbs) ? 'best-val' : ''}">${depthCell}</td>
       <td class="num ${!isGt && eq(m.eval_psnr, bestPsnr) ? 'best-val' : ''}">${fmtNum(m.eval_psnr, 2)} dB</td>
       <td class="num ${!isGt && eq(m.eval_ssim, bestSsim) ? 'best-val' : ''}">${fmtNum(m.eval_ssim, 3)}</td>
+      <td class="num ${!isGt && eq(lpipsVal, bestLpips) ? 'best-val' : ''}">${lpipsCell}</td>
       <td class="num ${!isGt && eq(m.floater_ratio, bestFloater) ? 'best-val' : ''}">${floaterCell}</td>
       <td class="num">${wallTvCell}</td>
       <td class="num">${fmtPct(m.observed_coverage)}</td>
@@ -1785,7 +1914,7 @@ async function selectMethod(methodId) {
     try {
       const splats = await fetchSplats(state.activeSceneId, methodId);
       viewport.setMethodSplats(splats);
-      updateRenderModeBadge(true, splats.numSplats);
+      updateRenderModeBadge(true, splats.numSplats, Boolean(splats.shU8));
       setOverlay(false);
       scheduleLiveEval(true);
       return;
@@ -1961,6 +2090,12 @@ function bindUI() {
   // AI Director live virtual viewfinder capture
   document.getElementById('btn-virtual-capture').addEventListener('click', () => captureVirtualViewfinder());
   document.getElementById('btn-vf-reshoot').addEventListener('click', () => captureVirtualViewfinder());
+  document.getElementById('chk-vf-difix').addEventListener('change', (e) => {
+    state.vfEnhanceDifix = e.target.checked;
+    if (!document.getElementById('viewfinder-card').hidden) {
+      captureVirtualViewfinder();
+    }
+  });
   document.getElementById('btn-vf-close').addEventListener('click', () => {
     document.getElementById('viewfinder-card').hidden = true;
   });
