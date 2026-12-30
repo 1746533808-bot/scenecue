@@ -36,19 +36,29 @@ import com.google.ar.core.exceptions.UnavailableSdkTooOldException
 import com.google.ar.core.exceptions.UnavailableUserDeclinedInstallationException
 import com.scenecue.BuildConfig
 import com.scenecue.platform.ar.ArCoreCapabilityProbe
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 /**
- * Task 1 minimal capture tool (single ARCore session):
- *  - input: 8 stops x 4-frame bursts along a lateral line (-0.75..+0.75 m around origin)
- *  - eval : origin / left 0.5 m / right 0.5 m held-out frames (same session, never used for modeling)
- *  - each frame = RGB JPEG (q95) + T_WC + intrinsics from the same ARCore frame/timestamp
- *  - on finish: validation.json + manifest.json + frames.jsonl + zip in Downloads/SceneCueCapture
+ * Continuous video + raw per-frame ARCore pose capture tool (`scenecue-video-capture-1.0`).
+ *
+ * Intentionally performs NO on-device keyframe selection and NO pose correction:
+ *  - Encodes every ARCore camera frame directly from the GL texture into `video.mp4` (H.264 720p).
+ *  - Streams the exact same-frame raw ARCore pose (`T_WC` + raw `arCorePose`) and scaled pinhole
+ *    intrinsics into `poses.jsonl`, synced 1:1 via `frameIndex`, `videoPtsUs`, and `timestampNs`.
+ *  - Prefers `Config.FocusMode.FIXED` (preventing lens breathing mid-capture) and disables ARCore
+ *    depth computation so frame rate & VIO remain smooth.
+ *  - Exports `<timestamp>_<scene>.zip` containing `video.mp4`, `poses.jsonl`, and `manifest.json`
+ *    to `Downloads/SceneCueCapture` for offline keyframe selection & Bundle Adjustment on PC.
  */
 class CaptureActivity : ComponentActivity() {
 
@@ -56,12 +66,7 @@ class CaptureActivity : ComponentActivity() {
     private lateinit var renderer: CaptureRenderer
     private lateinit var statusView: TextView
     private lateinit var sceneNameEdit: EditText
-    private lateinit var btnOrigin: Button
-    private lateinit var btnInput: Button
-    private lateinit var btnEvalOrigin: Button
-    private lateinit var btnEvalLeft: Button
-    private lateinit var btnEvalRight: Button
-    private lateinit var btnFinish: Button
+    private lateinit var btnRecordToggle: Button
     private lateinit var btnShare: Button
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -79,37 +84,33 @@ class CaptureActivity : ComponentActivity() {
     private var retryCount = 0
     private var session: Session? = null
     private var sessionId: String = ""
-    private var sessionStartedAtMs: Long = 0L
     private var cameraConfigDesc: String = "n/a"
-    private var depthModeDesc: String = "n/a"
+    private var depthModeDesc: String = "DISABLED"
+    private var focusModeDesc: String = "UNKNOWN"
     private var arCoreVersion: String = "?"
 
-    @Volatile
-    private var originPose: PoseWc? = null
-    private var originSetAtNs: Long = 0L
-    private var originSetAtMs: Long = 0L
-
+    // Recording session state (UI thread)
     private var sceneDir: File? = null
     private var sceneName: String = ""
-    private var sceneCreatedAtMs: Long = 0L
-    private var sceneClosed = false
-    private var finalizing = false
-    private var pausedDuringScene = false
-    private var sceneCounter = 1
-    private var nextStopNumber = 1
-    private var requestedInputFrames = 0
-    private var burstInFlight = false
-    private var nextInputSeq = 1
+    private var recordingStartedAtMs: Long = 0L
+    private var isRecording: Boolean = false
+    private var isStopping: Boolean = false
+    private var isExporting: Boolean = false
+    private var stopHandled: Boolean = false
+    private var interruptedCurrent: Boolean = false
+    private var sceneCounter: Int = 1
 
-    private val records = mutableListOf<FrameRecord>()
-    private val recordsLock = Any()
+    // Streaming poses.jsonl writer (touched strictly on captureExecutor)
     private val captureExecutor = Executors.newSingleThreadExecutor()
+    private var posesWriter: BufferedWriter? = null
+    private var writtenFrames: Int = 0
+    private var writtenTrackingFrames: Int = 0
+    private var writtenMaxStepM: Float = 0f
 
     @Volatile
     private var latestLive: LiveState? = null
     private var lastMessage: String = "等待 ARCore 启动…"
     private var lastResultTitle: String = ""
-    private var lastResultProblems: List<String> = emptyList()
     private var lastExportUri: Uri? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -121,22 +122,27 @@ class CaptureActivity : ComponentActivity() {
     private fun setupUi() {
         renderer = CaptureRenderer(
             onLive = { live -> mainHandler.post { latestLive = live; refreshUi() } },
-            onCaptured = { cap -> captureExecutor.execute { processCaptured(cap) } },
-            onBurstDone = { ev -> mainHandler.post { onBurstFinished(ev) } },
-            onMessage = { msg -> mainHandler.post { setMessage(msg) } }
+            onCaptured = { /* legacy burst path unused in continuous video mode */ },
+            onBurstDone = { /* legacy burst path unused in continuous video mode */ },
+            onMessage = { msg -> mainHandler.post { setMessage(msg) } },
+            onVideoPose = { rec -> captureExecutor.execute { writePoseLine(rec) } },
+            onVideoStopped = { ev -> mainHandler.post { handleVideoStopped(ev) } }
         )
+
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(2)
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         }
+
         statusView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(0x99000000.toInt())
+            setBackgroundColor(0xA6000000.toInt())
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
             setPadding(dp(10), dp(6), dp(10), dp(6))
         }
+
         sceneNameEdit = EditText(this).apply {
             setText("scene$sceneCounter")
             hint = "场景名"
@@ -147,60 +153,40 @@ class CaptureActivity : ComponentActivity() {
             setHintTextColor(0xFF888888.toInt())
             setBackgroundColor(0x33FFFFFF)
             setPadding(dp(8), 0, dp(8), 0)
-            layoutParams = LinearLayout.LayoutParams(dp(104), dp(46)).apply {
-                marginStart = dp(3)
-                marginEnd = dp(3)
+            layoutParams = LinearLayout.LayoutParams(dp(120), dp(46)).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
             }
         }
 
-        btnOrigin = actionButton("设起点") { onOriginClicked() }
-        btnInput = actionButton("拍 input（连拍4张）") { onInputClicked() }
-        btnFinish = actionButton("结束并导出") { onFinishClicked() }
-        btnShare = actionButton("分享压缩包") { onShareClicked() }
+        btnRecordToggle = actionButton("开始录制", weight = 1.8f) { onRecordToggleClicked() }
+        btnShare = actionButton("分享压缩包", weight = 1.0f) { onShareClicked() }
         btnShare.isEnabled = false
-        (btnInput.layoutParams as LinearLayout.LayoutParams).weight = 1.65f
-        (btnFinish.layoutParams as LinearLayout.LayoutParams).weight = 1.15f
-        btnEvalOrigin = actionButton("eval 原位") { onEvalClicked("origin") }
-        btnEvalLeft = actionButton("eval 左移0.5m") { onEvalClicked("left") }
-        btnEvalRight = actionButton("eval 右移0.5m") { onEvalClicked("right") }
 
         val guideView = TextView(this).apply {
-            setTextColor(0xFFCCCCCC.toInt())
+            setTextColor(0xFFDDDDDD.toInt())
             textSize = 10.5f
-            text = "流程：横屏拿稳，等显示 TRACKING → 站中间对好主体按[设起点] → 沿直线横移，在 -0.75/-0.55/-0.35/-0.15/+0.15/+0.35/+0.55/+0.75 m 这 8 个点各停稳按一次[拍input]（每点4张，共32张，避开 0 和 ±0.5）→ 回原位拍[eval 原位] → 左移0.5m拍[eval 左移] → 右移0.5m拍[eval 右移] → [结束并导出]。全程不要锁屏/切后台！"
-            setPadding(dp(4), dp(1), dp(4), dp(3))
+            text = "流程：横屏拿稳，等显示 TRACKING → 按[开始录制] → 匀速慢走绕拍 20–35 秒（建议先平视一圈，再举高斜向下扫半圈）→ 按[停止并导出]。" +
+                "手机端只录原始视频与逐帧位姿（不做选帧/位姿矫正），导出 video.mp4 + poses.jsonl + manifest.json 供电脑处理。"
+            setPadding(dp(6), dp(2), dp(6), dp(4))
         }
-        val evalLabel = TextView(this).apply {
-            text = " 验真照:"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            setPadding(dp(4), 0, dp(4), 0)
-        }
-        val row1 = LinearLayout(this).apply {
+
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(sceneNameEdit)
-            addView(btnOrigin)
-            addView(btnInput)
-            addView(btnFinish)
+            addView(btnRecordToggle)
             addView(btnShare)
         }
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(evalLabel)
-            addView(btnEvalOrigin)
-            addView(btnEvalLeft)
-            addView(btnEvalRight)
-        }
+
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xDD111111.toInt())
-            setPadding(dp(4), dp(3), dp(4), dp(5))
+            setPadding(dp(6), dp(4), dp(6), dp(6))
             addView(guideView)
-            addView(row1)
-            addView(row2)
+            addView(row)
         }
+
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         root.addView(
             glView,
@@ -230,16 +216,16 @@ class CaptureActivity : ComponentActivity() {
         refreshUi()
     }
 
-    private fun actionButton(label: String, onClick: () -> Unit): Button = Button(this).apply {
+    private fun actionButton(label: String, weight: Float = 1f, onClick: () -> Unit): Button = Button(this).apply {
         text = label
-        textSize = 12.5f
+        textSize = 13.5f
         isAllCaps = false
         minWidth = 0
         minimumWidth = 0
-        setPadding(dp(8), 0, dp(8), 0)
-        layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply {
-            marginStart = dp(3)
-            marginEnd = dp(3)
+        setPadding(dp(10), 0, dp(10), 0)
+        layoutParams = LinearLayout.LayoutParams(0, dp(46), weight).apply {
+            marginStart = dp(4)
+            marginEnd = dp(4)
         }
         setOnClickListener { onClick() }
     }
@@ -251,45 +237,69 @@ class CaptureActivity : ComponentActivity() {
     private fun refreshUi() {
         if (!::statusView.isInitialized) return
         val live = latestLive
-        val sb = StringBuilder()
         val tracking = live?.tracking ?: "启动中"
+        val sb = StringBuilder()
+
         sb.append("状态: ").append(tracking)
-        live?.intrinsics?.let { intr ->
-            sb.append(" | ").append(intr.width).append("x").append(intr.height).append(" JPEG").append(CAPTURE_JPEG_QUALITY)
-        }
-        if (tracking != "TRACKING") sb.append("（稳住手机，等 TRACKING）")
+            .append(" | 视频 ").append(VIDEO_CAPTURE_WIDTH).append("x").append(VIDEO_CAPTURE_HEIGHT)
+            .append(" ").append(VIDEO_CAPTURE_FPS).append("fps H.264")
+            .append(" | 对焦 ").append(focusModeDesc)
+            .append(" | 深度 ").append(depthModeDesc)
+        if (tracking != "TRACKING") sb.append("（稳住手机等 TRACKING）")
+
         sb.append('\n')
-        val off = live?.offset
-        if (originPose == null) {
-            sb.append("起点: 未设（站中间对好主体后按「设起点」）")
-        } else if (off == null) {
-            sb.append("起点: 已设 | 偏移: 等待跟踪")
+        if (isRecording || isStopping) {
+            val frames = live?.recordedFrames ?: 0
+            val trk = live?.recordedTrackingFrames ?: 0
+            val pct = if (frames > 0) (100f * trk / frames) else 0f
+            val dur = live?.recordedDurationSec ?: 0f
+            val maxStep = live?.maxStepTranslationM ?: 0f
+            sb.append(if (isStopping) "● 正在收尾视频…" else "● 录制中 ")
+                .append(f1(dur)).append("s | ")
+                .append(frames).append(" 帧 (TRACKING ")
+                .append(f1(pct)).append("%) | 最大单步 ").append(f2(maxStep)).append("m")
+        } else if (isExporting) {
+            sb.append("正在打包导出压缩包…")
         } else {
-            sb.append("偏移: ").append(formatOffset(off))
-            sb.append(" | 目标: 原位0 左-0.50 右+0.50m 朝向≤8°")
+            val p = live?.pose
+            if (p != null) {
+                sb.append("ARCore 实时位姿(原始): x=").append(f2(p.tx))
+                    .append(" y=").append(f2(p.ty))
+                    .append(" z=").append(f2(p.tz)).append("m")
+            } else {
+                sb.append("ARCore 实时位姿: 等待跟踪…")
+            }
         }
-        val (inCount, stopCount, evalLabels) = synchronized(recordsLock) {
-            val ins = records.filter { it.split == "input" }
-            Triple(
-                ins.size,
-                ins.mapNotNull { it.stopId }.distinct().size,
-                records.filter { it.split == "eval" }.mapNotNull { it.label }.toSet()
-            )
-        }
-        sb.append('\n')
-        sb.append("input ").append(inCount).append("张/").append(stopCount).append("组（目标25–50） | eval 原位")
-            .append(if ("origin" in evalLabels) "已拍" else "未拍").append(" 左")
-            .append(if ("left" in evalLabels) "已拍" else "未拍").append(" 右")
-            .append(if ("right" in evalLabels) "已拍" else "未拍")
-        if (burstInFlight) sb.append(" | 连拍中…")
-        if (finalizing) sb.append(" | 导出中…")
-        sceneDir?.let { sb.append(" | 场景: ").append(sceneName) }
+
         sb.append('\n').append("消息: ").append(lastMessage)
         if (lastResultTitle.isNotEmpty()) {
             sb.append('\n').append(lastResultTitle)
-            lastResultProblems.forEach { sb.append('\n').append("  ").append(it) }
         }
         statusView.text = sb.toString()
+
+        when {
+            isStopping || isExporting -> {
+                btnRecordToggle.text = if (isStopping) "停止中…" else "导出中…"
+                btnRecordToggle.isEnabled = false
+                btnRecordToggle.setBackgroundColor(0xFF555555.toInt())
+                btnRecordToggle.setTextColor(Color.WHITE)
+                sceneNameEdit.isEnabled = false
+            }
+            isRecording -> {
+                btnRecordToggle.text = "停止并导出"
+                btnRecordToggle.isEnabled = true
+                btnRecordToggle.setBackgroundColor(0xFFD32F2F.toInt())
+                btnRecordToggle.setTextColor(Color.WHITE)
+                sceneNameEdit.isEnabled = false
+            }
+            else -> {
+                btnRecordToggle.text = "开始录制"
+                btnRecordToggle.isEnabled = true
+                btnRecordToggle.setBackgroundColor(0xFF1565C0.toInt())
+                btnRecordToggle.setTextColor(Color.WHITE)
+                sceneNameEdit.isEnabled = true
+            }
+        }
     }
 
     private fun setMessage(msg: String) {
@@ -297,7 +307,7 @@ class CaptureActivity : ComponentActivity() {
         refreshUi()
     }
 
-    // ------------------------------------------------------------------ session
+    // ------------------------------------------------------------------ lifecycle / session
 
     override fun onResume() {
         super.onResume()
@@ -319,8 +329,8 @@ class CaptureActivity : ComponentActivity() {
             glView.onResume()
             glResumed = true
         }
-        if (finalizing) {
-            setMessage("正在完成上一场景的导出，请稍等…")
+        if (isExporting) {
+            setMessage("正在完成上一场景导出，请稍等…")
             return
         }
         if (session == null) startSessionWhenReady()
@@ -328,13 +338,24 @@ class CaptureActivity : ComponentActivity() {
 
     override fun onPause() {
         activityResumed = false
+        if (isRecording && !isStopping) {
+            interruptedCurrent = true
+            isStopping = true
+            stopHandled = false
+            // Stop and flush MediaCodec synchronously on the GL thread before pausing GL context.
+            val latch = CountDownLatch(1)
+            glView.queueEvent {
+                try {
+                    renderer.stopVideoRecordingNow()
+                } finally {
+                    latch.countDown()
+                }
+            }
+            runCatching { latch.await(2000L, TimeUnit.MILLISECONDS) }
+        }
         if (glResumed) {
             glView.onPause()
             glResumed = false
-        }
-        if (sceneDir != null && !sceneClosed) {
-            pausedDuringScene = true
-            finalizeSceneAsync(interrupted = true)
         }
         teardownSession()
         super.onPause()
@@ -395,12 +416,11 @@ class CaptureActivity : ComponentActivity() {
             val newSession = createConfiguredSession()
             session = newSession
             retryCount = 0
-            sessionStartedAtMs = System.currentTimeMillis()
-            sessionId = "sess-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(sessionStartedAtMs)) +
+            sessionId = "sess-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) +
                 "-" + (1000..9999).random()
             renderer.setSession(newSession)
             renderer.setDisplayRotation(displayRotation())
-            setMessage("ARCore 已启动。等画面锁定 TRACKING 后，站到中间对好主体按「设起点」")
+            setMessage("ARCore 已就绪。等 TRACKING 后按「开始录制」匀速绕拍 20–35 秒")
         } catch (e: UnavailableArcoreNotInstalledException) {
             setMessage("ARCore 未安装：${e.message}")
         } catch (e: UnavailableApkTooOldException) {
@@ -418,33 +438,43 @@ class CaptureActivity : ComponentActivity() {
     private fun createConfiguredSession(): Session {
         val s = Session(this)
         val config = Config(s)
-        val depthAuto = s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)
-        config.depthMode = if (depthAuto) Config.DepthMode.AUTOMATIC else Config.DepthMode.DISABLED
-        config.focusMode = Config.FocusMode.AUTO
+        // Disable ARCore depth so CPU/GPU stay focused on smooth 30fps video + VIO tracking.
+        config.depthMode = Config.DepthMode.DISABLED
+        // Prefer FIXED focus to eliminate lens breathing shifting fx/fy mid-video.
+        config.focusMode = Config.FocusMode.FIXED
         config.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
         config.lightEstimationMode = Config.LightEstimationMode.DISABLED
         config.planeFindingMode = Config.PlaneFindingMode.DISABLED
-        s.configure(config)
+
+        if (!s.isSupported(config)) {
+            config.focusMode = Config.FocusMode.AUTO
+        }
         if (!s.isSupported(config)) {
             config.planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-            s.configure(config)
         }
-        if (!s.isSupported(config) && config.depthMode != Config.DepthMode.DISABLED) {
-            config.depthMode = Config.DepthMode.DISABLED
-            s.configure(config)
-        }
+        s.configure(config)
+
         val applied = runCatching { s.config }.getOrNull()
-        depthModeDesc = applied?.depthMode?.name ?: "UNKNOWN"
+        depthModeDesc = applied?.depthMode?.name ?: "DISABLED"
+        focusModeDesc = applied?.focusMode?.name ?: "UNKNOWN"
 
         val supported = runCatching { s.supportedCameraConfigs }.getOrDefault(emptyList())
         val back = supported.filter { it.facingDirection == CameraConfig.FacingDirection.BACK }
         val pool = back.ifEmpty { supported }
-        val highRes = pool.filter {
+        // Prefer 16:9 landscape configs (1280x720 or 1920x1080) matching video aspect ratio.
+        val targetAspect = VIDEO_CAPTURE_WIDTH.toFloat() / VIDEO_CAPTURE_HEIGHT.toFloat()
+        val chosen = pool.filter {
             val w = it.imageSize.width
             val h = it.imageSize.height
-            w in 1280..1920 && w > h
-        }.sortedByDescending { it.imageSize.width.toLong() * it.imageSize.height }
-        val chosen = highRes.firstOrNull() ?: pool.maxByOrNull { it.imageSize.width.toLong() * it.imageSize.height }
+            w >= VIDEO_CAPTURE_WIDTH && w > h && h > 0 && abs(w.toFloat() / h.toFloat() - targetAspect) < 0.05f
+        }.sortedWith(
+            compareBy<CameraConfig> {
+                if (it.imageSize.width == VIDEO_CAPTURE_WIDTH && it.imageSize.height == VIDEO_CAPTURE_HEIGHT) 0 else 1
+            }.thenByDescending { it.fpsRange.upper }
+                .thenBy { it.imageSize.width.toLong() * it.imageSize.height }
+        ).firstOrNull()
+            ?: pool.maxByOrNull { it.imageSize.width.toLong() * it.imageSize.height }
+
         if (chosen != null) {
             runCatching { s.cameraConfig = chosen }
         }
@@ -469,145 +499,29 @@ class CaptureActivity : ComponentActivity() {
         packageManager.getPackageInfo(pkg, 0).versionName ?: "?"
     }.getOrDefault("未安装")
 
-    // ------------------------------------------------------------------ buttons
+    // ------------------------------------------------------------------ continuous video capture
 
-    private fun onOriginClicked() {
-        if (finalizing) {
-            setMessage("正在导出，请稍等…")
-            return
+    private fun onRecordToggleClicked() {
+        if (isStopping || isExporting) return
+        if (!isRecording) {
+            startVideoCapture()
+        } else {
+            stopVideoCapture(interrupted = false)
         }
-        val live = latestLive
-        if (live == null || live.tracking != "TRACKING" || live.pose == null) {
-            setMessage("画面还没锁定（TRACKING）；稳住手机等一两秒再按「设起点」")
-            return
-        }
-        val alreadyStarted = synchronized(recordsLock) { records.isNotEmpty() }
-        if (alreadyStarted || burstInFlight) {
-            setMessage("本场景已开始拍摄，起点不能再改；要重来请先按「结束并导出」再开新场景")
-            return
-        }
-        ensureSceneStarted()
-        originPose = live.pose
-        originSetAtNs = live.frameTimestampNs
-        originSetAtMs = System.currentTimeMillis()
-        renderer.setOrigin(live.pose)
-        setMessage("已设起点。走到最左边 -0.75m 处按「拍 input」；依次在 -0.75,-0.55,-0.35,-0.15,+0.15,+0.35,+0.55,+0.75m 各拍一组")
-        refreshUi()
     }
 
-    private fun onInputClicked() {
-        if (finalizing) {
-            setMessage("正在导出，请稍等…")
-            return
-        }
-        if (originPose == null) {
-            setMessage("请先站到中间对好主体，按「设起点」")
+    private fun startVideoCapture() {
+        if (session == null) {
+            setMessage("ARCore 尚未启动，请稍候…")
             return
         }
         val live = latestLive
         if (live == null || live.tracking != "TRACKING") {
-            setMessage("画面还没锁定（TRACKING）；稳住手机等一拍再按")
-            return
+            setMessage("提示：尚未 TRACKING，仍将开始录制（未跟踪帧 pose 为 null，建议等稳定后再拍）")
+        } else {
+            setMessage("正在录制视频与逐帧位姿… 请匀速慢走绕拍主体（建议先平视一圈再举高俯拍半圈）")
         }
-        if (burstInFlight) {
-            setMessage("上一组还在连拍，保持稳定别动…")
-            return
-        }
-        if (requestedInputFrames + 4 > CaptureMath.INPUT_MAX) {
-            setMessage("已达 ${CaptureMath.INPUT_MAX} 张上限；请去拍 eval，然后按「结束并导出」")
-            return
-        }
-        val stopId = "s%02d".format(nextStopNumber++)
-        burstInFlight = true
-        requestedInputFrames += 4
-        renderer.requestBurst(stopId, 4)
-        setMessage("第 ${stopId.removePrefix("s").toIntOrNull() ?: 0} 组连拍中：保持手机稳定别动（约 1 秒）…")
-        refreshUi()
-    }
 
-    private fun onBurstFinished(ev: BurstDoneEvent) {
-        burstInFlight = false
-        if (ev.saved < ev.expected) {
-            requestedInputFrames = (requestedInputFrames - (ev.expected - ev.saved)).coerceAtLeast(0)
-        }
-        val sn = ev.stopId.removePrefix("s").toIntOrNull() ?: 0
-        setMessage(
-            if (ev.timedOut) {
-                "第 $sn 组连拍超时（跟踪不稳），只拍到 ${ev.saved}/${ev.expected} 张；可在这个位置补拍一组"
-            } else {
-                "第 $sn 组连拍完成：${ev.saved} 张（后台正在写入磁盘）"
-            }
-        )
-        refreshUi()
-    }
-
-    private fun onEvalClicked(label: String) {
-        if (finalizing) {
-            setMessage("正在导出，请稍等…")
-            return
-        }
-        if (originPose == null) {
-            setMessage("请先按「设起点」")
-            return
-        }
-        if (burstInFlight) {
-            setMessage("先等这组连拍结束（约 1 秒）再拍 eval")
-            return
-        }
-        val live = latestLive
-        if (live == null || live.tracking != "TRACKING") {
-            setMessage("画面还没锁定（TRACKING）；等稳住了再拍 eval")
-            return
-        }
-        val off = live.offset
-        if (off == null) {
-            setMessage("等待位姿更新，稍后再按一次")
-            return
-        }
-        val check = CaptureMath.evalCheck(label, off)
-        if (!check.ok) {
-            setMessage("还不能拍 eval ${evalName(label)}：${check.message}")
-            return
-        }
-        renderer.requestEval(label)
-        setMessage("正在拍 eval ${evalName(label)}…（保持不动）")
-    }
-
-    private fun onFinishClicked() {
-        if (finalizing) {
-            setMessage("正在导出，请稍等…")
-            return
-        }
-        if (sceneDir == null || originPose == null) {
-            setMessage("还没有开始场景：先按「设起点」并拍摄 input/eval")
-            return
-        }
-        finalizeSceneAsync(interrupted = pausedDuringScene)
-        setMessage("正在校验并打包导出（约 1–3 秒）…")
-    }
-
-    private fun onShareClicked() {
-        val uri = lastExportUri
-        if (uri == null) {
-            setMessage("还没有可分享的压缩包（仅导出到“下载”目录的包支持直接分享；也可连电脑拷贝）")
-            return
-        }
-        try {
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/zip"
-                putExtra(Intent.EXTRA_STREAM, uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(Intent.createChooser(intent, "分享采集压缩包"))
-        } catch (e: Throwable) {
-            setMessage("分享失败：${e.message}；请到 文件管理→下载→SceneCueCapture 拷贝压缩包")
-        }
-    }
-
-    // ------------------------------------------------------------------ scene data
-
-    private fun ensureSceneStarted() {
-        if (sceneDir != null) return
         val safe = CaptureStorage.sanitizeSceneName(sceneNameEdit.text?.toString().orEmpty())
         sceneName = safe
         val root = File(getExternalFilesDir(null) ?: filesDir, "capture")
@@ -618,124 +532,104 @@ class CaptureActivity : ComponentActivity() {
             dir = File(root, "${stamp}_${safe}_${suffix++}")
         }
         dir.mkdirs()
-        File(dir, "input").mkdirs()
-        File(dir, "eval").mkdirs()
-        sceneDir = dir
-        sceneCreatedAtMs = System.currentTimeMillis()
-        sceneClosed = false
-        pausedDuringScene = false
-        sceneNameEdit.isEnabled = false
-    }
 
-    private fun resetSceneState() {
-        renderer.cancelPending()
-        originPose = null
-        renderer.setOrigin(null)
-        originSetAtNs = 0L
-        originSetAtMs = 0L
-        synchronized(recordsLock) { records.clear() }
-        sceneDir = null
-        sceneName = ""
-        sceneCreatedAtMs = 0L
-        sceneClosed = false
-        pausedDuringScene = false
-        nextStopNumber = 1
-        requestedInputFrames = 0
-        burstInFlight = false
-        nextInputSeq = 1
-        latestLive = null
-        sceneCounter++
-        sceneNameEdit.isEnabled = true
-        sceneNameEdit.setText("scene$sceneCounter")
+        sceneDir = dir
+        recordingStartedAtMs = System.currentTimeMillis()
+        isRecording = true
+        isStopping = false
+        stopHandled = false
+        interruptedCurrent = false
+
+        val posesFile = File(dir, "poses.jsonl")
+        captureExecutor.execute {
+            runCatching { posesWriter?.close() }
+            posesWriter = BufferedWriter(OutputStreamWriter(FileOutputStream(posesFile), Charsets.UTF_8))
+            writtenFrames = 0
+            writtenTrackingFrames = 0
+            writtenMaxStepM = 0f
+        }
+
+        renderer.startVideoRecording(
+            outputFile = File(dir, "video.mp4"),
+            width = VIDEO_CAPTURE_WIDTH,
+            height = VIDEO_CAPTURE_HEIGHT,
+            bitrateBps = VIDEO_CAPTURE_BITRATE_BPS,
+            fps = VIDEO_CAPTURE_FPS
+        )
         refreshUi()
     }
 
-    private fun processCaptured(c: CapturedFrame) {
+    private fun stopVideoCapture(interrupted: Boolean) {
+        if (!isRecording || isStopping) return
+        interruptedCurrent = interruptedCurrent || interrupted
+        isStopping = true
+        stopHandled = false
+        renderer.stopVideoRecording()
+        setMessage("正在结束编码并打包导出（约 1–3 秒）…")
+        refreshUi()
+    }
+
+    private fun writePoseLine(rec: VideoPoseRecord) {
+        val writer = posesWriter ?: return
         try {
-            val nv21 = CaptureStorage.yuvToNv21(c)
-            val sharpness = CaptureMath.lumaSharpness(nv21, c.width, c.height)
-            val jpeg = CaptureStorage.encodeJpeg(nv21, c.width, c.height, CAPTURE_JPEG_QUALITY)
-                ?: throw IllegalStateException("JPEG 编码失败")
-            val dir = sceneDir ?: throw IllegalStateException("场景目录不存在")
-            val frameId: String
-            val relFile: String
-            if (c.split == "eval") {
-                val label = c.evalLabel ?: "unknown"
-                frameId = "eval-$label"
-                relFile = "eval/eval_$label.jpg"
-            } else {
-                val seq = nextInputSeq++
-                frameId = "input-%04d".format(seq)
-                relFile = "input/input_%04d.jpg".format(seq)
-            }
-            val outFile = File(dir, relFile)
-            outFile.parentFile?.mkdirs()
-            outFile.writeBytes(jpeg)
-            val depthRef = CaptureStorage.writeDepthFiles(dir, frameId, c)
-            val record = FrameRecord(
-                frameId = frameId,
-                split = c.split,
-                file = relFile,
-                label = c.evalLabel,
-                stopId = c.stopId,
-                burstIndex = c.burstIndex,
-                jpegQuality = CAPTURE_JPEG_QUALITY,
-                jpegBytes = jpeg.size.toLong(),
-                width = c.width,
-                height = c.height,
-                timestampNs = c.frameTimestampNs,
-                rgbTimestampNs = c.imageTimestampNs,
-                rgbFrameDeltaMs = abs(c.frameTimestampNs - c.imageTimestampNs) / 1_000_000f,
-                tracking = c.tracking,
-                pose = c.pose,
-                intrinsics = c.intrinsics,
-                sharpness = sharpness,
-                depth = depthRef,
-                offset = c.offset,
-                evalTargetErrorM = c.evalTargetErrorM,
-                evalOrientationErrorDeg = if (c.split == "eval") c.evalOrientationErrorDeg else null,
-                intrinsicsScaled = c.intrinsicsScaled
-            )
-            synchronized(recordsLock) {
-                if (c.split == "eval") records.removeAll { it.split == "eval" && it.label == c.evalLabel }
-                records.add(record)
-            }
-            mainHandler.post {
-                if (isDestroyed) return@post
-                val msg = if (c.split == "eval") {
-                    "已保存 eval ${evalName(c.evalLabel ?: "")}：${formatOffsetShort(c.offset)}，清晰度 ${f1(sharpness)}"
-                } else {
-                    "已保存 $frameId.jpg（${c.stopId ?: "?"} 第 ${c.burstIndex ?: "?"} 张），清晰度 ${f1(sharpness)}"
+            writer.write(videoPoseRecordToJson(rec).toString())
+            writer.newLine()
+            writtenFrames++
+            if (rec.pose != null) {
+                writtenTrackingFrames++
+                val s = rec.stepTranslationM
+                if (s != null && s > writtenMaxStepM) {
+                    writtenMaxStepM = s
                 }
-                setMessage(msg)
-                refreshUi()
             }
-        } catch (e: Throwable) {
-            mainHandler.post { setMessage("保存帧失败：${e.javaClass.simpleName}: ${e.message}") }
+        } catch (t: Throwable) {
+            mainHandler.post { setMessage("写入 poses.jsonl 失败：${t.javaClass.simpleName}: ${t.message}") }
         }
     }
 
-    // ------------------------------------------------------------------ finalize
+    private fun handleVideoStopped(ev: VideoStopEvent) {
+        if (stopHandled) return
+        stopHandled = true
+        isRecording = false
+        isStopping = false
 
-    private fun finalizeSceneAsync(interrupted: Boolean) {
-        if (finalizing) return
-        val dir = sceneDir ?: return
-        finalizing = true
-        sceneClosed = true
-        if (interrupted) pausedDuringScene = true
-        val meta = SceneFinalizeMeta(
+        val dir = sceneDir
+        if (ev.error != null && ev.frameCount == 0) {
+            captureExecutor.execute {
+                runCatching { posesWriter?.close() }
+                posesWriter = null
+            }
+            sceneDir = null
+            setMessage("启动视频编码失败：${ev.error}")
+            refreshUi()
+            return
+        }
+        if (dir == null) {
+            refreshUi()
+            return
+        }
+
+        isExporting = true
+        val meta = VideoSessionMeta(
             sceneId = dir.name,
             sceneName = sceneName,
-            sceneCreatedAtMs = sceneCreatedAtMs,
+            startedAtMs = recordingStartedAtMs,
             finishedAtMs = System.currentTimeMillis(),
             sessionId = sessionId,
-            sessionStartedAtMs = sessionStartedAtMs,
             cameraConfig = cameraConfigDesc,
             depthMode = depthModeDesc,
-            originPose = originPose,
-            originSetAtMs = originSetAtMs,
-            originSetAtNs = originSetAtNs,
-            interrupted = pausedDuringScene,
+            focusMode = focusModeDesc,
+            videoFile = "video.mp4",
+            videoWidth = VIDEO_CAPTURE_WIDTH,
+            videoHeight = VIDEO_CAPTURE_HEIGHT,
+            videoBitrateBps = VIDEO_CAPTURE_BITRATE_BPS,
+            targetFps = VIDEO_CAPTURE_FPS,
+            frameCount = ev.frameCount,
+            trackingFrameCount = ev.trackingFrames,
+            droppedFrameCount = ev.droppedFrames,
+            durationSec = ev.durationSec,
+            maxStepTranslationM = ev.maxStepTranslationM,
+            interrupted = interruptedCurrent,
             deviceSummary = "${Build.MANUFACTURER} ${Build.MODEL} / Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})",
             manufacturer = Build.MANUFACTURER,
             model = Build.MODEL,
@@ -744,101 +638,72 @@ class CaptureActivity : ComponentActivity() {
             arCoreVersion = arCoreVersion,
             appVersion = "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
         )
-        renderer.cancelPending()
-        refreshUi()
         val appContext = applicationContext
+        refreshUi()
+
         captureExecutor.execute {
             try {
-                val recs = synchronized(recordsLock) { records.toList() }
-                val report = validateScene(recs, meta.originPose, meta.interrupted)
-                CaptureStorage.writeFramesJsonl(dir, recs)
-                CaptureStorage.writeValidationJson(dir, report, meta.originPose, recs.size)
-                CaptureStorage.writeManifestJson(dir, meta, recs, report)
+                // All prior writePoseLine tasks have already completed on this single-thread executor.
+                posesWriter?.flush()
+                posesWriter?.close()
+                posesWriter = null
+
+                val finalMeta = meta.copy(
+                    frameCount = if (ev.frameCount > 0) ev.frameCount else writtenFrames,
+                    trackingFrameCount = if (ev.trackingFrames > 0) ev.trackingFrames else writtenTrackingFrames,
+                    maxStepTranslationM = maxOf(ev.maxStepTranslationM, writtenMaxStepM)
+                )
+                CaptureStorage.writeVideoManifestJson(dir, finalMeta)
                 val export = CaptureStorage.exportZip(appContext, dir)
-                mainHandler.post { onSceneFinalized(meta, report, export, interrupted) }
-            } catch (e: Throwable) {
+                mainHandler.post { onVideoFinalized(finalMeta, export, ev.error) }
+            } catch (t: Throwable) {
                 mainHandler.post {
-                    finalizing = false
-                    setMessage("导出失败：${e.javaClass.simpleName}: ${e.message}")
+                    isExporting = false
+                    setMessage("导出失败：${t.javaClass.simpleName}: ${t.message}")
                     refreshUi()
                 }
             }
         }
     }
 
-    private fun onSceneFinalized(
-        meta: SceneFinalizeMeta,
-        report: ValidationReport,
-        export: ExportResult,
-        interrupted: Boolean
-    ) {
-        finalizing = false
+    private fun onVideoFinalized(meta: VideoSessionMeta, export: ExportResult, encoderErr: String?) {
+        isExporting = false
+        sceneDir = null
+        sceneCounter++
+        sceneNameEdit.setText("scene$sceneCounter")
+
         if (export.uri != null) {
             lastExportUri = export.uri
             btnShare.isEnabled = true
         }
+        val pct = if (meta.frameCount > 0) (100f * meta.trackingFrameCount / meta.frameCount) else 0f
         val exportLabel = if (export.success) "已导出：${export.displayPath}" else "导出失败：${export.error ?: "未知错误"}"
-        lastResultTitle = "${meta.sceneId} | ${report.summaryText()} | $exportLabel"
-        lastResultProblems = report.problems(3)
+        lastResultTitle = "${meta.sceneId} | ${f1(meta.durationSec)}s · ${meta.frameCount}帧 (TRACKING ${f1(pct)}%) | $exportLabel"
         lastMessage = when {
-            interrupted -> "场景因切后台/退出中断，已尽力保存；本场景校验不通过，请重拍"
-            report.overall == "PASS" -> "本场景通过校验，压缩包已导出；可直接开始下一个场景"
-            else -> "本场景有未通过/警告项，详见 validation.json 与上方提示；建议按提示调整后重拍"
+            encoderErr != null -> "录制中断（${encoderErr}），已尽力导出"
+            meta.interrupted -> "切后台/退出导致录制提前停止，已尽力导出"
+            export.success -> "录制与导出完成！可拷贝或分享压缩包到电脑做选帧与位姿精修"
+            else -> "导出异常，请检查存储权限"
         }
         refreshUi()
+    }
 
-        resetSceneState()
-
-        if (activityResumed) {
-            teardownSession()
-            if (!glResumed) {
-                renderer.setDisplayRotation(displayRotation())
-                glView.onResume()
-                glResumed = true
+    private fun onShareClicked() {
+        val uri = lastExportUri
+        if (uri == null) {
+            setMessage("还没有可分享的压缩包（也可到 文件管理→下载→SceneCueCapture 拷贝）")
+            return
+        }
+        try {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/zip"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startSessionWhenReady()
-            if (session != null) {
-                setMessage("新场景已就绪：站到中间对好主体，按「设起点」")
-            }
-        } else {
-            setMessage("已保存并导出上一场景；回到本页后会自动开始新场景")
+            startActivity(Intent.createChooser(intent, "分享连续视频采集包"))
+        } catch (e: Throwable) {
+            setMessage("分享失败：${e.message}；请到 文件管理→下载→SceneCueCapture 拷贝压缩包")
         }
-    }
-
-    // ------------------------------------------------------------------ formatters
-
-    private fun evalName(label: String): String = when (label) {
-        "origin" -> "原位"
-        "left" -> "左移"
-        "right" -> "右移"
-        else -> label
-    }
-
-    private fun formatOffset(off: OriginOffset): String {
-        val dx = off.dxRight
-        val dz = off.dzForward
-        val up = -off.dyDown
-        val dxText = when {
-            abs(dx) < 0.005f -> "0.00m"
-            dx > 0f -> "右${f2(dx)}m"
-            else -> "左${f2(-dx)}m"
-        }
-        val dzText = when {
-            abs(dz) < 0.005f -> "0.00m"
-            dz > 0f -> "前${f2(dz)}m"
-            else -> "后${f2(-dz)}m"
-        }
-        val dyText = when {
-            abs(up) < 0.005f -> "0.00m"
-            up > 0f -> "上${f2(up)}m"
-            else -> "下${f2(-up)}m"
-        }
-        return "左右 $dxText 前后 $dzText 高低 $dyText 朝向 ${f1(off.rotationDeg)}°"
-    }
-
-    private fun formatOffsetShort(off: OriginOffset?): String {
-        if (off == null) return "偏移 —"
-        return "左右${f2(off.dxRight)}m/前后${f2(off.dzForward)}m/朝向${f1(off.rotationDeg)}°"
     }
 
     private fun f1(v: Float): String = String.format(Locale.US, "%.1f", v)

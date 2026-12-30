@@ -8,12 +8,14 @@ import android.util.Log
 import android.view.Surface
 import com.google.ar.core.Camera
 import com.google.ar.core.CameraConfig
+import com.google.ar.core.Coordinates2d
 import com.google.ar.core.Frame
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.NotYetAvailableException
 import com.scenecue.platform.ar.ArCoreObservationMapper
 import com.scenecue.spatial.ar.ArCoreCoordinateMath
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -27,7 +29,29 @@ internal data class LiveState(
     val frameTimestampNs: Long,
     val offset: OriginOffset?,
     val pendingBurstRemaining: Int,
-    val pendingEvalLabel: String?
+    val pendingEvalLabel: String?,
+    val isRecording: Boolean = false,
+    val recordedFrames: Int = 0,
+    val recordedTrackingFrames: Int = 0,
+    val recordedDurationSec: Float = 0f,
+    val maxStepTranslationM: Float = 0f
+)
+
+internal data class VideoStopEvent(
+    val frameCount: Int,
+    val trackingFrames: Int,
+    val droppedFrames: Int,
+    val durationSec: Float,
+    val maxStepTranslationM: Float,
+    val error: String? = null
+)
+
+private data class VideoStartRequest(
+    val outputFile: File,
+    val width: Int,
+    val height: Int,
+    val bitrateBps: Int,
+    val fps: Int
 )
 
 internal data class BurstRequest(
@@ -112,7 +136,9 @@ internal class CaptureRenderer(
     private val onLive: (LiveState) -> Unit,
     private val onCaptured: (CapturedFrame) -> Unit,
     private val onBurstDone: (BurstDoneEvent) -> Unit,
-    private val onMessage: (String) -> Unit
+    private val onMessage: (String) -> Unit,
+    private val onVideoPose: (VideoPoseRecord) -> Unit = {},
+    private val onVideoStopped: (VideoStopEvent) -> Unit = {}
 ) : GLSurfaceView.Renderer {
 
     @Volatile
@@ -136,12 +162,29 @@ internal class CaptureRenderer(
     private var quadCoords: FloatBuffer? = null
     private var quadTexCoords: FloatBuffer? = null
     private var transformedTexCoords: FloatBuffer? = null
+    private var imageQuadCoords: FloatBuffer? = null
+    private var encoderTexCoords: FloatBuffer? = null
     private var lastLivePostMs = 0L
     private var lastErrorPostMs = 0L
 
     private val lock = Any()
     private var burst: BurstRequest? = null
     private var eval: EvalRequest? = null
+    private var pendingVideoStart: VideoStartRequest? = null
+    private var pendingVideoStop: Boolean = false
+
+    // GL-thread-only video encoder state
+    private var videoEncoder: GlVideoEncoder? = null
+    private var recordWidth: Int = VIDEO_CAPTURE_WIDTH
+    private var recordHeight: Int = VIDEO_CAPTURE_HEIGHT
+    private var recordFrameIndex: Int = 0
+    private var recordTrackingFrames: Int = 0
+    private var recordDroppedFrames: Int = 0
+    private var recordFirstTsNs: Long = 0L
+    private var recordLastTsNs: Long = 0L
+    private var recordLastPtsNs: Long = 0L
+    private var recordMaxStepM: Float = 0f
+    private var lastRecordedPose: PoseWc? = null
 
     fun setSession(newSession: Session?) {
         if (session !== newSession) {
@@ -150,6 +193,37 @@ internal class CaptureRenderer(
             lastLivePostMs = 0L
         }
         session = newSession
+    }
+
+    fun startVideoRecording(
+        outputFile: File,
+        width: Int = VIDEO_CAPTURE_WIDTH,
+        height: Int = VIDEO_CAPTURE_HEIGHT,
+        bitrateBps: Int = VIDEO_CAPTURE_BITRATE_BPS,
+        fps: Int = VIDEO_CAPTURE_FPS
+    ) {
+        synchronized(lock) {
+            pendingVideoStart = VideoStartRequest(outputFile, width, height, bitrateBps, fps)
+            pendingVideoStop = false
+        }
+    }
+
+    fun stopVideoRecording() {
+        synchronized(lock) {
+            pendingVideoStop = true
+            pendingVideoStart = null
+        }
+    }
+
+    /** Immediately stop and flush the active video encoder. Must be called on the GL thread. */
+    fun stopVideoRecordingNow() {
+        synchronized(lock) {
+            pendingVideoStart = null
+            pendingVideoStop = false
+        }
+        if (videoEncoder != null) {
+            stopVideoEncoderOnGlThread(error = null)
+        }
     }
 
     fun setDisplayRotation(rotation: Int) {
@@ -195,6 +269,8 @@ internal class CaptureRenderer(
         quadCoords = createFloatBuffer(QUAD_COORDS)
         quadTexCoords = createFloatBuffer(QUAD_TEXCOORDS)
         transformedTexCoords = createFloatBuffer(FloatArray(8))
+        imageQuadCoords = createFloatBuffer(IMAGE_QUAD_TEXCOORDS)
+        encoderTexCoords = createFloatBuffer(FloatArray(8))
         displayGeometryDirty = true
     }
 
@@ -207,6 +283,7 @@ internal class CaptureRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        processPendingVideoRequestsOnGlThread()
         val s = session ?: return
         try {
             if (!resumed) {
@@ -222,6 +299,7 @@ internal class CaptureRenderer(
             val frame = s.update()
             drawBackground(frame)
             handleFrame(frame)
+            recordVideoFrameIfActive(frame)
         } catch (e: Throwable) {
             val now = SystemClock.uptimeMillis()
             if (now - lastErrorPostMs > 1500L) {
@@ -229,6 +307,172 @@ internal class CaptureRenderer(
                 onMessage("ARCore 运行异常：${e.javaClass.simpleName}: ${e.message}")
             }
         }
+    }
+
+    private fun processPendingVideoRequestsOnGlThread() {
+        val startReq: VideoStartRequest?
+        val shouldStop: Boolean
+        synchronized(lock) {
+            startReq = pendingVideoStart
+            pendingVideoStart = null
+            shouldStop = pendingVideoStop
+            pendingVideoStop = false
+        }
+        if (shouldStop && videoEncoder != null) {
+            stopVideoEncoderOnGlThread(error = null)
+        }
+        if (startReq != null) {
+            if (videoEncoder != null) {
+                stopVideoEncoderOnGlThread(error = null)
+            }
+            try {
+                val enc = GlVideoEncoder(
+                    outputFile = startReq.outputFile,
+                    width = startReq.width,
+                    height = startReq.height,
+                    bitrateBps = startReq.bitrateBps,
+                    fps = startReq.fps
+                )
+                enc.startOnGlThread()
+                videoEncoder = enc
+                recordWidth = startReq.width
+                recordHeight = startReq.height
+                recordFrameIndex = 0
+                recordTrackingFrames = 0
+                recordDroppedFrames = 0
+                recordFirstTsNs = 0L
+                recordLastTsNs = 0L
+                recordLastPtsNs = 0L
+                recordMaxStepM = 0f
+                lastRecordedPose = null
+            } catch (t: Throwable) {
+                videoEncoder = null
+                onVideoStopped(
+                    VideoStopEvent(
+                        frameCount = 0,
+                        trackingFrames = 0,
+                        droppedFrames = 0,
+                        durationSec = 0f,
+                        maxStepTranslationM = 0f,
+                        error = "${t.javaClass.simpleName}: ${t.message}"
+                    )
+                )
+            }
+        }
+    }
+
+    private fun stopVideoEncoderOnGlThread(error: String?) {
+        val enc = videoEncoder
+        videoEncoder = null
+        val frames = recordFrameIndex
+        val trackingFrames = recordTrackingFrames
+        val droppedFrames = recordDroppedFrames
+        val durationSec = if (frames > 0) recordLastPtsNs / 1_000_000_000f else 0f
+        val maxStep = recordMaxStepM
+        runCatching { enc?.stopOnGlThread() }
+            .onFailure { t -> Log.w(TAG, "stopVideoEncoderOnGlThread warning: ${t.message}") }
+        onVideoStopped(
+            VideoStopEvent(
+                frameCount = frames,
+                trackingFrames = trackingFrames,
+                droppedFrames = droppedFrames,
+                durationSec = durationSec,
+                maxStepTranslationM = maxStep,
+                error = error
+            )
+        )
+    }
+
+    private fun recordVideoFrameIfActive(frame: Frame) {
+        val enc = videoEncoder ?: return
+        val frameTs = frame.timestamp
+        if (frameTs <= 0L || frameTs == recordLastTsNs) {
+            return
+        }
+        val imgQuad = imageQuadCoords ?: return
+        val encUvs = encoderTexCoords ?: return
+
+        val ptsNs = if (recordFrameIndex == 0) {
+            recordFirstTsNs = frameTs
+            0L
+        } else {
+            val delta = frameTs - recordFirstTsNs
+            if (delta > recordLastPtsNs) delta else recordLastPtsNs + 1_000_000L
+        }
+
+        val camera = frame.camera
+        val isTracking = camera.trackingState == TrackingState.TRACKING
+        val trackingName = if (isTracking) "TRACKING" else camera.trackingState.name
+        val rawAr = if (isTracking) {
+            runCatching {
+                val p = camera.pose
+                RawArPose(p.tx(), p.ty(), p.tz(), p.qx(), p.qy(), p.qz(), p.qw())
+            }.getOrNull()
+        } else {
+            null
+        }
+        val cvPose = rawAr?.let {
+            PoseWc.fromArCore(it.tx, it.ty, it.tz, it.qx, it.qy, it.qz, it.qw)
+        }
+        val baseIntr = runCatching { mapIntrinsics(camera.imageIntrinsics) }.getOrNull()
+        val scaledIntrPair = baseIntr?.let { scaleIntrinsicsToSize(it, recordWidth, recordHeight) }
+
+        try {
+            imgQuad.position(0)
+            encUvs.position(0)
+            frame.transformCoordinates2d(
+                Coordinates2d.IMAGE_NORMALIZED,
+                imgQuad,
+                Coordinates2d.TEXTURE_NORMALIZED,
+                encUvs
+            )
+            encUvs.position(0)
+            enc.encodeFrame(ptsNs) {
+                drawWithTexCoords(encUvs)
+            }
+            GLES20.glViewport(0, 0, viewWidth, viewHeight)
+        } catch (t: Throwable) {
+            recordDroppedFrames++
+            GLES20.glViewport(0, 0, viewWidth, viewHeight)
+            val now = SystemClock.uptimeMillis()
+            if (now - lastErrorPostMs > 1500L) {
+                lastErrorPostMs = now
+                onMessage("视频编码帧失败：${t.javaClass.simpleName}: ${t.message}")
+            }
+            return
+        }
+
+        var stepTransM: Float? = null
+        var stepRotDeg: Float? = null
+        if (cvPose != null) {
+            val prev = lastRecordedPose
+            if (prev != null) {
+                stepTransM = CaptureMath.distanceM(prev, cvPose)
+                stepRotDeg = CaptureMath.rotationAngleDeg(prev, cvPose)
+                if (stepTransM > recordMaxStepM) {
+                    recordMaxStepM = stepTransM
+                }
+            }
+            lastRecordedPose = cvPose
+            recordTrackingFrames++
+        }
+
+        val rec = VideoPoseRecord(
+            frameIndex = recordFrameIndex,
+            timestampNs = frameTs,
+            videoPtsUs = ptsNs / 1000L,
+            tracking = trackingName,
+            pose = cvPose,
+            arCorePose = rawAr,
+            intrinsics = scaledIntrPair?.first,
+            intrinsicsScaled = scaledIntrPair?.second ?: false,
+            stepTranslationM = stepTransM,
+            stepRotationDeg = stepRotDeg
+        )
+        recordFrameIndex++
+        recordLastTsNs = frameTs
+        recordLastPtsNs = ptsNs
+        onVideoPose(rec)
     }
 
     private fun handleFrame(frame: Frame) {
@@ -260,7 +504,12 @@ internal class CaptureRenderer(
                     frameTimestampNs = frameTs,
                     offset = offset,
                     pendingBurstRemaining = pendingRemaining,
-                    pendingEvalLabel = pendingEvalLabel
+                    pendingEvalLabel = pendingEvalLabel,
+                    isRecording = videoEncoder != null,
+                    recordedFrames = recordFrameIndex,
+                    recordedTrackingFrames = recordTrackingFrames,
+                    recordedDurationSec = if (recordFrameIndex > 0) recordLastPtsNs / 1_000_000_000f else 0f,
+                    maxStepTranslationM = recordMaxStepM
                 )
             )
         }
@@ -481,25 +730,33 @@ internal class CaptureRenderer(
     }
 
     private fun drawBackground(frame: Frame) {
-        val prog = program
-        val coords = quadCoords
         val texCoords = quadTexCoords
         val outTexCoords = transformedTexCoords
-        if (prog == 0 || textureId == 0 || coords == null || texCoords == null || outTexCoords == null) {
+        if (texCoords == null || outTexCoords == null) {
             return
         }
-        coords.position(0)
         texCoords.position(0)
         outTexCoords.position(0)
         frame.transformDisplayUvCoords(texCoords, outTexCoords)
         outTexCoords.position(0)
+        drawWithTexCoords(outTexCoords)
+    }
+
+    private fun drawWithTexCoords(texCoords: FloatBuffer) {
+        val prog = program
+        val coords = quadCoords
+        if (prog == 0 || textureId == 0 || coords == null) {
+            return
+        }
+        coords.position(0)
+        texCoords.position(0)
         GLES20.glUseProgram(prog)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
         GLES20.glUniform1i(uTexture, 0)
         GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 0, coords)
         GLES20.glEnableVertexAttribArray(aPosition)
-        GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, 0, outTexCoords)
+        GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, 0, texCoords)
         GLES20.glEnableVertexAttribArray(aTexCoord)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisableVertexAttribArray(aPosition)
@@ -578,6 +835,15 @@ internal class CaptureRenderer(
             1f, 0f,
             0f, 1f,
             1f, 1f
+        )
+
+        // Matches QUAD_COORDS [(-1,-1), (1,-1), (-1,1), (1,1)] in ARCore IMAGE_NORMALIZED space
+        // where (0,0) is top-left and (1,1) is bottom-right, so the MP4 stays upright and uncropped.
+        private val IMAGE_QUAD_TEXCOORDS = floatArrayOf(
+            0f, 1f,
+            1f, 1f,
+            0f, 0f,
+            1f, 0f
         )
 
         private const val VERTEX_SHADER = """

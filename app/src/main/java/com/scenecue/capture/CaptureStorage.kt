@@ -19,6 +19,7 @@ import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.CRC32
 import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
@@ -255,6 +256,14 @@ internal object CaptureStorage {
         )
     }
 
+    fun writeVideoManifestJson(dir: File, meta: VideoSessionMeta) {
+        val manifest = videoManifestToJson(meta)
+        File(dir, "manifest.json").writeText(
+            jsonPretty.encodeToString(JsonObject.serializer(), manifest),
+            Charsets.UTF_8
+        )
+    }
+
     /**
      * Publishes <scene>.zip to Downloads/SceneCueCapture via MediaStore (API 29+), so it can be
      * copied from a PC or shared directly. Falls back to app external files dir.
@@ -311,7 +320,19 @@ internal object CaptureStorage {
             val buf = ByteArray(64 * 1024)
             for (rel in files) {
                 val f = File(dir, rel)
-                zos.putNextEntry(ZipEntry(rel))
+                val entry = if (rel.endsWith(".mp4", ignoreCase = true)) {
+                    // Store already-compressed H.264 MP4 directly for fast export.
+                    val crc = computeCrc32(f, buf)
+                    ZipEntry(rel).apply {
+                        method = ZipEntry.STORED
+                        size = f.length()
+                        compressedSize = f.length()
+                        this.crc = crc
+                    }
+                } else {
+                    ZipEntry(rel)
+                }
+                zos.putNextEntry(entry)
                 f.inputStream().use { input ->
                     while (true) {
                         val n = input.read(buf)
@@ -322,5 +343,17 @@ internal object CaptureStorage {
                 zos.closeEntry()
             }
         }
+    }
+
+    private fun computeCrc32(file: File, buf: ByteArray): Long {
+        val crc = CRC32()
+        file.inputStream().use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                crc.update(buf, 0, n)
+            }
+        }
+        return crc.value
     }
 }
