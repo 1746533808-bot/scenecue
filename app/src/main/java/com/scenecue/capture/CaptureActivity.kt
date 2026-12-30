@@ -16,6 +16,7 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.Surface
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
@@ -26,6 +27,9 @@ import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.CameraConfig
 import com.google.ar.core.Config
@@ -69,6 +73,7 @@ class CaptureActivity : ComponentActivity() {
     private lateinit var glView: GLSurfaceView
     private lateinit var renderer: CaptureRenderer
     private lateinit var statusView: TextView
+    private lateinit var messageView: TextView
     private lateinit var sceneNameEdit: EditText
     private lateinit var btnRecordToggle: Button
     private lateinit var btnShare: Button
@@ -120,7 +125,25 @@ class CaptureActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         setupUi()
+        hideSystemBars()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
     private fun setupUi() {
@@ -142,96 +165,111 @@ class CaptureActivity : ComponentActivity() {
 
         statusView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(0xA6000000.toInt())
-            textSize = 11.5f
+            setBackgroundColor(0x88000000.toInt())
+            textSize = 11f
             typeface = Typeface.MONOSPACE
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            maxLines = 1
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+
+        messageView = TextView(this).apply {
+            setTextColor(0xFFEEEEEE.toInt())
+            setBackgroundColor(0x88000000.toInt())
+            textSize = 10.5f
+            maxLines = 2
+            setPadding(dp(8), dp(3), dp(8), dp(3))
         }
 
         sceneNameEdit = EditText(this).apply {
             setText("scene$sceneCounter")
             hint = "场景名"
-            textSize = 13f
+            textSize = 12.5f
+            gravity = Gravity.CENTER
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
             setTextColor(Color.WHITE)
             setHintTextColor(0xFF888888.toInt())
             setBackgroundColor(0x33FFFFFF)
-            setPadding(dp(8), 0, dp(8), 0)
-            layoutParams = LinearLayout.LayoutParams(dp(120), dp(46)).apply {
-                marginStart = dp(4)
-                marginEnd = dp(4)
+            setPadding(dp(6), 0, dp(6), 0)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply {
+                bottomMargin = dp(12)
             }
         }
 
-        btnRecordToggle = actionButton("开始录制", weight = 1.8f) { onRecordToggleClicked() }
-        btnShare = actionButton("分享压缩包", weight = 1.0f) { onShareClicked() }
-        btnShare.isEnabled = false
-
-        val guideView = TextView(this).apply {
-            setTextColor(0xFFDDDDDD.toInt())
-            textSize = 10.5f
-            text = "流程：横屏拿稳，等显示 TRACKING → 按[开始录制] → 匀速慢走绕拍 20–35 秒（建议先平视一圈，再举高斜向下扫半圈）→ 按[停止并导出]。" +
-                "手机端只录原始视频与逐帧位姿（不做选帧/位姿矫正），导出 video.mp4 + poses.jsonl + manifest.json 供电脑处理。"
-            setPadding(dp(6), dp(2), dp(6), dp(4))
+        btnRecordToggle = sidebarButton("开始录制", heightDp = 72) { onRecordToggleClicked() }
+        btnShare = sidebarButton("分享", heightDp = 44) { onShareClicked() }.apply {
+            isEnabled = false
+            setBackgroundColor(0xFF333333.toInt())
+            setTextColor(Color.WHITE)
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12)
         }
 
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val viewfinderPane = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(
+                glView,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+            addView(
+                statusView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.START
+                ).apply {
+                    marginStart = dp(10)
+                    topMargin = dp(8)
+                    marginEnd = dp(10)
+                }
+            )
+            addView(
+                messageView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.START
+                ).apply {
+                    marginStart = dp(10)
+                    bottomMargin = dp(8)
+                    marginEnd = dp(10)
+                }
+            )
+        }
+
+        val sidebar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(0xEE111111.toInt())
+            setPadding(dp(10), dp(16), dp(10), dp(16))
             addView(sceneNameEdit)
             addView(btnRecordToggle)
             addView(btnShare)
         }
 
-        val controls = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xDD111111.toInt())
-            setPadding(dp(6), dp(4), dp(6), dp(6))
-            addView(guideView)
-            addView(row)
-        }
-
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        root.addView(
-            glView,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        )
-        root.addView(
-            statusView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
-            ).apply {
-                marginStart = dp(6)
-                marginEnd = dp(6)
-                topMargin = dp(6)
-            }
-        )
-        root.addView(
-            controls,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.BLACK)
+            addView(
+                viewfinderPane,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
             )
-        )
+            addView(
+                sidebar,
+                LinearLayout.LayoutParams(dp(124), ViewGroup.LayoutParams.MATCH_PARENT)
+            )
+        }
         setContentView(root)
         refreshUi()
     }
 
-    private fun actionButton(label: String, weight: Float = 1f, onClick: () -> Unit): Button = Button(this).apply {
+    private fun sidebarButton(label: String, heightDp: Int, onClick: () -> Unit): Button = Button(this).apply {
         text = label
-        textSize = 13.5f
+        textSize = 13f
         isAllCaps = false
         minWidth = 0
         minimumWidth = 0
-        setPadding(dp(10), 0, dp(10), 0)
-        layoutParams = LinearLayout.LayoutParams(0, dp(46), weight).apply {
-            marginStart = dp(4)
-            marginEnd = dp(4)
-        }
+        setPadding(dp(6), 0, dp(6), 0)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp))
         setOnClickListener { onClick() }
     }
 
@@ -245,42 +283,46 @@ class CaptureActivity : ComponentActivity() {
         val tracking = live?.tracking ?: "启动中"
         val sb = StringBuilder()
 
-        sb.append("状态: ").append(tracking)
-            .append(" | 视频 ").append(VIDEO_CAPTURE_WIDTH).append("x").append(VIDEO_CAPTURE_HEIGHT)
-            .append(" ").append(VIDEO_CAPTURE_FPS).append("fps H.264")
-            .append(" | 对焦 ").append(focusModeDesc)
-            .append(" | 深度 ").append(depthModeDesc)
-        if (tracking != "TRACKING") sb.append("（稳住手机等 TRACKING）")
+        sb.append(tracking)
+            .append(" | ")
+            .append(VIDEO_CAPTURE_WIDTH).append("x").append(VIDEO_CAPTURE_HEIGHT)
+            .append(" ").append(VIDEO_CAPTURE_FPS).append("fps")
 
-        sb.append('\n')
         if (isRecording || isStopping) {
             val frames = live?.recordedFrames ?: 0
             val trk = live?.recordedTrackingFrames ?: 0
             val pct = if (frames > 0) (100f * trk / frames) else 0f
             val dur = live?.recordedDurationSec ?: 0f
             val maxStep = live?.maxStepTranslationM ?: 0f
-            sb.append(if (isStopping) "● 正在收尾视频…" else "● 录制中 ")
-                .append(f1(dur)).append("s | ")
-                .append(frames).append(" 帧 (TRACKING ")
-                .append(f1(pct)).append("%) | 最大单步 ").append(f2(maxStep)).append("m")
+            sb.append(if (isStopping) " | ● 收尾中…" else " | ● ")
+                .append(f1(dur)).append("s · ").append(frames).append("帧")
+                .append(" (").append(f1(pct)).append("% · max ").append(f2(maxStep)).append("m)")
         } else if (isExporting) {
-            sb.append("正在打包导出压缩包…")
+            sb.append(" | 导出中…")
         } else {
             val p = live?.pose
             if (p != null) {
-                sb.append("ARCore 实时位姿(原始): x=").append(f2(p.tx))
-                    .append(" y=").append(f2(p.ty))
-                    .append(" z=").append(f2(p.tz)).append("m")
+                sb.append(" | ").append(focusModeDesc)
+                    .append(" | xyz(").append(f2(p.tx)).append(",").append(f2(p.ty)).append(",").append(f2(p.tz)).append(")")
             } else {
-                sb.append("ARCore 实时位姿: 等待跟踪…")
+                sb.append(" | ").append(focusModeDesc)
             }
         }
-
-        sb.append('\n').append("消息: ").append(lastMessage)
-        if (lastResultTitle.isNotEmpty()) {
-            sb.append('\n').append(lastResultTitle)
-        }
         statusView.text = sb.toString()
+
+        val msgText = buildString {
+            if (lastResultTitle.isNotEmpty()) append(lastResultTitle)
+            if (lastMessage.isNotEmpty()) {
+                if (isNotEmpty()) append('\n')
+                append(lastMessage)
+            }
+        }
+        if (msgText.isEmpty()) {
+            messageView.visibility = View.GONE
+        } else {
+            messageView.visibility = View.VISIBLE
+            messageView.text = msgText
+        }
 
         when {
             isStopping || isExporting -> {

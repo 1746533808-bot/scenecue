@@ -730,16 +730,40 @@ internal class CaptureRenderer(
     }
 
     private fun drawBackground(frame: Frame) {
-        val texCoords = quadTexCoords
+        val imgQuad = imageQuadCoords
         val outTexCoords = transformedTexCoords
-        if (texCoords == null || outTexCoords == null) {
+        if (imgQuad == null || outTexCoords == null || viewWidth <= 0 || viewHeight <= 0) {
             return
         }
-        texCoords.position(0)
+        // Use the exact same upright, uncropped IMAGE_NORMALIZED -> TEXTURE_NORMALIZED mapping
+        // as the video encoder, fit-centered at 16:9 so the viewfinder is strictly WYSIWYG.
+        imgQuad.position(0)
         outTexCoords.position(0)
-        frame.transformDisplayUvCoords(texCoords, outTexCoords)
+        frame.transformCoordinates2d(
+            Coordinates2d.IMAGE_NORMALIZED,
+            imgQuad,
+            Coordinates2d.TEXTURE_NORMALIZED,
+            outTexCoords
+        )
         outTexCoords.position(0)
+
+        val targetAspect = recordWidth.toFloat() / recordHeight.coerceAtLeast(1).toFloat()
+        val viewAspect = viewWidth.toFloat() / viewHeight.toFloat()
+        val vpW: Int
+        val vpH: Int
+        if (viewAspect > targetAspect) {
+            vpH = viewHeight
+            vpW = (viewHeight * targetAspect).toInt().coerceIn(1, viewWidth)
+        } else {
+            vpW = viewWidth
+            vpH = (viewWidth / targetAspect).toInt().coerceIn(1, viewHeight)
+        }
+        val vpX = (viewWidth - vpW) / 2
+        val vpY = (viewHeight - vpH) / 2
+
+        GLES20.glViewport(vpX, vpY, vpW, vpH)
         drawWithTexCoords(outTexCoords)
+        GLES20.glViewport(0, 0, viewWidth, viewHeight)
     }
 
     private fun drawWithTexCoords(texCoords: FloatBuffer) {
