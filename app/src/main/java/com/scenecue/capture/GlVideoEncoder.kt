@@ -6,6 +6,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.opengl.EGL14
 import android.opengl.EGLConfig
+import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLExt
 import android.opengl.EGLSurface
@@ -34,6 +35,8 @@ internal class GlVideoEncoder(
     private var inputSurface: Surface? = null
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var encoderEglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var ownsEncoderContext: Boolean = false
     private var trackIndex: Int = -1
     private var muxerStarted: Boolean = false
     private val bufferInfo = MediaCodec.BufferInfo()
@@ -68,10 +71,36 @@ internal class GlVideoEncoder(
             localCodec.start()
 
             val localMuxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            val eglConfig = chooseCompatibleEglConfig(currentDisplay, currentContext)
+            val eglConfig = chooseRecordableEglConfig(currentDisplay)
+            val curCfgId = IntArray(1)
+            val encCfgId = IntArray(1)
+            val gotCurId = EGL14.eglQueryContext(currentDisplay, currentContext, EGL14.EGL_CONFIG_ID, curCfgId, 0)
+            val gotEncId = EGL14.eglGetConfigAttrib(currentDisplay, eglConfig, EGL14.EGL_CONFIG_ID, encCfgId, 0)
+            val sameConfig = gotCurId && gotEncId && curCfgId[0] == encCfgId[0]
+
+            val encCtx: EGLContext
+            val ownsCtx: Boolean
+            if (sameConfig) {
+                encCtx = currentContext
+                ownsCtx = false
+            } else {
+                val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+                val sharedCtx = EGL14.eglCreateContext(currentDisplay, eglConfig, currentContext, ctxAttribs, 0)
+                if (sharedCtx == null || sharedCtx == EGL14.EGL_NO_CONTEXT) {
+                    runCatching { localMuxer.release() }
+                    runCatching { surface.release() }
+                    throw IllegalStateException("eglCreateContext(shared) failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+                }
+                encCtx = sharedCtx
+                ownsCtx = true
+            }
+
             val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
             val eglSurf = EGL14.eglCreateWindowSurface(currentDisplay, eglConfig, surface, surfaceAttribs, 0)
             if (eglSurf == null || eglSurf == EGL14.EGL_NO_SURFACE) {
+                if (ownsCtx) {
+                    runCatching { EGL14.eglDestroyContext(currentDisplay, encCtx) }
+                }
                 runCatching { localMuxer.release() }
                 runCatching { surface.release() }
                 throw IllegalStateException("eglCreateWindowSurface failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
@@ -82,6 +111,8 @@ internal class GlVideoEncoder(
             inputSurface = surface
             eglDisplay = currentDisplay
             encoderEglSurface = eglSurf
+            encoderEglContext = encCtx
+            ownsEncoderContext = ownsCtx
             trackIndex = -1
             muxerStarted = false
             started = true
@@ -101,7 +132,10 @@ internal class GlVideoEncoder(
         if (!started) return
         val display = eglDisplay
         val encSurf = encoderEglSurface
-        if (display == EGL14.EGL_NO_DISPLAY || encSurf == EGL14.EGL_NO_SURFACE) return
+        val encCtx = encoderEglContext
+        if (display == EGL14.EGL_NO_DISPLAY || encSurf == EGL14.EGL_NO_SURFACE || encCtx == EGL14.EGL_NO_CONTEXT) {
+            return
+        }
 
         val prevDisplay = EGL14.eglGetCurrentDisplay()
         val prevDraw = EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW)
@@ -110,12 +144,15 @@ internal class GlVideoEncoder(
 
         var switched = false
         try {
-            if (!EGL14.eglMakeCurrent(display, encSurf, encSurf, prevCtx)) {
+            if (!EGL14.eglMakeCurrent(display, encSurf, encSurf, encCtx)) {
                 throw IllegalStateException("eglMakeCurrent(encoder) failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
             }
             switched = true
             GLES20.glViewport(0, 0, width, height)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             drawFrame()
+            GLES20.glFlush()
             EGLExt.eglPresentationTimeANDROID(display, encSurf, ptsNs)
             EGL14.eglSwapBuffers(display, encSurf)
         } finally {
@@ -213,7 +250,13 @@ internal class GlVideoEncoder(
         if (display != EGL14.EGL_NO_DISPLAY && encSurf != EGL14.EGL_NO_SURFACE) {
             runCatching { EGL14.eglDestroySurface(display, encSurf) }
         }
+        val encCtx = encoderEglContext
+        if (ownsEncoderContext && display != EGL14.EGL_NO_DISPLAY && encCtx != EGL14.EGL_NO_CONTEXT) {
+            runCatching { EGL14.eglDestroyContext(display, encCtx) }
+        }
         encoderEglSurface = EGL14.EGL_NO_SURFACE
+        encoderEglContext = EGL14.EGL_NO_CONTEXT
+        ownsEncoderContext = false
         eglDisplay = EGL14.EGL_NO_DISPLAY
 
         codec?.let { c ->
@@ -236,28 +279,16 @@ internal class GlVideoEncoder(
         inputSurface = null
     }
 
-    private fun chooseCompatibleEglConfig(
-        display: EGLDisplay,
-        context: android.opengl.EGLContext
-    ): EGLConfig {
-        val cfgId = IntArray(1)
-        val gotId = EGL14.eglQueryContext(display, context, EGL14.EGL_CONFIG_ID, cfgId, 0)
+    /**
+     * Always choose an RGBA8888 window EGLConfig (preferring EGL_RECORDABLE_ANDROID=1) for
+     * MediaCodec's input Surface. Never blindly reuse a non-recordable RGB565 GLSurfaceView
+     * config, which produces striped/corrupted H.264 output on some Android GPU drivers.
+     */
+    private fun chooseRecordableEglConfig(display: EGLDisplay): EGLConfig {
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
 
-        if (gotId && cfgId[0] > 0) {
-            val byIdAttribs = intArrayOf(
-                EGL14.EGL_CONFIG_ID, cfgId[0],
-                EGL14.EGL_NONE
-            )
-            if (EGL14.eglChooseConfig(display, byIdAttribs, 0, configs, 0, 1, numConfigs, 0) &&
-                numConfigs[0] > 0 && configs[0] != null
-            ) {
-                return configs[0]!!
-            }
-        }
-
-        val fallbackAttribs = intArrayOf(
+        val recordableRgbaAttribs = intArrayOf(
             EGL14.EGL_RED_SIZE, 8,
             EGL14.EGL_GREEN_SIZE, 8,
             EGL14.EGL_BLUE_SIZE, 8,
@@ -267,7 +298,22 @@ internal class GlVideoEncoder(
             EGL_RECORDABLE_ANDROID, 1,
             EGL14.EGL_NONE
         )
-        if (EGL14.eglChooseConfig(display, fallbackAttribs, 0, configs, 0, 1, numConfigs, 0) &&
+        if (EGL14.eglChooseConfig(display, recordableRgbaAttribs, 0, configs, 0, 1, numConfigs, 0) &&
+            numConfigs[0] > 0 && configs[0] != null
+        ) {
+            return configs[0]!!
+        }
+
+        val rgbaAttribs = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_NONE
+        )
+        if (EGL14.eglChooseConfig(display, rgbaAttribs, 0, configs, 0, 1, numConfigs, 0) &&
             numConfigs[0] > 0 && configs[0] != null
         ) {
             return configs[0]!!

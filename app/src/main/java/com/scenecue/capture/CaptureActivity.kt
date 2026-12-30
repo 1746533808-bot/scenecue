@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Build
@@ -46,6 +47,9 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import javax.microedition.khronos.egl.EGL10
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.egl.EGLDisplay
 import kotlin.math.abs
 
 /**
@@ -131,6 +135,7 @@ class CaptureActivity : ComponentActivity() {
 
         glView = GLSurfaceView(this).apply {
             setEGLContextClientVersion(2)
+            setEGLConfigChooser(RecordableEglConfigChooser())
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         }
@@ -654,8 +659,9 @@ class CaptureActivity : ComponentActivity() {
                     maxStepTranslationM = maxOf(ev.maxStepTranslationM, writtenMaxStepM)
                 )
                 CaptureStorage.writeVideoManifestJson(dir, finalMeta)
+                val frameCheck = verifyDecodedFirstFrame(File(dir, finalMeta.videoFile))
                 val export = CaptureStorage.exportZip(appContext, dir)
-                mainHandler.post { onVideoFinalized(finalMeta, export, ev.error) }
+                mainHandler.post { onVideoFinalized(finalMeta, export, ev.error, frameCheck) }
             } catch (t: Throwable) {
                 mainHandler.post {
                     isExporting = false
@@ -666,7 +672,34 @@ class CaptureActivity : ComponentActivity() {
         }
     }
 
-    private fun onVideoFinalized(meta: VideoSessionMeta, export: ExportResult, encoderErr: String?) {
+    private fun verifyDecodedFirstFrame(videoFile: File): String {
+        if (!videoFile.exists() || videoFile.length() == 0L) {
+            return "首帧校验失败（文件为空）"
+        }
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(videoFile.absolutePath)
+            val bmp = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            if (bmp != null) {
+                val info = "首帧校验通过 (${bmp.width}x${bmp.height})"
+                bmp.recycle()
+                info
+            } else {
+                "首帧校验失败（无法解码）"
+            }
+        } catch (t: Throwable) {
+            "首帧校验异常（${t.javaClass.simpleName}）"
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun onVideoFinalized(
+        meta: VideoSessionMeta,
+        export: ExportResult,
+        encoderErr: String?,
+        frameCheck: String
+    ) {
         isExporting = false
         sceneDir = null
         sceneCounter++
@@ -678,7 +711,7 @@ class CaptureActivity : ComponentActivity() {
         }
         val pct = if (meta.frameCount > 0) (100f * meta.trackingFrameCount / meta.frameCount) else 0f
         val exportLabel = if (export.success) "已导出：${export.displayPath}" else "导出失败：${export.error ?: "未知错误"}"
-        lastResultTitle = "${meta.sceneId} | ${f1(meta.durationSec)}s · ${meta.frameCount}帧 (TRACKING ${f1(pct)}%) | $exportLabel"
+        lastResultTitle = "${meta.sceneId} | ${f1(meta.durationSec)}s · ${meta.frameCount}帧 (TRACKING ${f1(pct)}%) | $frameCheck | $exportLabel"
         lastMessage = when {
             encoderErr != null -> "录制中断（${encoderErr}），已尽力导出"
             meta.interrupted -> "切后台/退出导致录制提前停止，已尽力导出"
@@ -708,4 +741,65 @@ class CaptureActivity : ComponentActivity() {
 
     private fun f1(v: Float): String = String.format(Locale.US, "%.1f", v)
     private fun f2(v: Float): String = String.format(Locale.US, "%.2f", v)
+}
+
+/**
+ * Chooses an RGBA8888 window EGLConfig with EGL_RECORDABLE_ANDROID=1 (falling back to RGBA8888)
+ * so GLSurfaceView preview and MediaCodec Surface share the exact same recordable format.
+ */
+private class RecordableEglConfigChooser : GLSurfaceView.EGLConfigChooser {
+    override fun chooseConfig(egl: EGL10, display: EGLDisplay): EGLConfig {
+        val recordableAttribs = intArrayOf(
+            EGL10.EGL_RED_SIZE, 8,
+            EGL10.EGL_GREEN_SIZE, 8,
+            EGL10.EGL_BLUE_SIZE, 8,
+            EGL10.EGL_ALPHA_SIZE, 8,
+            EGL10.EGL_DEPTH_SIZE, 0,
+            EGL10.EGL_STENCIL_SIZE, 0,
+            EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+            EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
+            EGL_RECORDABLE_ANDROID, 1,
+            EGL10.EGL_NONE
+        )
+        chooseFirst(egl, display, recordableAttribs)?.let { return it }
+
+        val rgbaAttribs = intArrayOf(
+            EGL10.EGL_RED_SIZE, 8,
+            EGL10.EGL_GREEN_SIZE, 8,
+            EGL10.EGL_BLUE_SIZE, 8,
+            EGL10.EGL_ALPHA_SIZE, 8,
+            EGL10.EGL_DEPTH_SIZE, 0,
+            EGL10.EGL_STENCIL_SIZE, 0,
+            EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+            EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
+            EGL10.EGL_NONE
+        )
+        chooseFirst(egl, display, rgbaAttribs)?.let { return it }
+
+        val minimalAttribs = intArrayOf(
+            EGL10.EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+            EGL10.EGL_SURFACE_TYPE, EGL10.EGL_WINDOW_BIT,
+            EGL10.EGL_NONE
+        )
+        return chooseFirst(egl, display, minimalAttribs)
+            ?: throw IllegalStateException("No compatible EGLConfig found for GLSurfaceView")
+    }
+
+    private fun chooseFirst(egl: EGL10, display: EGLDisplay, attribs: IntArray): EGLConfig? {
+        val numConfigs = IntArray(1)
+        if (!egl.eglChooseConfig(display, attribs, null, 0, numConfigs) || numConfigs[0] <= 0) {
+            return null
+        }
+        val configs = arrayOfNulls<EGLConfig>(1)
+        return if (egl.eglChooseConfig(display, attribs, configs, 1, numConfigs) && numConfigs[0] > 0) {
+            configs[0]
+        } else {
+            null
+        }
+    }
+
+    companion object {
+        private const val EGL_OPENGL_ES2_BIT = 4
+        private const val EGL_RECORDABLE_ANDROID = 0x3142
+    }
 }
