@@ -12,8 +12,8 @@ android {
         applicationId = "com.scenecue"
         minSdk = 24
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.4-g1.5"
+        versionCode = 6
+        versionName = "0.5-g2-debug"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a")

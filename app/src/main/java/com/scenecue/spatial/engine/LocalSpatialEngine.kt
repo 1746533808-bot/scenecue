@@ -50,8 +50,8 @@ import java.util.ArrayDeque
 import com.scenecue.spatial.core.CloudPoint
 import com.scenecue.spatial.core.ColoredPointCloud
 import com.scenecue.spatial.core.DepthBackprojector
-import com.scenecue.spatial.core.OcclusionDecisionKind
-import com.scenecue.spatial.core.OcclusionDecisionRunner
+import com.scenecue.spatial.core.FloorPlaneEstimate
+import com.scenecue.spatial.core.FloorPlaneEstimator
 import com.scenecue.spatial.core.RenderOptions
 import com.scenecue.spatial.core.VirtualViewRenderer
 import java.util.Locale
@@ -64,6 +64,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlin.math.acos
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
@@ -123,6 +124,8 @@ class LocalSpatialEngine(
     private var keyframesSincePlan: Int = 0
     private var subjectMissFrames: Int = 0
     private var subjectConfidence: Float = 0f
+    private var latestSceneCloud: ColoredPointCloud? = null
+    private var latestGroundMap: CoreTraversabilityMap? = null
     private var latestPlanes: List<DetectedPlane> = emptyList()
     private var latestCameraPose: Pose? = null
     private var latestObservation: SpatialObservationFrame? = null
@@ -166,6 +169,8 @@ class LocalSpatialEngine(
             keyframesSincePlan = 0
             subjectMissFrames = 0
             subjectConfidence = 0f
+            latestSceneCloud = null
+            latestGroundMap = null
             latestPlanes = emptyList()
             latestCameraPose = null
             latestObservation = null
@@ -213,6 +218,8 @@ class LocalSpatialEngine(
                 recentObservations.clear()
                 estimatedSubjectWorld = null
                 plannedSubjectWorld = null
+                latestSceneCloud = null
+                latestGroundMap = null
                 latestObservation = null
                 subjectConfidence = 0f
                 needsReplan = true
@@ -315,6 +322,8 @@ class LocalSpatialEngine(
                 if (estimatedSubjectWorld == null || subjectMissFrames >= MAX_SUBJECT_MISS_FRAMES) {
                     estimatedSubjectWorld = null
                     plannedSubjectWorld = null
+                    latestSceneCloud = null
+                    latestGroundMap = null
                     candidates = emptyList()
                     activeCandidateId = null
                     candidateWaypoints.clear()
@@ -350,13 +359,9 @@ class LocalSpatialEngine(
         camPose: Pose
     ) {
         if (loadDegradeLevel >= 2) return
-        val depthBuf = frame.depth ?: return
         val intr = frame.intrinsics
-        if (candidates.isEmpty() || depthBuf.width <= 0 || depthBuf.height <= 0) return
+        if (candidates.isEmpty() || intr.width <= 0 || intr.height <= 0) return
 
-        val decodedRgb = frame.keyframeRgbJpeg?.let { bytes ->
-            runCatching { rgbDecoder?.invoke(bytes) }.getOrNull()
-        }
         val cameraModel = CoreCameraModel(
             fx = intr.fx,
             fy = intr.fy,
@@ -365,138 +370,20 @@ class LocalSpatialEngine(
             width = intr.width,
             height = intr.height
         )
-        val sourcePoseWc = CorePoseWC.fromQuaternion(
-            camPose.tx, camPose.ty, camPose.tz,
-            camPose.qx, camPose.qy, camPose.qz, camPose.qw
-        )
-        val rgbd = CoreRgbdFrame(
-            frameId = frame.frameId,
-            pose = sourcePoseWc,
-            intrinsics = cameraModel,
-            depthWidth = depthBuf.width,
-            depthHeight = depthBuf.height,
-            depthMm = depthBuf.copyDepthMm(),
-            confidence = depthBuf.copyConfidence(),
-            rgbArgb = decodedRgb?.argb,
-            rgbWidth = decodedRgb?.width ?: 0,
-            rgbHeight = decodedRgb?.height ?: 0
-        )
-        val stride = if (depthBuf.width >= 320) 2 else 1
-        val rawPoints = DepthBackprojector.backproject(rgbd, sampleStride = stride)
-        if (rawPoints.isEmpty()) return
 
-        // Tag points whose 2D projection lies inside the primary subject box as TARGET_OBJECT_ID
-        val primarySubject = frame.subjects2D.firstOrNull { it.isUserSelected }
-            ?: frame.subjects2D.maxByOrNull { (it.box.right - it.box.left) * (it.box.bottom - it.box.top) * it.confidence }
-        val invSourcePose = sourcePoseWc.inverse()
-        val taggedPoints: List<CloudPoint> = if (primarySubject != null) {
-            val box = primarySubject.box
-            rawPoints.map { pt ->
-                val pc = invSourcePose.transformPoint(pt.position)
-                val proj = cameraModel.project(pc)
-                val inBox = proj != null &&
-                    (proj.u / cameraModel.width) in box.left..box.right &&
-                    (proj.v / cameraModel.height) in box.top..box.bottom
-                if (inBox) pt.copy(objectId = TARGET_OBJECT_ID) else pt
-            }
-        } else {
-            rawPoints
-        }
-
-        val cloud = ColoredPointCloud(
-            points = taggedPoints,
-            pointSizeMeters = 0.04f,
-            sourceFrameIds = listOf(frame.frameId)
-        )
+        // Prefer the multi-frame fused scene model built during replanning; only fall back to
+        // back-projecting the current frame when no fused model is available yet. Re-rendering
+        // never replaces the ground-constrained candidate list produced by replanLocked.
+        val cloud: ColoredPointCloud = latestSceneCloud?.takeIf { it.points.isNotEmpty() }
+            ?: buildSingleFrameCloud(frame, camPose, cameraModel)
+            ?: return
 
         val previewW = PREVIEW_WIDTH
         val previewH = PREVIEW_HEIGHT
-        val subjectWorld = estimatedSubjectWorld
-
-        // Try deterministic :spatial-core OcclusionDecisionRunner (V/O/U visibility + keep-position baseline)
-        if (primarySubject != null && subjectWorld != null && taggedPoints.any { it.objectId == TARGET_OBJECT_ID }) {
-            val decision = runCatching {
-                OcclusionDecisionRunner.decide(
-                    sceneCloud = cloud,
-                    targetObjectIds = setOf(TARGET_OBJECT_ID),
-                    targetWorld = CoreVec3(subjectWorld.x, subjectWorld.y, subjectWorld.z),
-                    currentPose = sourcePoseWc,
-                    sourceCamera = cameraModel,
-                    framing = FramingTarget(minTargetPixels = 12, minConservativeVisibility = 0.45f),
-                    renderWidth = previewW,
-                    renderHeight = previewH,
-                    renderOptions = RenderOptions(maxSplatRadiusPx = 2)
-                )
-            }.getOrNull()
-
-            if (decision != null && decision.kind != OcclusionDecisionKind.NO_SOLUTION &&
-                decision.plan.accepted.isNotEmpty()
-            ) {
-                val evaluatedTop = decision.plan.accepted.take(3)
-                val newCandidates = mutableListOf<CandidateSummary>()
-                val rendered = mutableListOf<RenderedCandidate>()
-                for (eval in evaluatedTop) {
-                    val pose = poseWcToContractPose(eval.pose)
-                    val summary = CandidateSummary(
-                        candidateId = eval.id,
-                        pose = pose,
-                        score = eval.score.coerceIn(0f, 1f),
-                        visibility = eval.visibility.conservativeVisibility.coerceIn(0f, 1f),
-                        framingScore = (eval.framing?.framingScore ?: 0.7f).coerceIn(0f, 1f),
-                        confidence = eval.render.sceneView.previewConfidence.coerceIn(0f, 1f),
-                        movementCost = eval.movementCost.coerceIn(0f, 1f),
-                        unknownRatio = eval.visibility.unknownRatio.coerceIn(0f, 1f)
-                    )
-                    newCandidates += summary
-                    val jpegBytes = previewJpegEncoder?.let { encoder ->
-                        runCatching { encoder(eval.render.sceneView.exportDebugArgb(), previewW, previewH) }.getOrNull()
-                    } ?: ByteArray(0)
-                    rendered += RenderedCandidate(
-                        summary = summary,
-                        previewJpeg = jpegBytes,
-                        width = previewW,
-                        height = previewH
-                    )
-                }
-                if (newCandidates.isNotEmpty()) {
-                    candidates = newCandidates
-                    activeCandidateId = decision.recommendedCandidate?.id ?: newCandidates.first().candidateId
-                    if (decision.kind == OcclusionDecisionKind.KEEP_POSITION) {
-                        val active = newCandidates.firstOrNull { it.candidateId == activeCandidateId } ?: newCandidates.first()
-                        _guidanceState.value = SpatialGuidanceState(
-                            mapVersion = mapVersion,
-                            tracking = TrackingStatus.TRACKING,
-                            phase = GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE,
-                            mapCoverageConfidence = active.confidence,
-                            activeCandidate = active,
-                            alternatives = newCandidates.filterNot { it.candidateId == active.candidateId },
-                            navigation = computeNavigationCommand(camPose, active.pose).copy(
-                                primaryActionText = "原位已满足（可见 ${(active.visibility * 100).toInt()}%），无需移动"
-                            ),
-                            degradeReason = null
-                        )
-                    } else {
-                        updateNavigationLocked(camPose, _guidanceState.value.mapCoverageConfidence.coerceAtLeast(0.1f))
-                    }
-                    _previewPackets.tryEmit(
-                        VirtualPreviewPacket(
-                            mapVersion = mapVersion,
-                            shotId = currentGoal?.shotId ?: "default",
-                            isSimulatedPreview = true,
-                            candidates = rendered
-                        )
-                    )
-                    return
-                }
-            }
-        }
-
-        // Fallback: render top heuristic candidates with :spatial-core VirtualViewRenderer
-        val topCandidates = candidates.take(3)
         val updatedById = LinkedHashMap<String, CandidateSummary>()
         val rendered = mutableListOf<RenderedCandidate>()
 
-        for (candidate in topCandidates) {
+        for (candidate in candidates.take(3)) {
             val candPoseWc = CorePoseWC.fromQuaternion(
                 candidate.pose.tx, candidate.pose.ty, candidate.pose.tz,
                 candidate.pose.qx, candidate.pose.qy, candidate.pose.qz, candidate.pose.qw
@@ -525,7 +412,8 @@ class LocalSpatialEngine(
         }
 
         if (rendered.isEmpty()) return
-        candidates = candidates.map { updatedById[it.candidateId] ?: it }
+        val order = candidates.map { updatedById[it.candidateId] ?: it }
+        candidates = order
         updateNavigationLocked(camPose, _guidanceState.value.mapCoverageConfidence.coerceAtLeast(0.1f))
         _previewPackets.tryEmit(
             VirtualPreviewPacket(
@@ -534,6 +422,59 @@ class LocalSpatialEngine(
                 isSimulatedPreview = true,
                 candidates = rendered
             )
+        )
+    }
+
+    private fun buildSingleFrameCloud(
+        frame: SpatialObservationFrame,
+        camPose: Pose,
+        cameraModel: CoreCameraModel
+    ): ColoredPointCloud? {
+        val depthBuf = frame.depth ?: return null
+        if (depthBuf.width <= 0 || depthBuf.height <= 0) return null
+        val decodedRgb = frame.keyframeRgbJpeg?.let { bytes ->
+            runCatching { rgbDecoder?.invoke(bytes) }.getOrNull()
+        }
+        val sourcePoseWc = CorePoseWC.fromQuaternion(
+            camPose.tx, camPose.ty, camPose.tz,
+            camPose.qx, camPose.qy, camPose.qz, camPose.qw
+        )
+        val rgbd = CoreRgbdFrame(
+            frameId = frame.frameId,
+            pose = sourcePoseWc,
+            intrinsics = cameraModel,
+            depthWidth = depthBuf.width,
+            depthHeight = depthBuf.height,
+            depthMm = depthBuf.copyDepthMm(),
+            confidence = depthBuf.copyConfidence(),
+            rgbArgb = decodedRgb?.argb,
+            rgbWidth = decodedRgb?.width ?: 0,
+            rgbHeight = decodedRgb?.height ?: 0
+        )
+        val stride = if (depthBuf.width >= 320) 2 else 1
+        val rawPoints = DepthBackprojector.backproject(rgbd, sampleStride = stride)
+        if (rawPoints.isEmpty()) return null
+
+        val primarySubject = frame.subjects2D.firstOrNull { it.isUserSelected }
+            ?: frame.subjects2D.maxByOrNull { (it.box.right - it.box.left) * (it.box.bottom - it.box.top) * it.confidence }
+        val taggedPoints: List<CloudPoint> = if (primarySubject != null) {
+            val box = primarySubject.box
+            val invSourcePose = sourcePoseWc.inverse()
+            rawPoints.map { pt ->
+                val pc = invSourcePose.transformPoint(pt.position)
+                val proj = cameraModel.project(pc)
+                val inBox = proj != null &&
+                    (proj.u / cameraModel.width) in box.left..box.right &&
+                    (proj.v / cameraModel.height) in box.top..box.bottom
+                if (inBox) pt.copy(objectId = TARGET_OBJECT_ID) else pt
+            }
+        } else {
+            rawPoints
+        }
+        return ColoredPointCloud(
+            points = taggedPoints,
+            pointSizeMeters = 0.04f,
+            sourceFrameIds = listOf(frame.frameId)
         )
     }
 
@@ -770,6 +711,8 @@ class LocalSpatialEngine(
         )
         val model = sceneResult.model
         if (model == null) {
+            latestSceneCloud = null
+            latestGroundMap = null
             candidates = emptyList()
             activeCandidateId = null
             plannedSubjectWorld = null
@@ -780,6 +723,7 @@ class LocalSpatialEngine(
             )
             return
         }
+        latestSceneCloud = model.cloud
 
         val pointsPerObject = model.cloud.points.groupingBy { it.objectId }.eachCount()
         val dualRequired = goal?.targetSubjectIds?.size?.let { it >= 2 } == true ||
@@ -813,7 +757,8 @@ class LocalSpatialEngine(
 
         val currentCorePose = camPose.toCorePose()
         val sourceCamera = frameInputs.last().rgbd.intrinsics
-        val groundMap = buildGroundMap(model.cloud)
+        val groundMap = buildGroundMap(model.cloud, camPose)
+        latestGroundMap = groundMap
         val maxWalkPathMeters = maximumWalkPathMeters(goal)
         val planningResult = runCatching {
             if (useDualToric && targetA != null && targetB != null) {
@@ -1087,6 +1032,9 @@ class LocalSpatialEngine(
         val sourceWidth = frame.depthAlignment?.sourceWidth?.takeIf { it > 0 } ?: depth.width
         val sourceHeight = frame.depthAlignment?.sourceHeight?.takeIf { it > 0 } ?: depth.height
         val confidenceUsable = hasUsableDepthConfidence(frame)
+        val decodedRgb = frame.keyframeRgbJpeg?.let { bytes ->
+            runCatching { rgbDecoder?.invoke(bytes) }.getOrNull()
+        }
         val rgbd = CoreRgbdFrame(
             frameId = frame.frameId,
             pose = corePose,
@@ -1095,6 +1043,9 @@ class LocalSpatialEngine(
             depthHeight = depth.height,
             depthMm = depth.copyDepthMm(),
             confidence = if (confidenceUsable) depth.copyConfidence() else null,
+            rgbArgb = decodedRgb?.argb,
+            rgbWidth = decodedRgb?.width ?: 0,
+            rgbHeight = decodedRgb?.height ?: 0,
             sourceDepthWidth = sourceWidth.coerceAtMost(depth.width),
             sourceDepthHeight = sourceHeight.coerceAtMost(depth.height),
             minConfidence = if (confidenceUsable) MIN_DEPTH_CONFIDENCE else 0f
@@ -1315,12 +1266,28 @@ class LocalSpatialEngine(
     }
 
     private fun buildGroundMap(
-        sceneCloud: com.scenecue.spatial.core.ColoredPointCloud
+        sceneCloud: com.scenecue.spatial.core.ColoredPointCloud,
+        camPose: Pose
     ): CoreTraversabilityMap? {
         val floor = latestPlanes
             .filter { it.orientation == PlaneOrientation.HORIZONTAL_UPWARD }
             .maxByOrNull { min(it.extentX, it.extentZ) }
-            ?: return null
+        if (floor != null) {
+            buildPlaneGroundMap(floor, sceneCloud)?.let { return it }
+        }
+        // ARCore plane finding is often slow or unavailable on low-texture / small scenes.
+        // Fall back to a conservative gravity-aligned floor estimate from the fused point cloud.
+        val estimate = FloorPlaneEstimator.estimate(
+            points = sceneCloud.points,
+            cameraPose = camPose.toCorePose()
+        ) ?: return null
+        return buildEstimatedGroundMap(estimate, sceneCloud, camPose)
+    }
+
+    private fun buildPlaneGroundMap(
+        floor: DetectedPlane,
+        sceneCloud: com.scenecue.spatial.core.ColoredPointCloud
+    ): CoreTraversabilityMap? {
         val safeRadius = min(floor.extentX, floor.extentZ) * 0.45f - STANDING_CLEARANCE_METERS
         if (safeRadius < MIN_KNOWN_FLOOR_RADIUS_M) return null
         val cellSize = GROUND_CELL_SIZE_M
@@ -1338,15 +1305,15 @@ class LocalSpatialEngine(
                 }
             }
         }
-        for (point in sceneCloud.points) {
-            val heightAboveFloor = point.position.y - floor.centerPose.ty
-            if (heightAboveFloor !in MIN_WALK_OBSTACLE_HEIGHT_M..MAX_WALK_OBSTACLE_HEIGHT_M) continue
-            val ix = floor((point.position.x - originX) / cellSize).toInt()
-            val iy = floor((point.position.z - originZ) / cellSize).toInt()
-            if (ix in 0 until cells && iy in 0 until cells) {
-                states[iy * cells + ix] = GroundCell.OCCUPIED.code
-            }
-        }
+        markObstacles(
+            sceneCloud = sceneCloud,
+            floorY = floor.centerPose.ty,
+            originX = originX,
+            originZ = originZ,
+            cellSize = cellSize,
+            cells = cells,
+            states = states
+        )
         return CoreTraversabilityMap(
             originX = originX,
             originZ = originZ,
@@ -1356,6 +1323,112 @@ class LocalSpatialEngine(
             height = cells,
             states = states
         )
+    }
+
+    private fun buildEstimatedGroundMap(
+        estimate: FloorPlaneEstimate,
+        sceneCloud: com.scenecue.spatial.core.ColoredPointCloud,
+        camPose: Pose
+    ): CoreTraversabilityMap? {
+        val cellSize = GROUND_CELL_SIZE_M
+        val extent = max(estimate.extentX, estimate.extentZ)
+        val radius = max(ESTIMATED_MIN_GROUND_RADIUS_M, extent * 0.5f + cellSize)
+            .coerceAtMost(ESTIMATED_MAX_GROUND_RADIUS_M)
+        val cells = (radius * 2f / cellSize).toInt().coerceIn(6, MAX_GROUND_MAP_CELLS)
+        val span = cells * cellSize
+        val originX = camPose.tx - span * 0.5f
+        val originZ = camPose.tz - span * 0.5f
+        val states = ByteArray(cells * cells) { GroundCell.UNKNOWN.code }
+        val freeRadius = STANDING_CLEARANCE_METERS + cellSize * 1.4f
+        for (point in sceneCloud.points) {
+            if (abs(point.position.y - estimate.floorY) > ESTIMATED_FLOOR_TOLERANCE_M) continue
+            stampFree(
+                centerX = point.position.x,
+                centerZ = point.position.z,
+                radius = freeRadius,
+                originX = originX,
+                originZ = originZ,
+                cellSize = cellSize,
+                cells = cells,
+                states = states
+            )
+        }
+        markObstacles(
+            sceneCloud = sceneCloud,
+            floorY = estimate.floorY,
+            originX = originX,
+            originZ = originZ,
+            cellSize = cellSize,
+            cells = cells,
+            states = states
+        )
+        // The user is standing at the camera position; keep a small safe disc around it after
+        // obstacle marking so a path can start there even when the floor below is not visible.
+        stampFree(
+            centerX = camPose.tx,
+            centerZ = camPose.tz,
+            radius = ESTIMATED_CAMERA_SAFE_RADIUS_M,
+            originX = originX,
+            originZ = originZ,
+            cellSize = cellSize,
+            cells = cells,
+            states = states
+        )
+        return CoreTraversabilityMap(
+            originX = originX,
+            originZ = originZ,
+            floorY = estimate.floorY,
+            cellSize = cellSize,
+            width = cells,
+            height = cells,
+            states = states
+        )
+    }
+
+    private fun markObstacles(
+        sceneCloud: com.scenecue.spatial.core.ColoredPointCloud,
+        floorY: Float,
+        originX: Float,
+        originZ: Float,
+        cellSize: Float,
+        cells: Int,
+        states: ByteArray
+    ) {
+        for (point in sceneCloud.points) {
+            val heightAboveFloor = point.position.y - floorY
+            if (heightAboveFloor !in MIN_WALK_OBSTACLE_HEIGHT_M..MAX_WALK_OBSTACLE_HEIGHT_M) continue
+            val ix = floor((point.position.x - originX) / cellSize).toInt()
+            val iy = floor((point.position.z - originZ) / cellSize).toInt()
+            if (ix in 0 until cells && iy in 0 until cells) {
+                states[iy * cells + ix] = GroundCell.OCCUPIED.code
+            }
+        }
+    }
+
+    private fun stampFree(
+        centerX: Float,
+        centerZ: Float,
+        radius: Float,
+        originX: Float,
+        originZ: Float,
+        cellSize: Float,
+        cells: Int,
+        states: ByteArray
+    ) {
+        val radiusCells = ceil(radius / cellSize).toInt()
+        val centerIx = floor((centerX - originX) / cellSize).toInt()
+        val centerIz = floor((centerZ - originZ) / cellSize).toInt()
+        for (iz in (centerIz - radiusCells)..(centerIz + radiusCells)) {
+            if (iz !in 0 until cells) continue
+            for (ix in (centerIx - radiusCells)..(centerIx + radiusCells)) {
+                if (ix !in 0 until cells) continue
+                val dx = originX + (ix + 0.5f) * cellSize - centerX
+                val dz = originZ + (iz + 0.5f) * cellSize - centerZ
+                if (dx * dx + dz * dz <= radius * radius) {
+                    states[iz * cells + ix] = GroundCell.FREE.code
+                }
+            }
+        }
     }
 
     private fun framingTarget(goal: ShotSpatialGoal?): FramingTarget = when (goal?.shotType) {
@@ -1590,6 +1663,10 @@ class LocalSpatialEngine(
         private const val MIN_KNOWN_FLOOR_RADIUS_M = 0.60f
         private const val GROUND_CELL_SIZE_M = 0.25f
         private const val MAX_GROUND_MAP_CELLS = 64
+        private const val ESTIMATED_FLOOR_TOLERANCE_M = 0.10f
+        private const val ESTIMATED_MIN_GROUND_RADIUS_M = 1.20f
+        private const val ESTIMATED_MAX_GROUND_RADIUS_M = 2.50f
+        private const val ESTIMATED_CAMERA_SAFE_RADIUS_M = 0.65f
         private const val MIN_WALK_OBSTACLE_HEIGHT_M = 0.20f
         private const val MAX_WALK_OBSTACLE_HEIGHT_M = 1.90f
         private const val REDUNDANCY_SCORE_WEIGHT = 0.08f

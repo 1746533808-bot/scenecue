@@ -161,6 +161,9 @@ class LiveViewModel(
     private val directorStepPolicy = DirectorStepPolicy()
     private var trackedDirectorShotId: String? = null
     private var lastLoggedAdviceSignature: String? = null
+    private val spatialStageRequired: Boolean = runCatching {
+        ArCoreCapabilityProbe(context).probeAvailability().tier != SpatialTier.UNSUPPORTED
+    }.getOrDefault(false)
     private var lastLoggedSpatialSignature: String? = null
     private var suppressedAnalysis: LiveAnalysis? = null
     private var spatialPositionConfirmed: Boolean = false
@@ -263,9 +266,12 @@ class LiveViewModel(
                         )
                     )
                 }
+                val spatialUnavailable = guidance.phase == GuidancePhase.INACTIVE &&
+                    _ui.value.spatialPositionPending
                 if (!spatialPositionConfirmed &&
                     (guidance.phase == GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE ||
-                        guidance.phase == GuidancePhase.NO_VALID_CANDIDATE)
+                        guidance.phase == GuidancePhase.NO_VALID_CANDIDATE ||
+                        spatialUnavailable)
                 ) {
                     spatialPositionConfirmed = true
                     _ui.update { it.copy(spatialPositionPending = false) }
@@ -1341,7 +1347,7 @@ class LiveViewModel(
     }
 
     private fun confirmCurrentStepInternal(announce: Boolean) {
-        val spatialStage = !spatialPositionConfirmed
+        val spatialStage = spatialStageRequired && !spatialPositionConfirmed
         container.sessionLogger.log(
             if (spatialStage) "confirm_step_rejected_spatial" else "confirm_step",
             mapOf(
@@ -1412,7 +1418,7 @@ class LiveViewModel(
         val suppressConfirmed = analysis != null && analysis === suppressedAnalysis
         val imuForAdvice = perceptionController.latestImu ?: _ui.value.imuAttitude
         if (_ui.value.project != null && director.shotId != null &&
-            !spatialPositionConfirmed && !suppressConfirmed
+            spatialStageRequired && !spatialPositionConfirmed && !suppressConfirmed
         ) {
             val spatialAdvice = "先完成 AR 实景走位，再回来构图"
             _ui.update {
@@ -1548,7 +1554,7 @@ class LiveViewModel(
         val intent = DialogueIntentRouter.route(text)
         updateOrientationPreference(text)
         if (intent == DialogueIntent.CONFIRM_READY) {
-            val wasSpatialStage = !spatialPositionConfirmed
+            val wasSpatialStage = spatialStageRequired && !spatialPositionConfirmed
             confirmCurrentStepInternal(announce = false)
             return DialogueReply(
                 if (wasSpatialStage) {
@@ -1560,7 +1566,7 @@ class LiveViewModel(
         }
         val project = current.project ?: return createPlanFromDialogue(text)
         if (intent == DialogueIntent.UNKNOWN && isNextStepQuery(text)) {
-            if (!spatialPositionConfirmed) {
+            if (spatialStageRequired && !spatialPositionConfirmed) {
                 return DialogueReply("先完成 AR 实景走位，再回来构图。")
             }
             if (suppressedAnalysis != null) {
@@ -1604,7 +1610,7 @@ class LiveViewModel(
                     localMetricsSummary = _ui.value.localMetrics?.toSummary(),
                     history = historySnapshot,
                     userText = text,
-                    currentDirectorStep = if (spatialPositionConfirmed) _ui.value.directorAdvice else null,
+                    currentDirectorStep = if (!spatialStageRequired || spatialPositionConfirmed) _ui.value.directorAdvice else null,
                     deviceOrientation = currentOrientation()
                 )
                 val provider = container.createDialogueProvider(settings)

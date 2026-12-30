@@ -1,0 +1,603 @@
+package com.scenecue.capture
+
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.os.SystemClock
+import android.util.Log
+import android.view.Surface
+import com.google.ar.core.Camera
+import com.google.ar.core.CameraConfig
+import com.google.ar.core.Frame
+import com.google.ar.core.Session
+import com.google.ar.core.TrackingState
+import com.google.ar.core.exceptions.NotYetAvailableException
+import com.scenecue.platform.ar.ArCoreObservationMapper
+import com.scenecue.spatial.ar.ArCoreCoordinateMath
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+internal data class LiveState(
+    val tracking: String,
+    val intrinsics: Intrinsics?,
+    val pose: PoseWc?,
+    val frameTimestampNs: Long,
+    val offset: OriginOffset?,
+    val pendingBurstRemaining: Int,
+    val pendingEvalLabel: String?
+)
+
+internal data class BurstRequest(
+    val stopId: String,
+    val expected: Int,
+    var done: Int = 0,
+    var lastCaptureNs: Long = 0L,
+    var deadlineNs: Long = 0L
+)
+
+internal data class EvalRequest(val label: String, var deadlineNs: Long = 0L)
+
+internal data class BurstDoneEvent(val stopId: String, val saved: Int, val expected: Int, val timedOut: Boolean)
+
+internal data class CapturedFrame(
+    val split: String,
+    val evalLabel: String?,
+    val stopId: String?,
+    val burstIndex: Int?,
+    val frameTimestampNs: Long,
+    val imageTimestampNs: Long,
+    val tracking: String,
+    val pose: PoseWc,
+    val intrinsics: Intrinsics,
+    val intrinsicsScaled: Boolean,
+    val width: Int,
+    val height: Int,
+    val y: ByteArray,
+    val yRowStride: Int,
+    val yPixelStride: Int,
+    val u: ByteArray,
+    val uRowStride: Int,
+    val uPixelStride: Int,
+    val v: ByteArray,
+    val vRowStride: Int,
+    val vPixelStride: Int,
+    val depthWidth: Int,
+    val depthHeight: Int,
+    val depthMm: ShortArray?,
+    val depthTimestampNs: Long,
+    val confidence: ByteArray?,
+    val confidenceTimestampNs: Long,
+    val offset: OriginOffset?,
+    val evalTargetErrorM: Float?,
+    val evalOrientationErrorDeg: Float?
+)
+
+internal fun formatCameraConfig(config: CameraConfig): String = runCatching {
+    val image = config.imageSize
+    val texture = config.textureSize
+    val fps = config.fpsRange
+    "id=${config.cameraId} image=${image.width}x${image.height} texture=${texture.width}x${texture.height} " +
+        "fps=${fps.lower}..${fps.upper} facing=${config.facingDirection} " +
+        "depthSensor=${config.depthSensorUsage} stereo=${config.stereoCameraUsage}"
+}.getOrElse { config.toString() }
+
+private fun evalDisplayName(label: String): String = when (label) {
+    "origin" -> "原位"
+    "left" -> "左移"
+    "right" -> "右移"
+    else -> label
+}
+
+private fun mapPose(pose: com.google.ar.core.Pose): PoseWc =
+    PoseWc.fromArCore(pose.tx(), pose.ty(), pose.tz(), pose.qx(), pose.qy(), pose.qz(), pose.qw())
+
+private fun mapIntrinsics(intrinsics: com.google.ar.core.CameraIntrinsics): Intrinsics {
+    val focal = intrinsics.focalLength
+    val principal = intrinsics.principalPoint
+    val dims = intrinsics.imageDimensions
+    return Intrinsics(
+        fx = focal[0],
+        fy = focal[1],
+        cx = principal[0],
+        cy = principal[1],
+        width = dims[0],
+        height = dims[1]
+    )
+}
+
+internal class CaptureRenderer(
+    private val onLive: (LiveState) -> Unit,
+    private val onCaptured: (CapturedFrame) -> Unit,
+    private val onBurstDone: (BurstDoneEvent) -> Unit,
+    private val onMessage: (String) -> Unit
+) : GLSurfaceView.Renderer {
+
+    @Volatile
+    private var session: Session? = null
+
+    @Volatile
+    private var originPose: PoseWc? = null
+
+    @Volatile
+    private var displayRotation: Int = Surface.ROTATION_0
+
+    private var resumed = false
+    private var displayGeometryDirty = true
+    private var viewWidth = 1
+    private var viewHeight = 1
+    private var textureId = 0
+    private var program = 0
+    private var aPosition = -1
+    private var aTexCoord = -1
+    private var uTexture = -1
+    private var quadCoords: FloatBuffer? = null
+    private var quadTexCoords: FloatBuffer? = null
+    private var transformedTexCoords: FloatBuffer? = null
+    private var lastLivePostMs = 0L
+    private var lastErrorPostMs = 0L
+
+    private val lock = Any()
+    private var burst: BurstRequest? = null
+    private var eval: EvalRequest? = null
+
+    fun setSession(newSession: Session?) {
+        if (session !== newSession) {
+            resumed = false
+            displayGeometryDirty = true
+            lastLivePostMs = 0L
+        }
+        session = newSession
+    }
+
+    fun setDisplayRotation(rotation: Int) {
+        if (displayRotation != rotation) {
+            displayRotation = rotation
+            displayGeometryDirty = true
+        }
+    }
+
+    fun setOrigin(pose: PoseWc?) {
+        originPose = pose
+    }
+
+    fun requestBurst(stopId: String, expected: Int) {
+        synchronized(lock) {
+            burst = BurstRequest(stopId = stopId, expected = expected)
+            eval = null
+        }
+    }
+
+    fun requestEval(label: String) {
+        synchronized(lock) {
+            eval = EvalRequest(label = label)
+        }
+    }
+
+    fun cancelPending() {
+        synchronized(lock) {
+            burst = null
+            eval = null
+        }
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        textureId = createExternalTexture()
+        program = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        if (program != 0) {
+            aPosition = GLES20.glGetAttribLocation(program, "a_Position")
+            aTexCoord = GLES20.glGetAttribLocation(program, "a_TexCoord")
+            uTexture = GLES20.glGetUniformLocation(program, "sTexture")
+        }
+        quadCoords = createFloatBuffer(QUAD_COORDS)
+        quadTexCoords = createFloatBuffer(QUAD_TEXCOORDS)
+        transformedTexCoords = createFloatBuffer(FloatArray(8))
+        displayGeometryDirty = true
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewWidth = width.coerceAtLeast(1)
+        viewHeight = height.coerceAtLeast(1)
+        GLES20.glViewport(0, 0, viewWidth, viewHeight)
+        displayGeometryDirty = true
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        val s = session ?: return
+        try {
+            if (!resumed) {
+                s.setCameraTextureName(textureId)
+                s.resume()
+                resumed = true
+                displayGeometryDirty = true
+            }
+            if (displayGeometryDirty) {
+                s.setDisplayGeometry(displayRotation, viewWidth, viewHeight)
+                displayGeometryDirty = false
+            }
+            val frame = s.update()
+            drawBackground(frame)
+            handleFrame(frame)
+        } catch (e: Throwable) {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastErrorPostMs > 1500L) {
+                lastErrorPostMs = now
+                onMessage("ARCore 运行异常：${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+    }
+
+    private fun handleFrame(frame: Frame) {
+        val camera = frame.camera
+        val tracking = camera.trackingState == TrackingState.TRACKING
+        val pose = if (tracking) runCatching { mapPose(camera.pose) }.getOrNull() else null
+        val intrinsics = runCatching { mapIntrinsics(camera.imageIntrinsics) }.getOrNull()
+        val frameTs = frame.timestamp
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        val nowMs = SystemClock.uptimeMillis()
+
+        if (nowMs - lastLivePostMs >= 100L) {
+            lastLivePostMs = nowMs
+            val origin = originPose
+            val offset = if (tracking && pose != null && origin != null) {
+                CaptureMath.offsetFromOrigin(origin, pose)
+            } else null
+            val pendingRemaining: Int
+            val pendingEvalLabel: String?
+            synchronized(lock) {
+                pendingRemaining = burst?.let { it.expected - it.done } ?: 0
+                pendingEvalLabel = eval?.label
+            }
+            onLive(
+                LiveState(
+                    tracking = if (tracking) "TRACKING" else camera.trackingState.name,
+                    intrinsics = intrinsics,
+                    pose = pose,
+                    frameTimestampNs = frameTs,
+                    offset = offset,
+                    pendingBurstRemaining = pendingRemaining,
+                    pendingEvalLabel = pendingEvalLabel
+                )
+            )
+        }
+
+        val origin = originPose
+        var message: String? = null
+        var burstDone: BurstDoneEvent? = null
+
+        if (tracking && pose != null && intrinsics != null) {
+            val evalReq = synchronized(lock) { eval }
+            if (evalReq != null) {
+                if (evalReq.deadlineNs == 0L) evalReq.deadlineNs = nowNs + 3_000_000_000L
+                val off = origin?.let { CaptureMath.offsetFromOrigin(it, pose) }
+                if (origin == null || off == null) {
+                    synchronized(lock) { if (eval === evalReq) eval = null }
+                    message = "eval 未保存：缺少起点"
+                } else {
+                    val check = CaptureMath.evalCheck(evalReq.label, off)
+                    if (!check.ok) {
+                        synchronized(lock) { if (eval === evalReq) eval = null }
+                        message = "eval ${evalDisplayName(evalReq.label)} 未保存：${check.message}"
+                    } else {
+                        val cap = tryCapture(frame, camera, pose, intrinsics, frameTs, "eval", evalReq.label, null, null)
+                        if (cap != null) {
+                            synchronized(lock) { if (eval === evalReq) eval = null }
+                            onCaptured(cap)
+                        }
+                    }
+                }
+            }
+
+            val b = synchronized(lock) { burst }
+            if (b != null) {
+                if (b.deadlineNs == 0L) b.deadlineNs = nowNs + 8_000_000_000L
+                if (nowNs > b.deadlineNs) {
+                    synchronized(lock) { if (burst === b) burst = null }
+                    burstDone = BurstDoneEvent(b.stopId, b.done, b.expected, true)
+                } else if (frameTs > 0L && (b.done == 0 || frameTs - b.lastCaptureNs >= 350_000_000L)) {
+                    val cap = tryCapture(frame, camera, pose, intrinsics, frameTs, "input", null, b.stopId, b.done + 1)
+                    if (cap != null) {
+                        b.done += 1
+                        b.lastCaptureNs = frameTs
+                        onCaptured(cap)
+                        if (b.done >= b.expected) {
+                            synchronized(lock) { if (burst === b) burst = null }
+                            burstDone = BurstDoneEvent(b.stopId, b.done, b.expected, false)
+                        }
+                    }
+                }
+            }
+        } else {
+            val b = synchronized(lock) { burst }
+            if (b != null) {
+                if (b.deadlineNs == 0L) b.deadlineNs = nowNs + 8_000_000_000L
+                if (nowNs > b.deadlineNs) {
+                    synchronized(lock) { if (burst === b) burst = null }
+                    burstDone = BurstDoneEvent(b.stopId, b.done, b.expected, true)
+                }
+            }
+            val evalReq = synchronized(lock) { eval }
+            if (evalReq != null) {
+                if (evalReq.deadlineNs == 0L) evalReq.deadlineNs = nowNs + 3_000_000_000L
+                if (nowNs > evalReq.deadlineNs) {
+                    synchronized(lock) { if (eval === evalReq) eval = null }
+                    message = "跟踪丢失，eval ${evalDisplayName(evalReq.label)} 未保存，请等画面稳定后重试"
+                }
+            }
+        }
+        message?.let { onMessage(it) }
+        burstDone?.let { onBurstDone(it) }
+    }
+
+    private fun tryCapture(
+        frame: Frame,
+        camera: Camera,
+        pose: PoseWc,
+        intrinsicsIn: Intrinsics,
+        frameTs: Long,
+        split: String,
+        evalLabel: String?,
+        stopId: String?,
+        burstIndex: Int?
+    ): CapturedFrame? {
+        val image = try {
+            frame.acquireCameraImage()
+        } catch (e: NotYetAvailableException) {
+            return null
+        } catch (e: Throwable) {
+            onMessage("取 RGB 帧失败：${e.javaClass.simpleName}: ${e.message}")
+            return null
+        }
+        try {
+            val w = image.width
+            val h = image.height
+            if (w <= 0 || h <= 0 || image.planes.size < 3) return null
+            val yP = image.planes[0]
+            val uP = image.planes[1]
+            val vP = image.planes[2]
+            val y = copyBuffer(yP.buffer)
+            val u = copyBuffer(uP.buffer)
+            val v = copyBuffer(vP.buffer)
+            val yRowStride = yP.rowStride
+            val yPixelStride = yP.pixelStride
+            val uRowStride = uP.rowStride
+            val uPixelStride = uP.pixelStride
+            val vRowStride = vP.rowStride
+            val vPixelStride = vP.pixelStride
+            val imageTs = image.timestamp
+
+            var intrinsics = intrinsicsIn
+            var scaled = false
+            if (intrinsics.width != w || intrinsics.height != h) {
+                if (intrinsics.width > 0 && intrinsics.height > 0) {
+                    val sx = w.toFloat() / intrinsics.width.toFloat()
+                    val sy = h.toFloat() / intrinsics.height.toFloat()
+                    intrinsics = Intrinsics(
+                        fx = intrinsics.fx * sx,
+                        fy = intrinsics.fy * sy,
+                        cx = intrinsics.cx * sx,
+                        cy = intrinsics.cy * sy,
+                        width = w,
+                        height = h
+                    )
+                    scaled = true
+                } else {
+                    return null
+                }
+            }
+
+            var depthWidth = 0
+            var depthHeight = 0
+            var depthMm: ShortArray? = null
+            var depthTs = 0L
+            var confidence: ByteArray? = null
+            var confTs = 0L
+            try {
+                val depthImage = frame.acquireDepthImage16Bits()
+                try {
+                    depthTs = depthImage.timestamp
+                    val raw = ArCoreObservationMapper.readDepthRaw(depthImage)
+                    if (raw != null) {
+                        depthMm = raw
+                        depthWidth = depthImage.width
+                        depthHeight = depthImage.height
+                    }
+                } finally {
+                    depthImage.close()
+                }
+                if (depthMm != null) {
+                    try {
+                        val confImage = frame.acquireRawDepthConfidenceImage()
+                        try {
+                            confidence = ArCoreObservationMapper.readConfidenceRaw(confImage)
+                            confTs = confImage.timestamp
+                        } finally {
+                            confImage.close()
+                        }
+                    } catch (_: Throwable) {
+                        confidence = null
+                    }
+                }
+            } catch (_: Throwable) {
+                depthMm = null
+            }
+
+            val origin = originPose
+            val offset = origin?.let { CaptureMath.offsetFromOrigin(it, pose) }
+            val evalErr = if (split == "eval" && evalLabel != null && offset != null) {
+                CaptureMath.evalTargetErrorM(evalLabel, offset)
+            } else null
+
+            return CapturedFrame(
+                split = split,
+                evalLabel = evalLabel,
+                stopId = stopId,
+                burstIndex = burstIndex,
+                frameTimestampNs = frameTs,
+                imageTimestampNs = imageTs,
+                tracking = "TRACKING",
+                pose = pose,
+                intrinsics = intrinsics,
+                intrinsicsScaled = scaled,
+                width = w,
+                height = h,
+                y = y,
+                yRowStride = yRowStride,
+                yPixelStride = yPixelStride,
+                u = u,
+                uRowStride = uRowStride,
+                uPixelStride = uPixelStride,
+                v = v,
+                vRowStride = vRowStride,
+                vPixelStride = vPixelStride,
+                depthWidth = depthWidth,
+                depthHeight = depthHeight,
+                depthMm = depthMm,
+                depthTimestampNs = depthTs,
+                confidence = confidence,
+                confidenceTimestampNs = confTs,
+                offset = offset,
+                evalTargetErrorM = evalErr,
+                evalOrientationErrorDeg = if (split == "eval") offset?.rotationDeg else null
+            )
+        } catch (e: Throwable) {
+            onMessage("读取帧数据失败：${e.javaClass.simpleName}: ${e.message}")
+            return null
+        } finally {
+            runCatching { image.close() }
+        }
+    }
+
+    private fun copyBuffer(buffer: ByteBuffer): ByteArray {
+        val dup = buffer.duplicate()
+        dup.rewind()
+        val out = ByteArray(dup.remaining())
+        dup.get(out)
+        return out
+    }
+
+    private fun drawBackground(frame: Frame) {
+        val prog = program
+        val coords = quadCoords
+        val texCoords = quadTexCoords
+        val outTexCoords = transformedTexCoords
+        if (prog == 0 || textureId == 0 || coords == null || texCoords == null || outTexCoords == null) {
+            return
+        }
+        coords.position(0)
+        texCoords.position(0)
+        outTexCoords.position(0)
+        frame.transformDisplayUvCoords(texCoords, outTexCoords)
+        outTexCoords.position(0)
+        GLES20.glUseProgram(prog)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+        GLES20.glUniform1i(uTexture, 0)
+        GLES20.glVertexAttribPointer(aPosition, 2, GLES20.GL_FLOAT, false, 0, coords)
+        GLES20.glEnableVertexAttribArray(aPosition)
+        GLES20.glVertexAttribPointer(aTexCoord, 2, GLES20.GL_FLOAT, false, 0, outTexCoords)
+        GLES20.glEnableVertexAttribArray(aTexCoord)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(aPosition)
+        GLES20.glDisableVertexAttribArray(aTexCoord)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+    }
+
+    private fun createExternalTexture(): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        val id = ids[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, id)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0)
+        return id
+    }
+
+    private fun createFloatBuffer(values: FloatArray): FloatBuffer =
+        ByteBuffer.allocateDirect(values.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(values)
+                position(0)
+            }
+
+    private fun createProgram(vertexSource: String, fragmentSource: String): Int {
+        val vertex = compileShader(GLES20.GL_VERTEX_SHADER, vertexSource)
+        val fragment = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentSource)
+        if (vertex == 0 || fragment == 0) return 0
+        val link = GLES20.glCreateProgram()
+        GLES20.glAttachShader(link, vertex)
+        GLES20.glAttachShader(link, fragment)
+        GLES20.glLinkProgram(link)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(link, GLES20.GL_LINK_STATUS, status, 0)
+        GLES20.glDeleteShader(vertex)
+        GLES20.glDeleteShader(fragment)
+        if (status[0] == 0) {
+            Log.w(TAG, "program link failed: ${GLES20.glGetProgramInfoLog(link)}")
+            GLES20.glDeleteProgram(link)
+            return 0
+        }
+        return link
+    }
+
+    private fun compileShader(type: Int, source: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, source)
+        GLES20.glCompileShader(shader)
+        val status = IntArray(1)
+        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
+        if (status[0] == 0) {
+            Log.w(TAG, "shader compile failed: ${GLES20.glGetShaderInfoLog(shader)}")
+            GLES20.glDeleteShader(shader)
+            return 0
+        }
+        return shader
+    }
+
+    companion object {
+        private const val TAG = "SceneCueCapture"
+
+        private val QUAD_COORDS = floatArrayOf(
+            -1f, -1f,
+            1f, -1f,
+            -1f, 1f,
+            1f, 1f
+        )
+
+        private val QUAD_TEXCOORDS = floatArrayOf(
+            0f, 0f,
+            1f, 0f,
+            0f, 1f,
+            1f, 1f
+        )
+
+        private const val VERTEX_SHADER = """
+            attribute vec4 a_Position;
+            attribute vec2 a_TexCoord;
+            varying vec2 v_TexCoord;
+            void main() {
+                gl_Position = a_Position;
+                v_TexCoord = a_TexCoord;
+            }
+        """
+
+        private const val FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 v_TexCoord;
+            uniform samplerExternalOES sTexture;
+            void main() {
+                gl_FragColor = texture2D(sTexture, v_TexCoord);
+            }
+        """
+    }
+}

@@ -38,7 +38,11 @@ internal class SpatialGuidanceController(
                 tier = SpatialTier.UNSUPPORTED,
                 depthSupported = false,
                 concurrentVideoSupported = false,
-                reason = "主拍摄为 CameraX 2D 模式，AR 空间观测尚未接入；保持 2D 导演闭环"
+                reason = if (availability.tier == SpatialTier.UNSUPPORTED) {
+                    "设备不支持或未安装 ARCore；保持 2D 导演闭环"
+                } else {
+                    "2D 预览由 CameraX 负责；AR 三维走位在独立 AR 页完成"
+                }
             )
             container.spatialEngine.resetSession(capabilities)
         }.onFailure { error ->

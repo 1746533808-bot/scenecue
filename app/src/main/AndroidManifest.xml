@@ -27,6 +27,18 @@
             android:exported="false"
             android:configChanges="keyboardHidden" />
         <activity
+            android:name=".capture.CaptureActivity"
+            android:label="@string/capture_app_name"
+            android:exported="true"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:theme="@style/Theme.SceneCue.Capture">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity
             android:name=".asr.AsrProbeActivity"
             android:exported="true" />
         <activity

@@ -29,7 +29,7 @@ data class SpatialQualityVerdict(
  */
 class SpatialQualityGate(
     private val minDepthValidRatio: Float = 0.08f,
-    private val maxTimestampDeltaMs: Double = 120.0,
+    private val maxTimestampDeltaMs: Double = 250.0,
     private val degradeTripFrames: Int = 3,
     private val recoverHealthyFrames: Int = 5
 ) {
@@ -75,10 +75,16 @@ class SpatialQualityGate(
         if (!q.depthToRgbAligned) {
             return "深度与 RGB 未对齐，已切回 2D 引导"
         }
+        // The strict 34 ms timestampsAligned flag is only a metadata annotation; ARCore depth
+        // commonly lags RGB by a frame or two. Use the measured delta with this gate's own
+        // tolerance so a healthy 35-250 ms lag is not misclassified as stalled-depth drift.
         val delta = q.rgbDepthTimestampDeltaMs
-        if (!q.timestampsAligned || (delta != null && delta > maxTimestampDeltaMs)) {
-            val deltaText = delta?.let { "${it.toInt()}ms" } ?: "未知"
-            return "深度时间戳漂移（$deltaText），已熔断切回 2D 引导"
+        if (delta != null && delta > 0f) {
+            if (delta > maxTimestampDeltaMs) {
+                return "深度时间戳漂移（${delta.toInt()}ms），已熔断切回 2D 引导"
+            }
+        } else if (!q.timestampsAligned) {
+            return "深度时间戳未对齐，已切回 2D 引导"
         }
         val validRatio = q.depthValidRatio
         if (validRatio < minDepthValidRatio) {
@@ -98,7 +104,14 @@ class SpatialQualityGate(
         }
         val valid = q.depthValidRatio.coerceIn(0f, 1f)
         val confMean = q.depthConfidenceMean.coerceIn(0f, 1f)
-        val alignFactor = if (q.timestampsAligned) 1f else 0.1f
+        val delta = q.rgbDepthTimestampDeltaMs
+        val alignFactor = when {
+            delta != null && delta > 0f && delta <= maxTimestampDeltaMs ->
+                (1f - 0.5f * (delta / maxTimestampDeltaMs).toFloat()).coerceIn(0.35f, 1f)
+            delta != null && delta > 0f -> 0.1f
+            q.timestampsAligned -> 1f
+            else -> 0.1f
+        }
         return (0.4f + 0.35f * valid + 0.25f * confMean) * alignFactor
     }
 

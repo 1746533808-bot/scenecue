@@ -3,6 +3,7 @@ package com.scenecue.ar
 import android.Manifest
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
@@ -21,6 +22,7 @@ import android.view.Surface
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -65,8 +67,11 @@ import com.scenecue.spatial.contract.DepthBuffer
 import com.scenecue.spatial.contract.ImuAttitude
 import com.scenecue.spatial.contract.ObservedSubject2D
 import com.scenecue.spatial.contract.RgbFrameMetadata
+import com.scenecue.spatial.contract.SpatialCapabilities
 import com.scenecue.spatial.contract.SpatialObservationFrame
 import com.scenecue.spatial.contract.SpatialSessionState
+import com.scenecue.spatial.contract.SpatialTier
+import com.scenecue.spatial.contract.VirtualPreviewPacket
 import com.scenecue.spatial.core.CameraModel
 import com.scenecue.spatial.core.CloudAccumulator
 import com.scenecue.spatial.core.CloudPoint
@@ -120,6 +125,7 @@ class ArProbeActivity : ComponentActivity() {
         if (granted) {
             startProbeWhenReady()
         } else {
+            resetSpatialEngineUnavailable("AR 空间走位不可用：相机权限被拒绝")
             updateStaticStatus("相机权限被拒绝，无法启动 ARCore 探针")
         }
     }
@@ -163,6 +169,11 @@ class ArProbeActivity : ComponentActivity() {
     private val recentObservationFrames = ArrayDeque<SpatialObservationFrame>()
     private var decisionMode: Boolean = false
     private var decisionHud: TextView? = null
+    private var decisionStats: TextView? = null
+    private var previewStrip: LinearLayout? = null
+    private val previewViews = mutableListOf<ImageView>()
+    @Volatile
+    private var decisionObservedFrames: Int = 0
     private var lastAutoDecisionAtMs: Long = 0L
     private var arRecordStopRunnable: Runnable? = null
     private val reportFile: File by lazy { File(filesDir, "ar_probe_report.txt") }
@@ -180,12 +191,14 @@ class ArProbeActivity : ComponentActivity() {
                     lastFrame = frame
                     lastRuntime = formatRuntime(frame)
                     refreshStatusText()
+                    if (decisionMode) updateDecisionStats(frame)
                     maybeSaveReport()
                 }
             },
             onObservation = { observation ->
                 dumpRecorder?.enqueue(observation)
                 if (decisionMode) {
+                    decisionObservedFrames++
                     submitSpatialObservation(observation)
                 }
                 if (observation.tracking == TrackingStatus.TRACKING && observation.depth != null) {
@@ -217,7 +230,9 @@ class ArProbeActivity : ComponentActivity() {
             subjectsProvider = { spatialSubjectsForDecision() },
             onError = { message ->
                 runOnUiThread { updateStaticStatus("ARCore 运行错误：$message") }
-            }
+            },
+            statsIntervalMs = if (decisionMode) 250L else 500L,
+            sessionStateProvider = { arController.sessionState }
         )
         glView = GLSurfaceView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -274,16 +289,55 @@ class ArProbeActivity : ComponentActivity() {
             )
         )
         if (decisionMode) {
+            val panel = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setBackgroundColor(0xDD111111.toInt())
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            val strip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            previewStrip = strip
+            panel.addView(
+                strip,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
             val hud = TextView(this).apply {
                 setTextColor(Color.WHITE)
-                setBackgroundColor(0xDD111111.toInt())
                 textSize = 14f
-                setPadding(dp(14), dp(12), dp(14), dp(12))
+                setPadding(dp(2), dp(6), dp(2), dp(2))
                 text = "AR 实景走位：正在建立局部空间模型…\n请缓慢移动手机扫过主体、地面与周边；到位后按返回键进入构图。"
             }
             decisionHud = hud
-            root.addView(
+            panel.addView(
                 hud,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            val stats = TextView(this).apply {
+                setTextColor(0xFFB8E0FF.toInt())
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setPadding(dp(2), dp(2), dp(2), 0)
+                text = "状态：等待 ARCore 观测…"
+            }
+            decisionStats = stats
+            panel.addView(
+                stats,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            root.addView(
+                panel,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -294,12 +348,30 @@ class ArProbeActivity : ComponentActivity() {
                     bottomMargin = dp(18)
                 }
             )
+            val exitButton = Button(this).apply {
+                text = "返回 2D 构图"
+                textSize = 12f
+                isAllCaps = false
+                setOnClickListener { finish() }
+            }
+            root.addView(
+                exitButton,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.START
+                ).apply {
+                    marginStart = dp(10)
+                    topMargin = dp(10)
+                }
+            )
         }
         setContentView(root)
         updateStaticStatus("正在检测 ARCore 能力…")
     }
 
     private fun setupSpatialDecision() {
+        decisionObservedFrames = 0
         spatialEngine.resetSession(capabilityProbe.probeAvailability())
         lifecycleScope.launch {
             val requestedProjectId = intent.getStringExtra(EXTRA_PROJECT_ID)
@@ -339,6 +411,76 @@ class ArProbeActivity : ComponentActivity() {
                 if (decisionMode) updateDecisionHud(formatSpatialGuidance(guidance))
             }
         }
+        lifecycleScope.launch {
+            spatialEngine.previewPackets.collect { packet ->
+                if (decisionMode) updateCandidatePreviews(packet)
+            }
+        }
+    }
+
+    private fun updateCandidatePreviews(packet: VirtualPreviewPacket) {
+        if (decisionObservedFrames == 0) return
+        mainHandler.post {
+            if (decisionObservedFrames == 0) return@post
+            val strip = previewStrip ?: return@post
+            val top = packet.candidates.take(3)
+            while (previewViews.size < top.size) {
+                val view = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setBackgroundColor(0xFF222222.toInt())
+                    setPadding(1, 1, 1, 1)
+                }
+                val lp = LinearLayout.LayoutParams(dp(96), dp(72)).apply {
+                    marginStart = dp(3)
+                    marginEnd = dp(3)
+                }
+                previewViews += view
+                strip.addView(view, lp)
+            }
+            for (i in previewViews.indices) {
+                val view = previewViews[i]
+                if (i < top.size) {
+                    val candidate = top[i]
+                    val bitmap = runCatching {
+                        BitmapFactory.decodeByteArray(
+                            candidate.previewJpeg,
+                            0,
+                            candidate.previewJpeg.size
+                        )
+                    }.getOrNull()
+                    if (bitmap != null) {
+                        view.visibility = android.view.View.VISIBLE
+                        view.setImageBitmap(bitmap)
+                        view.setOnClickListener {
+                            spatialEngine.selectCandidate(candidate.summary.candidateId)
+                        }
+                    } else {
+                        view.visibility = android.view.View.GONE
+                    }
+                } else {
+                    view.visibility = android.view.View.GONE
+                }
+            }
+        }
+    }
+
+    private fun updateDecisionStats(frame: ArProbeFrame) {
+        val text = "跟踪 ${frame.trackingState} | 帧 ${frame.frameCount} | " +
+            "${frame.qualitySummary} | ${frame.planesInfo}"
+        decisionStats?.post { decisionStats?.text = text }
+    }
+
+    private fun resetSpatialEngineUnavailable(reason: String) {
+        if (!decisionMode) return
+        spatialEngine.resetSession(
+            SpatialCapabilities(
+                tier = SpatialTier.UNSUPPORTED,
+                arCoreInstalled = false,
+                depthSupported = false,
+                concurrentVideoSupported = false,
+                reason = reason
+            )
+        )
     }
 
     private fun submitSpatialObservation(observation: SpatialObservationFrame) {
@@ -458,7 +600,13 @@ class ArProbeActivity : ComponentActivity() {
             appendLine(head)
             if (!candidate.isNullOrBlank()) appendLine(candidate)
             if (!nav.isNullOrBlank()) appendLine(nav)
-            append("到位后按返回键进入 2D 构图")
+            append(
+                when (guidance.phase) {
+                    GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE -> "按返回键或左上角按钮进入 2D 构图"
+                    GuidancePhase.INACTIVE -> "按返回键回到主界面"
+                    else -> "到位后按返回键进入 2D 构图；也可随时返回"
+                }
+            )
         }
     }
 
@@ -530,6 +678,9 @@ class ArProbeActivity : ComponentActivity() {
             glResumed = false
         }
         releaseSession()
+        if (decisionMode && isFinishing) {
+            resetSpatialEngineUnavailable("AR 空间走位已结束，切回 2D 构图")
+        }
         finishDumpRecorder()
         imuSensor.stop()
         saveReport(force = true)
@@ -997,11 +1148,13 @@ class ArProbeActivity : ComponentActivity() {
                 mainHandler.postDelayed({ startProbeWhenReady() }, 500L)
             } else {
                 updateStaticStatus("ARCore 可用性检测超时：$availability")
+                resetSpatialEngineUnavailable("AR 空间走位不可用：ARCore 可用性检测超时")
             }
             return
         }
         if (availability.isUnsupported) {
             updateStaticStatus("此设备不支持 ARCore：$availability")
+            resetSpatialEngineUnavailable("AR 空间走位不可用：此设备不支持 ARCore（$availability）")
             return
         }
         if (unknownError) {
@@ -1015,18 +1168,21 @@ class ArProbeActivity : ComponentActivity() {
             ArCoreApk.getInstance().requestInstall(this, !installRequested)
         } catch (e: UnavailableUserDeclinedInstallationException) {
             updateStaticStatus("用户拒绝安装/更新 ARCore")
+            resetSpatialEngineUnavailable("AR 空间走位不可用：未安装/更新 ARCore")
             return
         } catch (e: UnavailableDeviceNotCompatibleException) {
             updateStaticStatus(
                 "设备不兼容 ARCore：${e.message ?: e.javaClass.simpleName}\n" +
                     "已安装 ARCore versionCode=${packageVersionCode("com.google.ar.core")}，要求 >= ${requiredArCoreMinVersionCode()}"
             )
+            resetSpatialEngineUnavailable("AR 空间走位不可用：设备不兼容 ARCore")
             return
         } catch (e: Throwable) {
             updateStaticStatus(
                 "requestInstall 失败：${e.javaClass.simpleName}: ${e.message}\n" +
                     "已安装 ARCore versionCode=${packageVersionCode("com.google.ar.core")}，要求 >= ${requiredArCoreMinVersionCode()}"
             )
+            resetSpatialEngineUnavailable("AR 空间走位不可用：requestInstall 失败")
             return
         }
         if (installStatus == ArCoreApk.InstallStatus.INSTALL_REQUESTED) {
@@ -1047,21 +1203,26 @@ class ArProbeActivity : ComponentActivity() {
             arController.open()
         } catch (e: UnavailableArcoreNotInstalledException) {
             updateStaticStatus("ARCore 未安装：${e.message}")
+            resetSpatialEngineUnavailable("AR 空间走位不可用：ARCore 未安装")
             return
         } catch (e: UnavailableApkTooOldException) {
             updateStaticStatus(
                 "ARCore APK 版本过旧：${e.message}\n" +
                     "已安装 versionCode=${packageVersionCode("com.google.ar.core")}，要求 >= ${requiredArCoreMinVersionCode()}"
             )
+            resetSpatialEngineUnavailable("AR 空间走位不可用：ARCore 版本过旧")
             return
         } catch (e: UnavailableSdkTooOldException) {
             updateStaticStatus("ARCore SDK 需要更新：${e.message}")
+            resetSpatialEngineUnavailable("AR 空间走位不可用：ARCore SDK 版本过旧")
             return
         } catch (e: UnavailableDeviceNotCompatibleException) {
             updateStaticStatus("设备不兼容 ARCore Session：${e.message}")
+            resetSpatialEngineUnavailable("AR 空间走位不可用：设备不兼容 ARCore Session")
             return
         } catch (e: Throwable) {
             updateStaticStatus("配置/启动 ARCore Session 失败：${e.javaClass.simpleName}: ${e.message}")
+            resetSpatialEngineUnavailable("AR 空间走位不可用：启动 ARCore Session 失败")
             return
         }
         try {
@@ -1111,11 +1272,15 @@ class ArProbeActivity : ComponentActivity() {
             }
             session = setup.session
             renderer.setSession(setup.session)
+            if (decisionMode) {
+                spatialEngine.resetSession(setup.capabilities)
+            }
             updateStaticStatus("ARCore Session 已启动，等待画面数据…")
         } catch (e: Throwable) {
             runCatching { arController.close() }
             session = null
             updateStaticStatus("启动 ARCore 观测管线失败：${e.javaClass.simpleName}: ${e.message}")
+            resetSpatialEngineUnavailable("AR 空间走位不可用：启动 ARCore 观测管线失败")
         }
     }
 
@@ -1274,7 +1439,8 @@ private data class ArProbeFrame(
     val depthInfo: String,
     val metadataInfo: String,
     val planesInfo: String,
-    val cameraConfigInfo: String
+    val cameraConfigInfo: String,
+    val qualitySummary: String = "depth=--"
 )
 
 private class ArProbeRenderer(
@@ -1282,7 +1448,9 @@ private class ArProbeRenderer(
     private val onObservation: (SpatialObservationFrame) -> Unit,
     private val imuProvider: () -> ImuAttitude?,
     private val subjectsProvider: () -> List<ObservedSubject2D>,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val statsIntervalMs: Long = 500L,
+    private val sessionStateProvider: () -> SpatialSessionState = { SpatialSessionState.RUNNING }
 ) : GLSurfaceView.Renderer {
 
     @Volatile
@@ -1366,7 +1534,7 @@ private class ArProbeRenderer(
             frameCount++
             drawBackground(frame)
             val now = System.currentTimeMillis()
-            if (now - lastStatsAtMs >= 500L) {
+            if (now - lastStatsAtMs >= statsIntervalMs) {
                 lastStatsAtMs = now
                 val (info, observation) = collectFrameAndObservation(frame, s)
                 onUpdate(info)
@@ -1457,7 +1625,7 @@ private class ArProbeRenderer(
         val cameraConfigInfo = runCatching { formatCameraConfig(session.cameraConfig) }
             .getOrDefault("n/a")
         val mappedTracking = ArCoreObservationMapper.mapTracking(camera.trackingState)
-        val sessionState = SpatialSessionState.RUNNING
+        val sessionState = sessionStateProvider()
         val timestampDeltaMs = if (rgbTimestampNs != null && depthSample.depthTimestampNs != null) {
             abs(rgbTimestampNs - depthSample.depthTimestampNs) / 1_000_000f
         } else {
@@ -1520,6 +1688,11 @@ private class ArProbeRenderer(
                 quality = quality
             )
         }.getOrNull()
+        val deltaText = timestampDeltaMs?.let { String.format(Locale.US, "%.0f", it) } ?: "n/a"
+        val qualitySummary = "depth=${(quality.depthValidRatio * 100).toInt()}% " +
+            "conf=${String.format(Locale.US, "%.2f", quality.depthConfidenceMean)} " +
+            "Δ=${deltaText}ms aligned=${quality.depthToRgbAligned} " +
+            "track=${mappedTracking.name} session=${sessionState.name}"
         val info = ArProbeFrame(
             frameCount = frameCount,
             timestampNs = frame.timestamp,
@@ -1532,7 +1705,8 @@ private class ArProbeRenderer(
             depthInfo = lastDepthInfo,
             metadataInfo = metadataText,
             planesInfo = "total=${allPlanes.size} tracking=${mappedPlanes.size} updated=$updatedPlanes",
-            cameraConfigInfo = cameraConfigInfo
+            cameraConfigInfo = cameraConfigInfo,
+            qualitySummary = qualitySummary
         )
         return info to observation
     }

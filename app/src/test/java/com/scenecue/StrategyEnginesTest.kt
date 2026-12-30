@@ -210,6 +210,19 @@ class StrategyEnginesTest {
         assertNotNull(SpatialQualityGate().evaluate(healthy.copy(depthToRgbAligned = false)).reason)
         assertNotNull(SpatialQualityGate().evaluate(healthy.copy(timestampsAligned = false)).reason)
         assertTrue(SpatialQualityGate().evaluate(healthy).confidence > 0.7f)
+        // ARCore depth may lag RGB by a frame or two: 200 ms lag is degraded confidence, not a trip.
+        val lagging = healthy.copy(
+            rgbDepthTimestampDeltaMs = 200f,
+            timestampsAligned = false
+        )
+        assertNull(SpatialQualityGate().evaluate(lagging).reason)
+        assertTrue(SpatialQualityGate().evaluate(lagging).confidence < SpatialQualityGate().evaluate(healthy).confidence)
+        // Real drift beyond the tolerance still trips.
+        assertNotNull(
+            SpatialQualityGate().evaluate(
+                healthy.copy(rgbDepthTimestampDeltaMs = 500f, timestampsAligned = false)
+            ).reason
+        )
         // Sparse outdoor ARCore depth can still be useful; 10% valid pixels must not trip the gate.
         assertNull(SpatialQualityGate().evaluate(healthy.copy(depthValidRatio = 0.10f)).reason)
     }

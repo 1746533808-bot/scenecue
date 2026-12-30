@@ -116,6 +116,7 @@ class SpatialAndBeatEngineTest {
                 state.phase == GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE
         )
         assertNotNull(state.activeCandidate)
+        assertTrue(state.activeCandidate!!.candidateId.startsWith("m"))
         assertNotNull(state.navigation)
         assertTrue(state.alternatives.isNotEmpty())
         assertTrue(state.navigation!!.primaryActionText.isNotBlank())
@@ -218,15 +219,17 @@ class SpatialAndBeatEngineTest {
     private fun recreate(
         base: SpatialObservationFrame,
         subjects: List<ObservedSubject2D> = base.subjects2D,
-        quality: SpatialObservationQuality? = base.quality
+        quality: SpatialObservationQuality? = base.quality,
+        planes: List<DetectedPlane> = base.planes,
+        depth: DepthBuffer? = base.depth
     ): SpatialObservationFrame = SpatialObservationFrame(
         frameId = base.frameId,
         timestampNs = base.timestampNs,
         tracking = base.tracking,
         cameraPose = base.cameraPose,
         intrinsics = base.intrinsics,
-        depth = base.depth,
-        planes = base.planes,
+        depth = depth,
+        planes = planes,
         imu = base.imu,
         subjects2D = subjects,
         keyframeRgbJpeg = base.keyframeRgbJpeg,
@@ -342,6 +345,59 @@ class SpatialAndBeatEngineTest {
         // Move camera directly to the active candidate pose
         engine.onObservation(healthyObservation(2L, targetPose, depthMmValue = 2000))
         assertEquals(GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE, engine.guidanceState.value.phase)
+    }
+
+    @Test
+    fun localSpatialEngineToleratesModerateDepthLagWithReducedConfidence() {
+        val engine = readyEngine()
+        val cam = Pose(0f, 1.45f, 0f, 0f, 0f, 0f, 1f)
+        val base = healthyObservation(1L, cam, depthMmValue = 2600)
+        val lagging = recreate(
+            base,
+            quality = base.quality!!.copy(
+                rgbDepthTimestampDeltaMs = 180f,
+                timestampsAligned = false
+            )
+        )
+        engine.onObservation(lagging)
+        val state = engine.guidanceState.value
+        assertTrue(
+            state.phase == GuidancePhase.NAVIGATING ||
+                state.phase == GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE
+        )
+        assertNotNull(state.activeCandidate)
+    }
+
+    @Test
+    fun localSpatialEngineFallsBackToPointCloudFloorWhenArcoreHasNoPlanes() {
+        val engine = readyEngine()
+        val cam = Pose(0f, 1.45f, 0f, 0f, 0f, 0f, 1f)
+        val w = 16
+        val h = 12
+        val depthMm = ShortArray(w * h)
+        for (v in 0 until h) {
+            val depth = if (v >= 8) {
+                // Rows 8..11 form a horizontal floor at world y ~= 0 (camera y = 1.45 m).
+                (1450f * 11f / (v + 0.5f - 6f)).toInt()
+            } else {
+                2500
+            }
+            for (u in 0 until w) depthMm[v * w + u] = depth.toShort()
+        }
+        val base = healthyObservation(1L, cam, depthMmValue = 2500)
+        val floorObservation = recreate(
+            base,
+            planes = emptyList(),
+            depth = DepthBuffer(w, h, depthMm, ByteArray(w * h) { 200.toByte() })
+        )
+        engine.onObservation(floorObservation)
+        val state = engine.guidanceState.value
+        assertTrue(
+            state.phase == GuidancePhase.NAVIGATING ||
+                state.phase == GuidancePhase.ARRIVED_FOR_2D_FINE_TUNE
+        )
+        assertNotNull(state.activeCandidate)
+        assertTrue(state.degradeReason?.contains("未建立可靠地面通行图") != true)
     }
 
     @Test

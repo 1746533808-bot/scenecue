@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">SceneCue</string>
+    <string name="capture_app_name">SceneCue采集</string>
 </resources>
