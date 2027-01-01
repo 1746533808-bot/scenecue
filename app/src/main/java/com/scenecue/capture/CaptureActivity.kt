@@ -467,7 +467,7 @@ class CaptureActivity : ComponentActivity() {
                 "-" + (1000..9999).random()
             renderer.setSession(newSession)
             renderer.setDisplayRotation(displayRotation())
-            setMessage("ARCore 已就绪。等 TRACKING 后按「开始录制」匀速绕拍 20–35 秒")
+            setMessage("ARCore 已就绪。等 TRACKING 后按「开始录制」，站定对准主体左右各挪半步（约 35 cm，录 2–3 秒）")
         } catch (e: UnavailableArcoreNotInstalledException) {
             setMessage("ARCore 未安装：${e.message}")
         } catch (e: UnavailableApkTooOldException) {
@@ -566,7 +566,7 @@ class CaptureActivity : ComponentActivity() {
         if (live == null || live.tracking != "TRACKING") {
             setMessage("提示：尚未 TRACKING，仍将开始录制（未跟踪帧 pose 为 null，建议等稳定后再拍）")
         } else {
-            setMessage("正在录制视频与逐帧位姿… 请匀速慢走绕拍主体（建议先平视一圈再举高俯拍半圈）")
+            setMessage("正在录制视频与逐帧位姿… 请缓慢横向轻移半步（约 35 cm，保持对准主体）")
         }
 
         val safe = CaptureStorage.sanitizeSceneName(sceneNameEdit.text?.toString().orEmpty())
